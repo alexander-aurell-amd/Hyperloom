@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,17 +22,6 @@ from hyperloom.orchestrator.prompts.roofline_evidence_section import roofline_ev
 from hyperloom.orchestrator.prompts.specialist_prompt_builder import build_specialist_prompts
 
 
-_ADD_NORM_FINDING = {
-    "kind": "add_norm",
-    "operation": "Unfused Add + RMSNorm in `DecoderLayer`",
-    "projected_e2e_pct": 2.4,
-    "members": [
-        {"kernel_names": ["add_kernel"], "kernel_launcher_path": "modeling.py(88): forward"},
-        {"kernel_names": ["rmsnorm_kernel"], "kernel_launcher_path": ""},
-    ],
-}
-
-
 def _make_coord(tmp_path: Path, *, state: SharedState) -> Coordinator:
     c = Coordinator.__new__(Coordinator)
     c.session_dir = tmp_path
@@ -42,21 +33,24 @@ def _make_coord(tmp_path: Path, *, state: SharedState) -> Coordinator:
 @pytest.mark.asyncio
 async def test_warm_specialist_params_injects_roofline_evidence(tmp_path):
     """``warm_specialist_params`` mirrors ``last_trace_analyze`` into ``params['roofline_evidence']``."""
-    analysis_path = tmp_path / "analysis.md"
-    analysis_path.write_text(
-        "## Executive Summary\n"
-        "| Metric | Value |\n"
-        "|--------|-------|\n"
-        "| Compute % | 32.1% |\n"
-        "| Idle % | 17.5% |\n"
-        "| Exposed Communication % | 41.8% |\n"
-        "| Top Bottleneck Category | rccl_AllReduce (41.8%) |\n",
-        encoding="utf-8",
+    analysis_path = tmp_path / "digest.md"
+    analysis_path.write_text("## Executive Summary\n", encoding="utf-8")
+    timeline = {
+        "span_ms": 100.0,
+        "compute_ms": 32.1,
+        "idle_ms": 17.5,
+        "exposed_comm_ms": 41.8,
+        "exposed_memcpy_ms": 0.0,
+    }
+    (tmp_path / "trace_digest.json").write_text(json.dumps({"timeline": timeline}), encoding="utf-8")
+    header = "phase,kernel,label,module,op,shapes,count,time_ms,percent,category,not_rewritable,tflops,tbps,bound,"
+    (tmp_path / "ops.csv").write_text(
+        header + "efficiency_percent\ndecode,ar,ncclAllReduce,,,[],8,41.8,41.8,Communication,,,,,\n", encoding="utf-8"
     )
 
     state = SharedState(
         last_trace_analyze={
-            "analysis_md_text": "FULL ANALYSIS TEXT",
+            "has_analysis_md": True,
             "analysis_md_path": str(analysis_path),
             "roofline_snapshot_id": 3,
             "hot_kernels_top15": [
@@ -78,7 +72,6 @@ async def test_warm_specialist_params_injects_roofline_evidence(tmp_path):
                     for i in range(2, 11)
                 ],
             ],
-            "fusion_findings": [_ADD_NORM_FINDING],
         },
     )
 
@@ -90,13 +83,12 @@ async def test_warm_specialist_params_injects_roofline_evidence(tmp_path):
     ev = params["roofline_evidence"]
     assert ev["analysis_md_path"] == str(analysis_path)
     assert ev["roofline_snapshot_id"] == 3
-    assert len(ev["hot_kernels_top15"]) == 8
+    assert len(ev["hot_kernels_top15"]) == 10
     assert ev["hot_kernels_top15"][0]["kernel_id"] == "k1"
-    assert ev["fusion_findings"] == [_ADD_NORM_FINDING]
     assert ev["executive_summary"]["compute_pct"] == pytest.approx(32.1, rel=0.01)
     assert ev["executive_summary"]["idle_pct"] == pytest.approx(17.5, rel=0.01)
     assert ev["executive_summary"]["comm_pct"] == pytest.approx(41.8, rel=0.01)
-    assert ev["executive_summary"]["top_bottleneck"] == "rccl_AllReduce"
+    assert ev["executive_summary"]["top_bottleneck"] == "Communication"
 
 
 @pytest.mark.asyncio
@@ -110,11 +102,11 @@ async def test_warm_specialist_params_noop_when_no_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_warm_specialist_params_noop_when_analysis_md_text_empty(tmp_path):
-    """Empty ``analysis_md_text`` is treated as no-snapshot."""
+async def test_warm_specialist_params_noop_without_an_analysis_report(tmp_path):
+    """A snapshot with no report and no hot kernels is treated as no-snapshot."""
     state = SharedState(
         last_trace_analyze={
-            "analysis_md_text": "",
+            "has_analysis_md": False,
             "analysis_md_path": "/dev/null",
         },
     )
@@ -129,7 +121,7 @@ async def test_warm_specialist_params_packs_hot_kernels_without_analysis_md(tmp_
     """Hot kernels with no analysis.md still reach the specialist."""
     state = SharedState(
         last_trace_analyze={
-            "analysis_md_text": "",
+            "has_analysis_md": False,
             "analysis_md_path": "",
             "roofline_snapshot_id": 4,
             "hot_kernels_top15": [
@@ -160,7 +152,7 @@ async def test_warm_specialist_params_respects_existing_evidence(tmp_path):
     analysis_path.write_text("# stub\n", encoding="utf-8")
     state = SharedState(
         last_trace_analyze={
-            "analysis_md_text": "stub",
+            "has_analysis_md": True,
             "analysis_md_path": str(analysis_path),
             "roofline_snapshot_id": 1,
             "hot_kernels_top15": [],
@@ -217,14 +209,6 @@ def test_section_renders_executive_summary_and_hot_kernels():
     assert "/sd/.../analysis.md" in text
 
 
-def test_section_renders_fusion_findings_only_when_tracelens_reported_some():
-    section = roofline_evidence_section(_make_inp({"fusion_findings": [_ADD_NORM_FINDING]}))
-    assert "| add_norm | Unfused Add + RMSNorm in `DecoderLayer` | 2.40% | modeling.py(88): forward |" in section
-
-    section = roofline_evidence_section(_make_inp({"fusion_findings": [], "roofline_snapshot_id": 1}))
-    assert not any("Kernel fusion opportunities" in row for row in section)
-
-
 def test_section_renders_none_when_evidence_empty():
     inp = _make_inp({})
     section = roofline_evidence_section(inp)
@@ -233,13 +217,20 @@ def test_section_renders_none_when_evidence_empty():
     assert "(none" in text
 
 
-@pytest.mark.parametrize(
-    ("report", "label"),
-    [("/sd/analysis.md", "Full analysis.md path"), ("/sd/analysis.json", "Full TraceLens report path")],
-)
-def test_section_labels_the_report_by_its_format(report, label):
-    section = roofline_evidence_section(_make_inp({"analysis_md_path": report}))
-    assert f"**{label}:** `{report}`" in section
+def test_section_promises_no_snapshot_of_a_framework_that_runs_under_no_torch_profiler():
+    """No roofline is ever enqueued for such a framework, so the section must not say one is in flight."""
+    text = " ".join(roofline_evidence_section(replace(_make_inp({}), framework="llamacpp")))
+    assert "no torch profiler" in text and "auto-enqueues" not in text
+
+    for profiled in ("sglang", ""):
+        text = " ".join(roofline_evidence_section(replace(_make_inp({}), framework=profiled)))
+        assert "auto-enqueues" in text and "no torch profiler" not in text
+
+
+def test_section_names_the_digest_and_the_raw_trace_to_fall_back_to():
+    section = roofline_evidence_section(_make_inp({"analysis_md_path": "/sd/digest.md"}))
+    assert "**Trace digest path:** `/sd/digest.md`" in section
+    assert "raw trace" in section[-1]
 
 
 def test_build_specialist_prompts_inserts_section_between_kb_and_recipe():

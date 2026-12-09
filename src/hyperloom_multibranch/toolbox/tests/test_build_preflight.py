@@ -23,6 +23,8 @@ from hyperloom.common.agent_isolation import BwrapIsolation, NoIsolation
 from hyperloom.common.tests._id_map_helpers import HOST_MAP, ONE_ID_MAP, use_id_maps
 from hyperloom.measure.jit.native.config import BuildStoreConfigError
 from hyperloom.measure.runner.native import isolated
+from hyperloom.measure.runner.native.recipes import CommitSource, native_recipes
+from hyperloom_multibranch.frameworks import image_components
 from hyperloom_multibranch.toolbox import build_preflight as preflight
 from hyperloom_multibranch.toolbox.build_preflight import (
     ImageUpstream,
@@ -31,7 +33,6 @@ from hyperloom_multibranch.toolbox.build_preflight import (
     changeable_by_others,
     image_upstreams,
     signing_key_problem,
-    tracelens_problem,
     unreachable,
 )
 
@@ -40,7 +41,6 @@ NOT_ROOT = "it runs as uid 1000, not root, and only root can compile as user 655
 #: Every directory above a test's own is taken as root's with mode 0755: what this suite controls is below.
 _OPEN_MODE = 0o40755
 _PIN = "614c597bc0c66cabf6a15152037324acc7386090"
-_PACKAGE = "FakeTraceLensPin"
 
 
 def stat_open_above(base: Path):
@@ -112,6 +112,42 @@ def test_a_file_others_cannot_read_or_run_is_named(tree: Path) -> None:
     target.chmod(0o644)
     assert unreachable(target) is None
     assert unreachable(target, run=True).endswith("does not let user 65534 run it")
+
+
+def _acl(*entries: tuple[int, int, int]) -> bytes:
+    """A ``system.posix_acl_access`` value: version 2, then (tag, permissions, id) per entry."""
+    return (2).to_bytes(4, "little") + b"".join(
+        tag.to_bytes(2, "little") + perm.to_bytes(2, "little") + uid.to_bytes(4, "little") for tag, perm, uid in entries
+    )
+
+
+_USER_OBJ, _USER, _GROUP_OBJ, _MASK, _OTHER = 0x01, 0x02, 0x04, 0x10, 0x20
+_UNDEFINED = 0xFFFFFFFF
+
+
+def _set_acl(path: Path, nobody: int, other: int) -> None:
+    entries = ((_USER_OBJ, 7, _UNDEFINED), (_USER, nobody, 65534), (_GROUP_OBJ, 0, _UNDEFINED))
+    try:
+        os.setxattr(
+            path, "system.posix_acl_access", _acl(*entries, (_MASK, 7, _UNDEFINED), (_OTHER, other, _UNDEFINED))
+        )
+    except OSError as error:
+        pytest.skip(f"this filesystem keeps no POSIX ACL: {error}")
+
+
+def test_a_directory_private_but_for_an_acl_entry_of_user_65534_is_passed_through(tree: Path) -> None:
+    _set_acl(tree / "a", nobody=0o1, other=0)
+
+    assert stat.S_IMODE(os.stat(tree / "a").st_mode) & 0o007 == 0
+    assert unreachable(tree / "a" / "b" / "file") is None
+
+
+def test_an_acl_entry_of_user_65534_that_withholds_access_blocks_it_whatever_others_may(tree: Path) -> None:
+    _set_acl(tree / "a", nobody=0, other=0o5)
+
+    problem = unreachable(tree / "a" / "b" / "file")
+
+    assert problem is not None and problem.endswith("does not let user 65534 pass through")
 
 
 def test_what_user_65534_owns_is_judged_by_the_owner_bits(tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,52 +234,10 @@ def test_without_an_installed_sglang_the_image_commit_is_its_checkout_head_or_un
     assert _upstreams(tmp_path / "site", tmp_path / "none") == []
 
 
-# --- TraceLens ------------------------------------------------------------------------------------------------------
+def test_every_native_component_the_image_installs_says_where_its_upstream_commit_is_read() -> None:
+    from_image = {c for c, recipe in native_recipes().items() if recipe.commit_source is CommitSource.IMAGE_DIST}
 
-
-@pytest.fixture
-def fake_tracelens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    site = tmp_path / "tl-site"
-    (site / _PACKAGE).mkdir(parents=True)
-    (site / _PACKAGE / "__init__.py").write_text("")
-    monkeypatch.syspath_prepend(str(site))
-    return site
-
-
-def _installed(site: Path, version: str) -> None:
-    info = site / f"{_PACKAGE}-{version}.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {_PACKAGE}\nVersion: {version}\n")
-
-
-def test_an_installed_tracelens_is_compared_by_the_commit_its_version_names(fake_tracelens: Path) -> None:
-    _installed(fake_tracelens, "0.1.0.dev20000101+g614c597")
-    assert tracelens_problem(_PIN, package=_PACKAGE) is None
-
-    problem = tracelens_problem("647cbf27" + "0" * 32, package=_PACKAGE)
-    assert problem == f"{_PACKAGE} at {fake_tracelens} is commit 614c597, not the pinned 647cbf27{'0' * 32}"
-
-
-def test_a_tracelens_checkout_is_compared_by_its_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    head = git_repo(tmp_path / "TraceLens", {f"{_PACKAGE}/__init__.py": ""})
-    monkeypatch.syspath_prepend(str(tmp_path / "TraceLens"))
-
-    assert tracelens_problem(head, package=_PACKAGE) is None
-    assert f"is commit {head}, not the pinned {_PIN}" in tracelens_problem(_PIN, package=_PACKAGE)
-
-
-def test_a_tracelens_that_names_no_commit_must_import_what_the_toolbox_uses(fake_tracelens: Path) -> None:
-    (fake_tracelens / _PACKAGE / "config_utils.py").write_text("")
-
-    assert tracelens_problem(_PIN, package=_PACKAGE, users=(f"{_PACKAGE}.config_utils",)) is None
-    problem = tracelens_problem(_PIN, package=_PACKAGE, users=(f"{_PACKAGE}.Agent.Analysis.utils.config_utils",))
-    assert problem.startswith(f"{_PACKAGE} at {fake_tracelens} names no commit and {_PACKAGE}.Agent")
-
-
-def test_a_tracelens_that_is_not_importable_is_named() -> None:
-    assert tracelens_problem(_PIN, package="NoSuchTraceLensPin") == (
-        f"NoSuchTraceLensPin is not importable; install the pinned commit {_PIN}"
-    )
+    assert set(image_components()) == from_image
 
 
 # --- the whole preflight --------------------------------------------------------------------------------------------
@@ -278,7 +272,7 @@ def _isolation_as(
 @pytest.fixture
 def ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PreflightSite:
     """A host that is ready: root, setpriv, the image's checkout, everything open to 65534 (this interpreter and tree
-    are outside the test's directory, taken as open), the pinned TraceLens."""
+    are outside the test's directory, taken as open)."""
     ref = git_repo(tmp_path / "sources" / "sgl_kernel" / "staged")
     (tmp_path / "sources" / "sgl_kernel" / "staged").rename(tmp_path / "sources" / "sgl_kernel" / ref)
     sglang_dist(
@@ -296,7 +290,6 @@ def ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PreflightSite:
     monkeypatch.setattr(preflight, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(preflight, "account_problem", lambda: None)
     monkeypatch.setattr(preflight, "compile_bwrap", lambda: pytest.fail("the account tier works: no bubblewrap"))
-    monkeypatch.setattr(preflight, "tracelens_problem", lambda: None)
     monkeypatch.setattr(preflight, "stat_path", stat_open_above(tmp_path))
     return PreflightSite(
         tmp_path / "store",
@@ -330,13 +323,12 @@ def _no_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
             _no_isolation,
             f"it can compile neither as user 65534 ({NOT_ROOT}) nor under bubblewrap (bubblewrap: not found on PATH)",
         ),
-        (lambda m: m.setattr(preflight, "tracelens_problem", lambda: "TraceLens at /x is commit 647cbf2"), "647cbf2"),
         (
             lambda m: m.setattr(preflight, "image_upstreams", lambda root: []),
             "the image's upstream commits cannot be read",
         ),
     ],
-    ids=["no-isolation", "tracelens", "no-image-commit"],
+    ids=["no-isolation", "no-image-commit"],
 )
 def test_each_host_item_that_is_not_ready_is_refused_by_name(
     ready: PreflightSite, monkeypatch: pytest.MonkeyPatch, break_it, says: str

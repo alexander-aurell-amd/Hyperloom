@@ -146,6 +146,8 @@ class _RunReporter:
             "case_bandwidth": dict(getattr(loop_runner, "last_case_bandwidth", {}) or {}),
             "total_speedup": total_speedup,
             "incremental_speedup": incremental_speedup,
+            # Which mean of per-case speedups every score above is.
+            "case_aggregate": self.run.campaign.case_aggregate.value,
             "experiment_id": exp_id,
             "campaign_id": getattr(loop_runner.run_state, "campaign_id", ""),
             "session_index": getattr(loop_runner.run_state, "session_index", 0),
@@ -181,7 +183,7 @@ class _RunReporter:
         except FileNotFoundError:
             # An incomplete run has no tracker record; the result must still be emitted so callers can reject it.
             return
-        result["iteration_count"] = len(completed_experiment.iterations)
+        result["iteration_count"] = completed_experiment.iteration_count
         result["checkpoint"] = completed_experiment.checkpoint
 
     def write_result_json(self, result: dict) -> None:

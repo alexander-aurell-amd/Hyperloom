@@ -10,6 +10,7 @@ pool) with the fake runner as the sandbox's command, on a two-card pool unless a
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import threading
 import time
@@ -20,6 +21,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from hyperloom.measure import local_templates
 from hyperloom.measure.tests.hosted_fixtures import freeze_session_base, point_yaml, runner_template, spec_context
 from hyperloom.sandbox.card_occupancy import CardGuard, Holder, read_holders, read_listed
 from hyperloom.sandbox.socket import SandboxUnavailable
@@ -38,7 +40,12 @@ from hyperloom_multibranch.toolbox.tests.test_card_placement import (
     _PointPerBranch,
     _until,
 )
-from hyperloom_multibranch.toolbox.toolbox import AcceptanceSetup
+from hyperloom_multibranch.toolbox.toolbox import AcceptanceSetup, RealToolbox
+from hyperloom_multibranch.toolbox.branch_leases import BranchLeases
+from hyperloom_multibranch.toolbox.tests.fake import FakeToolbox
+from hyperloom_multibranch.toolbox.hosted_leases import HostedBranchLeases
+from hyperloom_multibranch.toolbox.hosted_toolbox import HostedToolbox
+from hyperloom_multibranch.toolbox.leased_toolbox import LeasedToolbox, LeaseBook
 
 Make = Callable[..., Any]
 _TOOLBOX = Writer(Role.TOOLBOX, "toolbox")
@@ -56,9 +63,11 @@ async def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return replace(runner_template(name, gpus=gpus), envs=dict(envs or {}))
 
     monkeypatch.setattr(local_hosted, "local_runner_template", fake_runner)
-    # The image's variables are this process's own (ROCM_PATH, LD_LIBRARY_PATH, HIP_* on a GPU machine): a test's
-    # toolbox starts from ``runner_envs`` alone, so what a test asserts does not depend on the machine it runs on.
-    monkeypatch.setattr(local_hosted, "image_env", dict)
+    # The launch environment is this process's own: a test's toolbox starts from an empty one and ``runner_envs``, so
+    # what a test asserts does not depend on the machine it runs on.
+    launched = tmp_path / "launched-environ"
+    launched.write_bytes(b"")
+    monkeypatch.setattr(local_templates, "_LAUNCH_ENVIRON", launched)
     monkeypatch.setattr(local_hosted, "host_hf_env", dict)
     # The same for the host's tool repositories, which a local runner's template carries when the host sets them.
     for name in local_hosted.HOST_TOOL_REPO_ENVS:
@@ -122,6 +131,7 @@ async def test_a_lease_holds_cards_out_of_measurement_and_no_test_ever_runs_on_t
     (card,) = lease.gpu_ids
     assert await box.measurement_capacity() == MeasurementCapacity(2, 2, leased_cards=1)
     assert box.provider.pool.free_cards() == (1 - card,)
+    assert (await box.queue_state()).free_test_slots == 1, "the leased card runs no test"
     first, second = await box.submit_test(req("slow")), await box.submit_test(req("fast"))
     await _until(lambda: _running(box) == 1, "the first test on the one card left")
     state = await box.queue_state()
@@ -298,7 +308,9 @@ async def test_a_lease_still_waiting_when_the_toolbox_closes_is_refused_its_card
         await asyncio.wait_for(waiting, 30)
 
 
-async def test_the_lease_env_is_the_image_env_without_secrets_or_a_mask_of_other_cards(local: Make) -> None:
+async def test_the_lease_env_is_the_runner_env_without_secrets_but_hf_token_or_a_mask_of_other_cards(
+    local: Make,
+) -> None:
     image = {
         "SGLANG_USE_AITER": "1",
         "PYTORCH_TUNABLEOP_ENABLED": "0",
@@ -315,8 +327,27 @@ async def test_the_lease_env_is_the_image_env_without_secrets_or_a_mask_of_other
     assert dict(lease.env) == {
         "SGLANG_USE_AITER": "1",
         "PYTORCH_TUNABLEOP_ENABLED": "0",
+        "HF_TOKEN": "hf_secret",
         "HIP_VISIBLE_DEVICES": ",".join(map(str, lease.gpu_ids)),
-    }
+        "HYPERLOOM_ACTIVE_IMAGE_REF": "registry.invalid/fw@sha256:" + "22" * 32,
+        "HYPERLOOM_ACTIVE_IMAGE_DIGEST": "sha256:" + "22" * 32,
+    }, "the runner's own environment, the image the session pinned included"
+
+
+async def test_the_runner_and_a_lease_start_from_the_launch_environment(
+    local: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The measurement runner and an agent's lease carry what the process was launched with, whatever its name:
+    ``ROCPROFILER_QUEUE_INTERPOSITION=0`` is what keeps the vLLM ROCm image's torch profile from hanging, in a test and
+    in what an agent tries on its cards alike."""
+    launched = tmp_path / "environ"
+    launched.write_bytes(b"ROCPROFILER_QUEUE_INTERPOSITION=0\0")
+    monkeypatch.setattr(local_templates, "_LAUNCH_ENVIRON", launched)
+    box = await local(cards=2)
+    [runner] = [template for template in box.provider._templates.values() if template.role == "measurement"]
+    lease = await box.lease_branch_sandbox("b02", 1)
+    assert runner.envs["ROCPROFILER_QUEUE_INTERPOSITION"] == "0"
+    assert lease.env["ROCPROFILER_QUEUE_INTERPOSITION"] == "0"
 
 
 async def test_a_toolbox_without_cards_of_its_own_refuses_a_lease(tmp_path: Path) -> None:
@@ -485,3 +516,48 @@ async def test_a_lease_with_no_guard_named_enforces(local: Make, monkeypatch: py
 
     with pytest.raises(SandboxUnavailable, match=r"card 0 by pid 4242 \(x\); card 1 by pid 4243"):
         await box.lease_branch_sandbox("agent", 1, wait_sec=0)
+
+
+# -- lease_branch_sandbox(..., wait_sec=) on every implementation: one keyword with one meaning, and a toolbox with no
+# cards to lease refuses with its own refusal whatever the wait.
+
+
+_LEASES = (
+    RealToolbox.lease_branch_sandbox,
+    LeasedToolbox.lease_branch_sandbox,
+    LocalHostedToolbox.lease_branch_sandbox,
+    HostedToolbox.lease_branch_sandbox,
+    FakeToolbox.lease_branch_sandbox,
+    LeaseBook.lease,
+    BranchLeases.lease,
+    HostedBranchLeases.lease,
+)
+
+
+@pytest.mark.parametrize("lease", _LEASES, ids=lambda lease: lease.__qualname__)
+def test_every_lease_takes_wait_sec_as_a_keyword_that_defaults_to_the_bounded_wait(lease: Callable[..., Any]) -> None:
+    parameter = inspect.signature(lease).parameters["wait_sec"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY and parameter.default is None
+
+
+@pytest.mark.parametrize("lease", _LEASES, ids=lambda lease: lease.__qualname__)
+def test_every_lease_takes_what_it_is_charged_as_as_a_keyword(lease: Callable[..., Any]) -> None:
+    """A lease class is told what to record; the toolbox's entry point records the holder's own dev lease unless told."""
+    parameter = inspect.signature(lease).parameters["charge"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    default = None if lease.__name__ == "lease_branch_sandbox" else inspect.Parameter.empty
+    assert parameter.default is default
+
+
+def _real_without_cards(tmp_path: Path) -> RealToolbox:
+    return build(tmp_path).toolbox
+
+
+@pytest.mark.parametrize("make", [_real_without_cards, lambda _tmp: FakeToolbox()], ids=["real", "fake"])
+@pytest.mark.parametrize("wait", [None, 0, 5.0])
+async def test_a_toolbox_with_no_cards_to_lease_refuses_whatever_the_wait(
+    tmp_path: Path, make: Callable[[Path], RealToolbox], wait: float | None
+) -> None:
+    with pytest.raises(RequestRejected) as refused:
+        await make(tmp_path).lease_branch_sandbox("b02", 1, wait_sec=wait)
+    assert refused.value.code == "unsupported_kind"

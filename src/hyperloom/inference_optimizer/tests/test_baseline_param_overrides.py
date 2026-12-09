@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,19 +14,15 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from hyperloom.orchestrator.actions.executors._grid_runner import (
-    sanitize_result_dir,
-    sanitize_script_name,
-)
-from hyperloom.orchestrator.actions.executors._workload_envs import (
+from hyperloom.orchestrator.actions.executors._suite.config import fixed_workload
+from hyperloom.orchestrator.actions.executors.grid._grid_inputs import sanitize_script_name
+from hyperloom.orchestrator.actions.executors.workload._workload_envs import (
     materialize_config_with_envs,
     BenchmarkTarget,
     LaunchLayer,
     MaterializeOptions,
 )
-from hyperloom.orchestrator.actions.executors.baseline import BaselineExecutor
-from hyperloom.orchestrator.actions.executors.benchmark_run.bringup import _with_cuda_graph_disabled
-from hyperloom.orchestrator.state.shared_state import SharedState
+from inference_suite import ClientPass, ClientTarget, ClientTool, client_argv
 
 
 _CLI_STUB = SimpleNamespace(
@@ -33,13 +30,6 @@ _CLI_STUB = SimpleNamespace(
     _model_has_dual_chunk_attention=lambda _model: False,
     _model_moe_runner_requires_aiter=lambda _model: False,
 )
-
-
-@pytest.fixture(autouse=True)
-def _isolate_leak_root(tmp_path_factory, monkeypatch):
-    """Pin ``INFERENCE_OPTIMIZER_LEAK_ROOTS`` to an empty sandbox so the artifact harvest does not scrape the host's ``/workspace``."""
-    sandbox = tmp_path_factory.mktemp("isolated_leak_root")
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_LEAK_ROOTS", str(sandbox))
 
 
 # Sanitization
@@ -74,36 +64,6 @@ def test_sanitize_script_name_rejects_unsafe(bad):
         sanitize_script_name(bad)
 
 
-def test_sanitize_result_dir_accepts_paths():
-    assert sanitize_result_dir("/workspace/hyperloom/runs/baseline/t1") == ("/workspace/hyperloom/runs/baseline/t1")
-    assert sanitize_result_dir("runs/baseline/t1") == "runs/baseline/t1"
-    assert sanitize_result_dir(" /tmp/leak ") == "/tmp/leak"
-
-
-def test_sanitize_result_dir_empty_returns_none():
-    assert sanitize_result_dir(None) is None
-    assert sanitize_result_dir("") is None
-    assert sanitize_result_dir("   ") is None
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "/tmp/with space",
-        "/tmp/leak;rm -rf /",
-        "/tmp/$(evil)",
-        "/tmp/leak`whoami`",
-        "/tmp/leak\nrm",
-        "/tmp/leak|rm",
-        "/tmp/leak&rm",
-        "/tmp/leak<other",
-    ],
-)
-def test_sanitize_result_dir_rejects_unsafe(bad):
-    with pytest.raises(ValueError):
-        sanitize_result_dir(bad)
-
-
 # materialize_config_with_envs honors benchmark_script after gpu_type pop
 def _write_yaml(
     path: Path,
@@ -123,7 +83,6 @@ def _write_yaml(
             "profiler": {
                 "torch_profiler": {"enabled": False},
                 "system_profiler": {"enabled": False},
-                "tracelens": {"enabled": False},
             },
             "gpu_selection": {"auto": False},
         }
@@ -285,7 +244,6 @@ def _write_yaml_with_server_args(
             "profiler": {
                 "torch_profiler": {"enabled": False},
                 "system_profiler": {"enabled": False},
-                "tracelens": {"enabled": False},
             },
             "gpu_selection": {"auto": False},
         }
@@ -353,22 +311,6 @@ def _make_ctx(params: dict) -> SimpleNamespace:
 
 def _run(coro):
     return asyncio.run(coro)
-
-
-def test_baseline_eager_fallback_save_failure_is_not_reported_as_unarmed(tmp_path, monkeypatch):
-    shared_state = SharedState(baseline_eager_fallback=True, model_path="/models/qwen")
-
-    def _disk_full(session_dir):
-        raise OSError("No space left on device")
-
-    monkeypatch.setattr(shared_state, "save", _disk_full)
-    executor = BaselineExecutor(
-        default_config_path=tmp_path / "base.yaml",
-        session_dir=tmp_path,
-        shared_state=shared_state,
-    )
-    with pytest.raises(OSError, match="No space left on device"):
-        executor._consume_eager_fallback(shared_state)
 
 
 # reference-script base layer (precedence + 0-degrade)
@@ -472,6 +414,81 @@ def test_reference_and_extra_single_value_flag_deduped_recipe_wins(tmp_path, mon
     assert "--kv-cache-dtype fp8" in args
 
 
+def _materialize_custom_tokenizer_model(tmp_path, monkeypatch, server_args: str, **launch) -> Path:
+    """Materialize a vLLM point of a model whose tokenizer is custom code, over a recipe of ``server_args``."""
+    model = tmp_path / "custom-tokenizer-model"
+    model.mkdir()
+    auto_map = {"AutoTokenizer": ["tokenization_custom.CustomTokenizer", None]}
+    (model / "config.json").write_text(json.dumps({"model_type": "custom_text", "auto_map": auto_map}))
+    _seed_reference(tmp_path, monkeypatch, server_args=server_args)
+    base = tmp_path / "base.yaml"
+    _write_yaml(base, framework="vllm", model=str(model))
+    out = tmp_path / "out"
+    out.mkdir()
+
+    with patch.dict("sys.modules", {"hyperloom.inference_optimizer.cli.model_gate": _CLI_STUB}):
+        return materialize_config_with_envs(
+            base,
+            out,
+            launch=LaunchLayer(**launch),
+            target=BenchmarkTarget(model_path=str(model), gpu_type="mi300x"),
+        )
+
+
+@pytest.mark.parametrize("opt_out", ["--no-trust-remote-code", "--no-trust_remote_code", "--no_trust_remote_code"])
+def test_reference_remote_code_opt_out_survives_a_custom_tokenizer_model(tmp_path, monkeypatch, opt_out):
+    """A recipe that turns remote code off keeps it off for a model whose tokenizer is custom code, server and client.
+
+    vLLM applies the last of a switch and its negation, so an appended ``--trust-remote-code`` would turn it back on.
+    """
+    materialized = _materialize_custom_tokenizer_model(tmp_path, monkeypatch, f"--max-model-len 4096 {opt_out}")
+
+    document = yaml.safe_load(materialized.read_text())
+    envs = document["benchmark"]["envs"]
+    args = envs["EXTRA_VLLM_ARGS"].split()
+    assert opt_out in args
+    assert "--trust-remote-code" not in args
+    assert (envs["BENCH_TRUST_REMOTE_CODE"], envs["HF_HUB_TRUST_REMOTE_CODE"]) == ("0", "0")
+    client = client_argv(
+        ClientTool("/opt/venv/bin/python", "/tools"),
+        ClientTarget("http://127.0.0.1:8888", str(tmp_path / "custom-tokenizer-model"), "m"),
+        fixed_workload(document),
+        ClientPass(seed=0, num_prompts=1, result=None),
+    )
+    assert "--trust-remote-code" not in client
+
+
+def test_an_operator_client_trust_outlives_a_reference_remote_code_opt_out(tmp_path, monkeypatch):
+    materialized = _materialize_custom_tokenizer_model(
+        tmp_path, monkeypatch, "--no-trust-remote-code", extra_envs={"BENCH_TRUST_REMOTE_CODE": "1"}
+    )
+
+    envs = yaml.safe_load(materialized.read_text())["benchmark"]["envs"]
+    assert "--trust-remote-code" not in envs["EXTRA_VLLM_ARGS"].split()
+    assert (envs["BENCH_TRUST_REMOTE_CODE"], envs["HF_HUB_TRUST_REMOTE_CODE"]) == ("1", "0")
+
+
+@pytest.mark.parametrize(
+    ("task_server_args", "operator_server_args"),
+    [("--no-trust-remote-code", ""), ("", "--no-trust-remote-code")],
+    ids=["task", "operator"],
+)
+def test_a_remote_code_opt_out_counts_from_every_layer_of_the_server_args(
+    tmp_path, monkeypatch, task_server_args, operator_server_args
+):
+    """The task's args and the operator's ``INFERENCE_OPTIMIZER_SERVER_ARGS`` turn remote code off as a recipe does."""
+    monkeypatch.setenv("INFERENCE_OPTIMIZER_SERVER_ARGS", operator_server_args)
+    materialized = _materialize_custom_tokenizer_model(
+        tmp_path, monkeypatch, "--max-model-len 4096", extra_server_args=task_server_args
+    )
+
+    envs = yaml.safe_load(materialized.read_text())["benchmark"]["envs"]
+    args = envs["EXTRA_VLLM_ARGS"].split()
+    assert "--no-trust-remote-code" in args
+    assert "--trust-remote-code" not in args
+    assert (envs["BENCH_TRUST_REMOTE_CODE"], envs["HF_HUB_TRUST_REMOTE_CODE"]) == ("0", "0")
+
+
 def test_reference_envs_do_not_clobber_existing(tmp_path, monkeypatch):
     """reference_envs use setdefault — never override a YAML/CLI-set env."""
     _seed_reference(tmp_path, monkeypatch, envs={"VLLM_ROCM_USE_AITER": "0", "VLLM_FP8_PADDING": "1"})
@@ -507,85 +524,3 @@ def test_no_reference_recipe_is_a_no_op(tmp_path, monkeypatch):
     )
 
     assert _fw_args(materialized) == ""
-
-
-class TestWithCudaGraphDisabled:
-    """Turning capture off must not cost the operator the rest of their compilation config.
-
-    vLLM merges every dotted ``--compilation-config.<field>`` into one dict and appends it to
-    argv last, so a dotted arg replaces a JSON-form ``--compilation-config`` outright.
-    """
-
-    @pytest.mark.parametrize(
-        "args,expected",
-        [
-            ("", "--compilation-config.cudagraph_mode NONE"),
-            (
-                "--max-model-len 4096",
-                "--max-model-len 4096 --compilation-config.cudagraph_mode NONE",
-            ),
-            # The capture modes grid variants and KEEP candidates actually carry.
-            (
-                '--compilation-config {"cudagraph_mode":"FULL"}',
-                '--compilation-config {"cudagraph_mode":"NONE"}',
-            ),
-            (
-                '--compilation-config={"cudagraph_mode":"PIECEWISE"}',
-                '--compilation-config={"cudagraph_mode":"NONE"}',
-            ),
-            # Every sibling field survives the merge.
-            (
-                '--compilation-config {"level":3,"cudagraph_mode":"FULL","cudagraph_capture_sizes":[1,2]}',
-                '--compilation-config {"level":3,"cudagraph_mode":"NONE","cudagraph_capture_sizes":[1,2]}',
-            ),
-            (
-                '--compilation-config {"cudagraph_capture_sizes":[17,34]} --port 8888',
-                '--compilation-config {"cudagraph_capture_sizes":[17,34],"cudagraph_mode":"NONE"} --port 8888',
-            ),
-            # Dotted args merge with each other, so appending is safe there.
-            (
-                "--compilation-config.level 3",
-                "--compilation-config.level 3 --compilation-config.cudagraph_mode NONE",
-            ),
-            ("--compilation-config.cudagraph_mode FULL", "--compilation-config.cudagraph_mode NONE"),
-            ("--compilation-config.cudagraph_mode=FULL", "--compilation-config.cudagraph_mode=NONE"),
-        ],
-    )
-    def test_vllm_capture_is_disabled_without_dropping_fields(self, args, expected):
-        assert _with_cuda_graph_disabled(args, "vllm") == expected
-
-    @pytest.mark.parametrize(
-        "args",
-        [
-            '--compilation-config {"cudagraph_mode":"NONE"}',
-            "--compilation-config.cudagraph_mode NONE",
-            # --enforce-eager forces cudagraph_mode=NONE in vLLM, so capture is already off.
-            '--enforce-eager --compilation-config {"level":3}',
-        ],
-    )
-    def test_vllm_leaves_already_captureless_args_alone(self, args):
-        assert _with_cuda_graph_disabled(args, "vllm") == args
-
-    @pytest.mark.parametrize(
-        "args",
-        [
-            "",
-            "--max-model-len 4096",
-            '--compilation-config {"cudagraph_mode":"FULL"}',
-            "--compilation-config.level 3",
-            '--compilation-config {"level":3} --compilation-config.cudagraph_mode FULL',
-        ],
-    )
-    def test_is_idempotent(self, args):
-        once = _with_cuda_graph_disabled(args, "vllm")
-        assert _with_cuda_graph_disabled(once, "vllm") == once
-
-    def test_sglang_flag_is_appended_once(self):
-        assert _with_cuda_graph_disabled("", "sglang") == "--disable-cuda-graph"
-        assert _with_cuda_graph_disabled("--disable-cuda-graph", "sglang") == "--disable-cuda-graph"
-
-    def test_sglang_longer_flag_is_not_mistaken_for_the_flag(self):
-        assert (
-            _with_cuda_graph_disabled("--disable-cuda-graph-extra", "sglang")
-            == "--disable-cuda-graph-extra --disable-cuda-graph"
-        )

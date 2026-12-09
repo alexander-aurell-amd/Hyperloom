@@ -120,23 +120,12 @@ class V6TaskConfig(TypedDict, total=False):
     architecture: V6ModelArchitecture
 
 
-class V6MetadataLangfuse(TypedDict, total=False):
-    """Live-Langfuse trace entrypoint and push receipt."""
-
-    enabled: bool
-    disabled_reason: str | None
-    trace_id: str | None
-    session_id: str | None
-    trace_url: str | None
-    counts: dict[str, int]
-
-
 class V6GradedAxes(TypedDict, total=False):
     """The axes an AgentX measurement is ranked and reported on.
 
-    ``e2e_norm_intvty_p50`` is the objective. Its guards are the tail and ``total_throughput``
-    (``hyperloom.common.agentx_objective``). ``output_tput_per_gpu`` is reported and enters no verdict. The latency
-    percentiles are the detail view: reported, never graded.
+    ``e2e_norm_intvty_p50`` is the objective. Its guards are the tail, ``total_throughput`` and the decode speed
+    derived from ``tpot_p50_ms`` (``hyperloom.common.agentx_objective``). ``output_tput_per_gpu`` is reported and
+    enters no verdict. The other latency percentiles are the detail view: reported, never graded.
 
     ``duration_seconds`` and ``request_error_rate`` are the comparability inputs. A pair is graded only when both
     replayed a window of the same length and the candidate's error rate exceeds its anchor's by no more than
@@ -178,12 +167,14 @@ class V6Grading(TypedDict, total=False):
 
     ``objective`` is a start-time mode marker (``e2e_norm_intvty_p90`` on an interactivity session), not the
     promotion axis: that is ``outcome.validation.graded_on`` / ``outcome.final.graded_on``, absent when nothing
-    was adopted and the adoption axis when nothing was validated.
+    was adopted and the adoption axis when nothing was validated. ``prompt_dataset`` is present, and true, on a
+    session whose fixed rounds sent a prompt dataset: ``task_config.isl`` and ``osl`` do not describe its requests.
     """
 
     benchmark_mode: str
     objective: str
     tput_guard: V6GradingTputGuard
+    prompt_dataset: bool
 
 
 class V6WorkflowMetadata(TypedDict, total=False):
@@ -200,15 +191,19 @@ class V6WorkflowMetadata(TypedDict, total=False):
 
 
 class V6Metadata(TypedDict, total=False):
-    """V6 task identity, configuration, versions, and trace entrypoint."""
+    """V6 task identity, configuration, and versions.
+
+    ``base_launch`` is the ``source``, ``image`` and ``topology`` of the session's frozen ``base_launch.json``, with
+    the locations in ``source`` stripped of credentials; absent for a session that froze none.
+    """
 
     exported_at_utc: str
     versions: V6MetadataVersions
     session: V6MetadataSession
     task_config: V6TaskConfig
     grading: V6Grading
-    langfuse: V6MetadataLangfuse
     workflow: V6WorkflowMetadata
+    base_launch: dict[str, Any]
     warnings: list[str]
 
 
@@ -453,7 +448,12 @@ class V6BaselineExt(TypedDict, total=False):
 
 
 class V6RooflineExt(TypedDict, total=False):
-    """``timeline[type=roofline].ext`` — one entry per analysis the event owns."""
+    """``timeline[type=roofline].ext`` — one entry per analysis the event owns.
+
+    Sessions recorded by earlier releases may also carry ``analysis.compute_bound_reprofile`` on an action,
+    ``compute_bound_reprofile`` as a run's ``attempt_reason``, and ``instrumentation`` on a profile run; nothing
+    writes them now, and readers ignore them.
+    """
 
     actions: list[dict[str, Any]]
 
@@ -491,9 +491,7 @@ class V6RooflineKernel(TypedDict, total=False):
     Recorded by reading the sidecar the analyzer wrote, at the moment the action
     that produced it settles. The table is not truncated by GPU share, because
     the kernel worth optimizing is often a cheap one running at low efficiency,
-    which is exactly what a top-N-by-cost cut removes.
-
-    ``roofline_source`` says whether a row's bound came from a model or is a placeholder."""
+    which is exactly what a top-N-by-cost cut removes."""
 
     kernel_id: str
     name: str
@@ -502,27 +500,18 @@ class V6RooflineKernel(TypedDict, total=False):
     gpu_pct: float | None
     duration_us: float | None
     call_count: int | None
-    bottleneck: str | None
     bound_type: str | None
     arithmetic_intensity: float | None
     flops_per_byte: float | None
     efficiency_percent: float | None
-    compute_utilization_pct: float | None
-    bandwidth_utilization_pct: float | None
-    roofline_name: str | None
-    roofline_source: str
-    suggestion: str
-    recommended_actions: list[str]
     reusable_native_kernel: bool
 
 
 class V6RooflineKernelTable(TypedDict, total=False):
     """A roofline action's per-kernel table with the provenance of its source."""
 
-    schema_version: str | None
     source: str
     trace_input: str
-    trace_input_type: str
     analysis_md_path: str
     kernel_candidates_path: str
     path: str
@@ -614,7 +603,6 @@ class V6BaselineProgress(TypedDict, total=False):
 
     failure_streak: int
     total_failures: int
-    arg_error_streak: int
 
 
 class V6GeakCandidate(TypedDict, total=False):
@@ -656,40 +644,6 @@ class V6Failure(TypedDict, total=False):
     stage: str
     error_class: str
     message: str
-
-
-class CriticIteration(TypedDict, total=False):
-    """One critic-agent review pass over a proposed change.
-
-    ``verdict`` reads the iteration's rulings as one line (``2 approve, 1
-    reject``) and ``verdict_counts`` carries the same distribution for callers
-    that need to count. A review turn that produced no ruling leaves both
-    empty."""
-
-    iteration_id: str
-    iter: int
-    ts: str
-    topic: str
-    verdict: str
-    verdict_counts: dict[str, int]
-    summary: str
-    request_path: str
-    judge_bundle_path: str
-    emit_path: str
-    review_path: str
-    phase: str
-    macro_cycle: int
-    framework_reviews: list[dict[str, Any]]
-
-
-class V6Critic(TypedDict, total=False):
-    """The critic agent's own run, outside the business timeline.
-
-    The per-proposal verdicts stay with the proposals they judge; this key
-    carries the agent's completed review turns -- what it reviewed and what
-    it concluded each time."""
-
-    iterations: list[CriticIteration]
 
 
 class V6FinalRecipe(TypedDict, total=False):
@@ -749,16 +703,16 @@ class SessionBreakdown(TypedDict, total=False):
     outcome: V6Outcome
     timeline: list[V6TimelineEvent]
     close: V6Close
-    critic: V6Critic
+    # The concurrency sweep's ``reports/conc_sweep_summary.json``, verbatim. Absent until a sweep runs, which is after
+    # CLOSE (``--enable-conc-sweep`` or ``hyperloom conc-sweep``); the sweep adds it each time it rewrites its report.
+    conc_sweep_summary: dict[str, Any]
 
 
 __all__ = [
-    "CriticIteration",
     "SessionBreakdown",
     "V6BaselineExt",
     "V6BaselineProgress",
     "V6Close",
-    "V6Critic",
     "V6Failure",
     "V6GeakCandidate",
     "V6GradedAxes",
@@ -766,7 +720,6 @@ __all__ = [
     "V6GradingTputGuard",
     "V6KBWriteBackExt",
     "V6Metadata",
-    "V6MetadataLangfuse",
     "V6MetadataRecovery",
     "V6MetadataSession",
     "V6MetadataVersions",

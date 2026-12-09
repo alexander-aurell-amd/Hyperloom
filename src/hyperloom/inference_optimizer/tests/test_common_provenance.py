@@ -6,16 +6,18 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 
 import pytest
 
+from hyperloom_common.gpu_card import SESSION_CARD_ENV, GpuCard
 from hyperloom.common.provenance import (
     build_provenance,
-    detect_gfx_arch,
     server_args_hash,
 )
+from hyperloom.orchestrator.tests._fixtures import MI325X_CARD, MI355X_CARD
 
 
 def _ns(**kw):
@@ -27,7 +29,6 @@ def test_env_only_mapping():
         "FRAMEWORK": "sglang",
         "GPU_TYPE": "MI355X",
         "HYPERLOOM_GFX_ARCH": "gfx950",
-        "HYPERLOOM_GRAPH_MODE": "graph_capture",
         "TP": "1",
         "EP": "8",
         "PRECISION": "bf16",
@@ -40,21 +41,10 @@ def test_env_only_mapping():
     assert p["framework"] == "sglang"
     assert p["gpu_type"] == "MI355X"
     assert p["gfx_arch"] == "gfx950"
-    assert p["graph_mode"] == "graph_capture"
     assert p["tp"] == 1 and p["ep"] == 8
     assert p["dtype"] == "bf16"
     assert p["concurrency"] == 64
     assert p["isl"] == 1024 and p["osl"] == 1024 and p["max_model_len"] == 2048
-
-
-def test_target_product_wins_over_runner_in_provenance():
-    p = build_provenance(
-        args=None,
-        env={"TARGET_GPU_TYPE": "r9700", "GPU_TYPE": "gfx12"},
-        probe=False,
-    )
-    assert p["gpu_type"] == "r9700"
-    assert p["gfx_arch"] == "gfx1201"
 
 
 def test_args_override_env():
@@ -67,7 +57,6 @@ def test_args_override_env():
         isl=1024,
         osl=2048,
         precision="fp8",
-        graph_mode="eager",
         model="/models/DeepSeek-V4-Flash",
         model_display_name="DeepSeek-V4-Flash",
     )
@@ -77,7 +66,6 @@ def test_args_override_env():
     assert p["tp"] == 1 and p["ep"] == 4
     assert p["isl"] == 1024 and p["osl"] == 2048
     assert p["dtype"] == "fp8"
-    assert p["graph_mode"] == "eager"
     assert p["model_path"] == "/models/DeepSeek-V4-Flash"
     assert p["model_name"] == "DeepSeek-V4-Flash"
 
@@ -97,7 +85,6 @@ def test_missing_degrades_to_none_never_raises():
         "framework",
         "gpu_type",
         "gfx_arch",
-        "graph_mode",
         "tp",
         "ep",
         "dtype",
@@ -120,47 +107,43 @@ def test_missing_degrades_to_none_never_raises():
     assert p["image"] is None
 
 
+def _with_card(card: GpuCard) -> dict[str, str]:
+    return {SESSION_CARD_ENV: json.dumps(dataclasses.asdict(card))}
+
+
+def _gfx(env: dict[str, str]) -> str | None:
+    return build_provenance(args=None, env=env, probe=False)["gfx_arch"]
+
+
 def test_gfx_env_normalized_and_fallback():
     # A decorated arch string is normalized to the bare gfx token.
-    assert detect_gfx_arch({"HYPERLOOM_GFX_ARCH": "gfx950:sramecc+:xnack-"}, probe=False) == "gfx950"
-    # Priority falls back to GFX_ARCH.
-    assert detect_gfx_arch({"GFX_ARCH": "gfx942"}, probe=False) == "gfx942"
-    # No env + no probe -> None (never shells out to rocminfo).
-    assert detect_gfx_arch({}, probe=False) is None
+    assert _gfx({"HYPERLOOM_GFX_ARCH": "gfx950:sramecc+:xnack-"}) == "gfx950"
+    # GFX_ARCH is not read.
+    assert _gfx({"GFX_ARCH": "gfx942"}) is None
+    # No override and no session card: nothing to record.
+    assert _gfx({}) is None
 
 
 def test_gfx_ignores_build_target_env():
     """PYTORCH_ROCM_ARCH names compile targets, not the installed device."""
     build_list = {"PYTORCH_ROCM_ARCH": "gfx90a;gfx942;gfx950;gfx1100"}
-    assert detect_gfx_arch(build_list, probe=False) is None
-    assert detect_gfx_arch({"PYTORCH_ROCM_ARCH": "gfx942"}, probe=False) is None
+    assert _gfx(build_list) is None
+    assert _gfx({"PYTORCH_ROCM_ARCH": "gfx942"}) is None
     # A real override still wins over the build target.
-    assert detect_gfx_arch({**build_list, "HYPERLOOM_GFX_ARCH": "gfx950"}, probe=False) == "gfx950"
+    assert _gfx({**build_list, "HYPERLOOM_GFX_ARCH": "gfx950"}) == "gfx950"
 
 
-def test_gfx_resolves_from_gpu_type_without_probing():
-    """--gpu-type answers the question rocminfo would, and is always present."""
-    assert detect_gfx_arch({}, gpu_type="mi355x", probe=False) == "gfx950"
-    assert detect_gfx_arch({}, gpu_type="MI300X", probe=False) == "gfx942"
-    # The session env carries it too, when args are not threaded through.
-    assert detect_gfx_arch({"GPU_TYPE": "mi325x"}, probe=False) == "gfx942"
-    # An unrecognised board must not invent an answer.
-    assert detect_gfx_arch({}, gpu_type="h100", probe=False) is None
+def test_gfx_is_the_session_cards_and_never_the_labels():
+    """A label is a name: ``mi355x`` in GPU_TYPE says nothing about the arch, the card does."""
+    assert _gfx(_with_card(MI355X_CARD)) == "gfx950"
+    assert _gfx({"GPU_TYPE": "mi355x"}) is None
+    p = build_provenance(args=None, env={"GPU_TYPE": "mi355x", **_with_card(MI325X_CARD)}, probe=False)
+    assert (p["gpu_type"], p["gfx_arch"]) == ("mi355x", "gfx942")
 
 
-def test_gfx_override_beats_gpu_type():
-    """An explicit operator override outranks the board table."""
-    assert detect_gfx_arch({"HYPERLOOM_GFX_ARCH": "gfx950"}, gpu_type="mi300x", probe=False) == "gfx950"
-
-
-def test_gfx_gpu_type_short_circuits_the_probe(monkeypatch):
-    """A resolvable gpu_type must not spawn rocminfo."""
-
-    def _boom(*a, **k):  # pragma: no cover - must never run
-        raise AssertionError("rocminfo probed despite a known gpu_type")
-
-    monkeypatch.setattr("hyperloom.common.provenance.subprocess.run", _boom)
-    assert detect_gfx_arch({}, gpu_type="mi355x", probe=True) == "gfx950"
+def test_gfx_override_beats_the_session_card():
+    """An explicit operator override outranks what the card reports."""
+    assert _gfx({"HYPERLOOM_GFX_ARCH": "gfx950", **_with_card(MI325X_CARD)}) == "gfx950"
 
 
 def test_server_args_hash_stable_and_sensitive():
@@ -172,16 +155,10 @@ def test_server_args_hash_stable_and_sensitive():
     assert server_args_hash([]) == ""
 
 
-def test_server_args_from_env_string_tokenized():
-    p = build_provenance(args=None, env={"SERVER_ARGS": "--tp 1 --mem-fraction 0.9"}, probe=False)
+def test_server_args_string_tokenized():
+    p = build_provenance(args=_ns(server_args="--tp 1 --mem-fraction 0.9"), env={}, probe=False)
     assert p["server_args"] == ["--tp", "1", "--mem-fraction", "0.9"]
     assert p["server_args_hash"]  # non-empty
-
-
-def test_server_args_from_args_list_preferred_over_env():
-    args = _ns(server_args=["--x", "1"])
-    p = build_provenance(args=args, env={"SERVER_ARGS": "--y 2"}, probe=False)
-    assert p["server_args"] == ["--x", "1"]
 
 
 def test_int_coercion_rejects_garbage():
@@ -207,35 +184,8 @@ def test_json_serializable():
 
 
 # --- probe/marker branch coverage (WP-0) -----------------------------------
-from types import SimpleNamespace
 
 import hyperloom.common.provenance as _prov
-
-
-def test_gfx_arch_probe_via_rocminfo(monkeypatch):
-    # empty env -> falls through to the rocminfo subprocess probe.
-    monkeypatch.setattr(
-        _prov.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(returncode=0, stdout="  Name:  gfx950  \n"),
-    )
-    assert detect_gfx_arch({}, probe=True) == "gfx950"
-
-
-def _rocminfo_not_installed(*a, **k):
-    raise FileNotFoundError("rocminfo not installed")
-
-
-@pytest.mark.parametrize(
-    "run",
-    [
-        pytest.param(_rocminfo_not_installed, id="subprocess_absent"),
-        pytest.param(lambda *a, **k: SimpleNamespace(returncode=1, stdout=""), id="nonzero_returncode"),
-    ],
-)
-def test_gfx_arch_probe_failure_is_none(monkeypatch, run):
-    monkeypatch.setattr(_prov.subprocess, "run", run)
-    assert detect_gfx_arch({}, probe=True) is None
 
 
 def test_read_first_line(tmp_path):
@@ -257,7 +207,7 @@ def pid1_cgroup(monkeypatch, tmp_path):
 
 def test_detect_image_env_wins_over_markers(monkeypatch):
     monkeypatch.setattr(_prov, "_read_first_line", lambda p: "myrepo/img:tag")
-    assert _prov.detect_image({"CONTAINER_IMAGE": " env/img:1 "}) == "env/img:1"
+    assert _prov.detect_image({"IMAGE": " env/img:1 "}) == "env/img:1"
 
 
 def test_detect_image_none_when_absent(pid1_cgroup):
@@ -619,3 +569,17 @@ def test_an_explicit_stamp_still_outranks_the_derivation():
     )
 
     assert patch_lever_kind({"lever_kind": "upstream_pr", "extra_server_args": "--x"}) == LEVER_UPSTREAM_PR
+
+
+def test_the_fingerprint_and_the_recorded_framework_version_read_one_pin(monkeypatch):
+    """FRAMEWORK_VERSION, which --framework-version sets, beats a framework's own <FW>_VERSION in both."""
+    from hyperloom.inference_optimizer.recipe_snapshot_constants import detect_framework_version
+
+    env = {"FRAMEWORK": "sglang", "FRAMEWORK_VERSION": "0.5.9", "SGLANG_VERSION": "0.5.1", "VLLM_VERSION": "0.21.0"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    fingerprint = _prov.detect_stack_fingerprint(env, probe=False)
+    assert (fingerprint["sglang"], fingerprint["vllm"]) == ("0.5.9", "0.21.0")
+    assert detect_framework_version("sglang") == "0.5.9"
+    assert detect_framework_version("vllm") == "0.21.0"

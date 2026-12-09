@@ -9,6 +9,7 @@ them and holds only Hyperloom's own facts.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from inference_suite.frameworks import Framework, FrameworkFacts, FrameworkKind, framework_facts
@@ -24,6 +25,15 @@ class FrameworkSpec:
     # The image's default checkout of the framework's source; ``None`` when it has none.
     source_root: str | None
     throughput_unit: str
+    # The native component the session builds the server from out of the framework checkout; ``None`` when the server
+    # is the image's.
+    native_component: str | None = None
+    # The point variables, and the CLI options appended from ``extra_args_env``, that fix what a scriptable framework's
+    # shipped script measures, which no test may change.
+    workload_envs: tuple[str, ...] = ()
+    workload_options: tuple[str, ...] = ()
+    # The variable a scriptable framework's script reads the model's registry name from; ``None`` for none.
+    model_name_env: str | None = None
 
 
 SERVING = FrameworkKind.SERVING.value
@@ -59,6 +69,43 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         repo_url="https://github.com/xdit-project/xDiT.git",
         source_root="/app/xDiT/",
         throughput_unit="img/s",
+        model_name_env="XDIT_MODEL_NAME",
+        workload_envs=(
+            "XDIT_MODEL_NAME",
+            "XDIT_MODEL_ARG",
+            "XDIT_PROMPT",
+            "XDIT_INPUT_IMAGE",
+            "XDIT_SEED",
+            "XDIT_HEIGHT",
+            "XDIT_WIDTH",
+            "XDIT_NUM_STEPS",
+            "XDIT_GUIDANCE_SCALE",
+            "XDIT_MAX_SEQ_LEN",
+            "XDIT_WARMUP_CALLS",
+            "XDIT_NUM_ITERATIONS",
+        ),
+        workload_options=(
+            "--model",
+            "--prompt",
+            "--input_images",
+            "--seed",
+            "--height",
+            "--width",
+            "--num_inference_steps",
+            "--guidance_scale",
+            "--max_sequence_length",
+            "--warmup_calls",
+            "--num_iterations",
+            "--output_directory",
+        ),
+    ),
+    Framework.LLAMACPP.value: FrameworkSpec(
+        name=Framework.LLAMACPP.value,
+        extra_args_env="EXTRA_LLAMACPP_ARGS",
+        repo_url="https://github.com/ggml-org/llama.cpp.git",
+        source_root=None,
+        throughput_unit="tok/s",
+        native_component="llamacpp",
     ),
     Framework.CUSTOM.value: FrameworkSpec(
         name=Framework.CUSTOM.value,
@@ -71,6 +118,9 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
 
 DEFAULT_FRAMEWORK = Framework.SGLANG.value
 
+#: The session's framework: the CLI settles it at start and resume and exports it to every process the session runs.
+SESSION_FRAMEWORK_ENV = "FRAMEWORK"
+
 # Server option that sets the engine's random seed. sglang draws a fresh one at
 # every start when it is not given; ATOM takes none. Frameworks absent here have none.
 SEED_FLAGS: dict[str, str] = {"sglang": "--random-seed", "vllm": "--seed"}
@@ -79,6 +129,21 @@ SEED_FLAGS: dict[str, str] = {"sglang": "--random-seed", "vllm": "--seed"}
 def names() -> tuple[str, ...]:
     """Return the canonical tuple of supported framework names."""
     return tuple(FRAMEWORKS)
+
+
+def session_framework() -> str:
+    """The framework this session serves, from :data:`SESSION_FRAMEWORK_ENV`.
+
+    Raises:
+        RuntimeError: The variable is unset or blank, so this process runs outside a session's settled environment.
+    """
+    framework = os.environ.get(SESSION_FRAMEWORK_ENV, "").strip().lower()
+    if not framework:
+        raise RuntimeError(
+            f"{SESSION_FRAMEWORK_ENV} is not set: the session's framework is settled by `hyperloom optimize` and "
+            f"exported to the processes it starts; set {SESSION_FRAMEWORK_ENV} to run this outside one"
+        )
+    return framework
 
 
 def is_supported(framework: str | None) -> bool:
@@ -122,9 +187,47 @@ def source_root(framework: str) -> str | None:
     return _registered_spec(framework).source_root
 
 
+def loads_model_file(framework: str | None) -> bool:
+    """Return whether ``framework`` loads a model file itself (llama.cpp's GGUF) rather than a checkpoint an HF loader
+    reads."""
+    return _facts(_spec_or_default(framework)).model_file is not None
+
+
+def served_model(framework: str | None, model_path: str) -> str:
+    """Return what ``framework``'s model flag names for the model at ``model_path``: the path, or the one model file
+    in it for a framework that loads a file itself.
+
+    Raises:
+        ModelFileError: When the directory holds no such file, or more than one model.
+    """
+    return _facts(_spec_or_default(framework)).served_model(model_path)
+
+
+def native_server(framework: str | None) -> FrameworkFacts | None:
+    """Return the launch facts of ``framework`` when its server is a native program, ``None`` when it runs as a
+    module of the serving interpreter, launches no server, or is not registered."""
+    spec = FRAMEWORKS.get(str(framework or "").strip().lower())
+    facts = None if spec is None else _facts(spec)
+    command = None if facts is None else facts.server_command
+    return facts if command is not None and command.native else None
+
+
+def native_component(framework: str) -> str | None:
+    """Return the native component a session of ``framework`` builds its server from, or ``None`` when it builds none."""
+    spec = FRAMEWORKS.get(framework.strip().lower())
+    return None if spec is None else spec.native_component
+
+
 def repo_url(framework: str) -> str:
     """Return ``framework``'s upstream repo URL, or ``""`` when it has none."""
     return _registered_spec(framework).repo_url or ""
+
+
+def torch_profiled(framework: str | None) -> bool:
+    """Return whether ``framework`` can be profiled: Hyperloom ships a profile configuration only for a framework that
+    runs under the torch profiler, which a native server does not."""
+    command = _facts(_spec_or_default(framework)).server_command
+    return command is None or not command.native
 
 
 def shipped_config_name(kind: str, framework: str) -> str:
@@ -154,6 +257,11 @@ def expert_parallel_flag(framework: str | None) -> tuple[str, tuple[str, ...], b
     spec = next(spec for spec in FRAMEWORKS.values() if spec.extra_args_env == env_name)
     flag = _facts(spec).expert_parallel
     return None if flag is None else (flag.flag, flag.aliases, flag.takes_size)
+
+
+def model_name_env(framework: str) -> str | None:
+    """Return the variable ``framework``'s shipped script reads the model's registry name from, ``None`` for none."""
+    return _registered_spec(framework).model_name_env
 
 
 def throughput_unit(framework: str | None) -> str:

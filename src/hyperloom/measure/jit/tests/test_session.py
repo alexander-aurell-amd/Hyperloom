@@ -21,7 +21,7 @@ import pytest
 
 from hyperloom.measure.jit import session as jit_session
 from hyperloom.measure.jit.builds import BuildLog, scan_builds
-from hyperloom.measure.jit_kinds import AITER_CPP, AITER_JIT, DISABLED, HIT, MISS, TRITON, VERIFY_FAILED
+from hyperloom.measure.jit_kinds import AITER_CPP, AITER_JIT, DISABLED, FLYDSL, HIT, MISS, TRITON, VERIFY_FAILED
 from hyperloom.measure.jit.session import GivenModules, JitCacheSession, KindPlan
 from hyperloom.measure.jit.store import DirJitStore
 from hyperloom.measure.jit.tests.triton_cache import PRODUCTS, RELEASES, find_kernel, get_group, put_kernel
@@ -65,6 +65,15 @@ def _listed(tmp_path: Path, name: str, kind: str) -> list[str]:
     return sorted(json.loads((tmp_path / name / "out" / kind / "manifest.json").read_text())["files"])
 
 
+def _published_module_a(store: DirJitStore, tmp_path: Path, data: bytes) -> None:
+    """A first test, ``one``, that compiled ``module_a.so`` holding ``data`` and published what it compiled."""
+    first = _session(store, tmp_path, "one", plans=[KindPlan(AITER_JIT, KEY)])
+    first.seed()
+    _write(_dirs(first)["AITER_JIT_DIR"], "module_a.so", data)
+    first.collect()
+    _publish(store, first, tmp_path, "one")
+
+
 @pytest.fixture
 def store(tmp_path) -> DirJitStore:
     return DirJitStore(tmp_path / "store")
@@ -105,11 +114,7 @@ def test_the_second_test_is_given_what_the_first_compiled_and_has_nothing_left_t
 
 
 def test_a_second_test_that_compiles_one_more_module_extends_the_snapshot_and_names_its_parent(store, tmp_path) -> None:
-    first = _session(store, tmp_path, "one", plans=[KindPlan(AITER_JIT, KEY)])
-    first.seed()
-    _write(_dirs(first)["AITER_JIT_DIR"], "module_a.so", b"a")
-    first.collect()
-    _publish(store, first, tmp_path, "one")
+    _published_module_a(store, tmp_path, b"a")
     second = _session(store, tmp_path, "two", plans=[KindPlan(AITER_JIT, KEY)])
     second.seed()
     _write(_dirs(second)["AITER_JIT_DIR"], "module_b.so", b"b")
@@ -196,11 +201,7 @@ def test_the_prebuilt_modules_of_the_image_are_linked_in_and_a_cached_module_of_
 
 
 def test_a_file_the_test_changed_under_a_name_the_snapshot_holds_is_not_contributed(store, tmp_path) -> None:
-    first = _session(store, tmp_path, "one", plans=[KindPlan(AITER_JIT, KEY)])
-    first.seed()
-    _write(_dirs(first)["AITER_JIT_DIR"], "module_a.so", b"original")
-    first.collect()
-    _publish(store, first, tmp_path, "one")
+    _published_module_a(store, tmp_path, b"original")
     second = _session(store, tmp_path, "two", plans=[KindPlan(AITER_JIT, KEY)])
     second.seed()
     _write(_dirs(second)["AITER_JIT_DIR"], "module_a.so", b"rebuilt differently")
@@ -216,33 +217,6 @@ def test_a_file_the_test_changed_under_a_name_the_snapshot_holds_is_not_contribu
         and hashlib.sha256(b"rebuilt differently").hexdigest() not in staged
     )
     assert report.kinds[0].contribution.files == 1, "only the new module counts as new"
-
-
-def test_a_tampered_cache_is_dropped_with_a_note_and_the_test_builds_cold_and_still_contributes(
-    store, tmp_path
-) -> None:
-    first = _session(store, tmp_path, "one", plans=[KindPlan(AITER_JIT, KEY)])
-    first.seed()
-    _write(_dirs(first)["AITER_JIT_DIR"], "module_a.so", MODULE)
-    first.collect()
-    _publish(store, first, tmp_path, "one")
-    blob = store.root / "blobs" / hashlib.sha256(MODULE).hexdigest()[:2] / hashlib.sha256(MODULE).hexdigest()
-    blob.chmod(0o644)
-    blob.write_bytes(bytes(reversed(MODULE)))
-
-    second = _session(store, tmp_path, "two", plans=[KindPlan(AITER_JIT, KEY)])
-    second.seed()
-
-    directory = _dirs(second)["AITER_JIT_DIR"]
-    report = second.report(NO_BUILDS)
-    assert report.kinds[0].state == VERIFY_FAILED and report.kinds[0].seed_files == 0
-    assert any(
-        "module_a.so: the bytes are not the 16 bytes whose hash is listed; ignored" in note for note in report.notes
-    )
-    assert list(directory.iterdir()) == [], "no file of the tampered cache reaches the server"
-    _write(directory, "module_a.so", MODULE)  # the test builds it cold
-    second.collect()
-    assert second.report(NO_BUILDS).kinds[0].contribution is not None
 
 
 def test_a_store_that_cannot_be_read_is_a_note_and_a_cold_start_not_a_failed_test(tmp_path) -> None:
@@ -334,11 +308,7 @@ def test_the_report_carries_what_the_logs_say_aiter_built(store, tmp_path) -> No
 
 
 def test_a_kind_the_key_does_not_cover_is_given_the_cache_and_stages_nothing(store, tmp_path) -> None:
-    first = _session(store, tmp_path, "one", plans=[KindPlan(AITER_JIT, KEY)])
-    first.seed()
-    _write(_dirs(first)["AITER_JIT_DIR"], "module_a.so", b"a")
-    first.collect()
-    _publish(store, first, tmp_path, "one")
+    _published_module_a(store, tmp_path, b"a")
     reason = "the test carries patched code that the key does not cover"
     second = _session(store, tmp_path, "two", plans=[KindPlan(AITER_JIT, KEY, read_only=reason)])
     second.seed()
@@ -428,11 +398,7 @@ def test_a_compiler_that_writes_the_same_bytes_again_has_changed_nothing_and_a_d
 
 
 def test_a_file_of_the_same_size_and_time_but_other_content_is_a_change(store, tmp_path) -> None:
-    first = _session(store, tmp_path, "one", plans=[KindPlan(AITER_JIT, KEY)])
-    first.seed()
-    _write(_dirs(first)["AITER_JIT_DIR"], "module_a.so", b"original")
-    first.collect()
-    _publish(store, first, tmp_path, "one")
+    _published_module_a(store, tmp_path, b"original")
     second = _session(store, tmp_path, "two", plans=[KindPlan(AITER_JIT, KEY)])
     second.seed()
     path = _dirs(second)["AITER_JIT_DIR"] / "module_a.so"
@@ -576,3 +542,100 @@ def test_a_session_whose_patch_touches_nothing_has_no_stale_module_and_links_eve
 
     assert (_dirs(session)["AITER_JIT_DIR"] / "module_a.so").is_symlink()
     assert session.touched == frozenset() and session.stale_modules(NO_BUILDS) == []
+
+
+FLYDSL_KEY = "c" * 64
+PREBUILT_LAUNCH = f"gemm_a16w16_{'1' * 32}/{'2' * 16}.pkl"
+
+
+def _image_flydsl_cache(tmp_path: Path) -> Path:
+    """aiter's ``jit/flydsl_cache`` in the image: prebuilt launches, the locks FlyDSL keeps beside them, and a stray file."""
+    image = tmp_path / "image" / "aiter" / "jit" / "flydsl_cache"
+    _write(image, PREBUILT_LAUNCH, b"prebuilt pickle")
+    _write(image, PREBUILT_LAUNCH.replace(".pkl", ".lock"), b"")
+    _write(image, "README", b"not a launch")
+    return image
+
+
+def test_the_images_prebuilt_flydsl_launches_stay_visible_in_the_tests_own_directory_and_are_never_contributed(
+    store, tmp_path
+) -> None:
+    image = _image_flydsl_cache(tmp_path)
+    plans = [KindPlan(FLYDSL, FLYDSL_KEY, prebuilt=image)]
+    first = _session(store, tmp_path, "one", plans=plans)
+    first.seed()
+    own = _dirs(first)["FLYDSL_RUNTIME_CACHE_DIR"]
+
+    linked = own / PREBUILT_LAUNCH
+    assert linked.is_symlink() and linked.read_bytes() == b"prebuilt pickle", "redirecting FlyDSL hides nothing"
+    assert not linked.parent.is_symlink(), "the launch's directory is the test's own, so what FlyDSL adds stays there"
+    assert not (own / "README").exists() and not (own / PREBUILT_LAUNCH.replace(".pkl", ".lock")).exists()
+    beside = PREBUILT_LAUNCH.replace("2" * 16, "3" * 16)
+    _write(own, beside, b"a call compiled beside the prebuilt ones")
+    _write(own, f"launch_{'4' * 32}/{'5' * 16}.pkl", b"a monokernel launch")
+    first.collect()
+
+    (kind,) = first.report(NO_BUILDS).kinds
+    assert kind.contribution is not None and kind.contribution.files == 2, "the prebuilt launch is the image's"
+    assert _listed(tmp_path, "one", "flydsl") == sorted([beside, f"launch_{'4' * 32}/{'5' * 16}.pkl"])
+    assert sorted(p.relative_to(image).as_posix() for p in image.rglob("*") if p.is_file()) == sorted(
+        ["README", PREBUILT_LAUNCH, PREBUILT_LAUNCH.replace(".pkl", ".lock")]
+    ), "nothing was written into the image"
+    _publish(store, first, tmp_path, "one")
+
+    second = _session(store, tmp_path, "two", plans=plans)
+    second.seed()
+    again = _dirs(second)["FLYDSL_RUNTIME_CACHE_DIR"]
+    assert second.report(NO_BUILDS).kinds[0].state == HIT
+    assert (again / beside).read_bytes() == b"a call compiled beside the prebuilt ones" and not (
+        again / beside
+    ).is_symlink()
+    assert (again / PREBUILT_LAUNCH).is_symlink(), "the cache's launches and the image's sit side by side"
+
+
+def test_a_launch_the_cache_gave_is_not_replaced_by_the_images_copy_of_the_same_name(store, tmp_path) -> None:
+    image = _image_flydsl_cache(tmp_path)
+    first = _session(store, tmp_path, "one", plans=[KindPlan(FLYDSL, FLYDSL_KEY)])
+    first.seed()
+    _write(_dirs(first)["FLYDSL_RUNTIME_CACHE_DIR"], PREBUILT_LAUNCH, b"what the cache holds")
+    first.collect()
+    _publish(store, first, tmp_path, "one")
+
+    second = _session(store, tmp_path, "two", plans=[KindPlan(FLYDSL, FLYDSL_KEY, prebuilt=image)])
+    second.seed()
+
+    given = _dirs(second)["FLYDSL_RUNTIME_CACHE_DIR"] / PREBUILT_LAUNCH
+    assert not given.is_symlink() and given.read_bytes() == b"what the cache holds"
+
+
+def test_a_prebuilt_directory_that_is_gone_links_nothing(store, tmp_path) -> None:
+    session = _session(store, tmp_path, plans=[KindPlan(FLYDSL, FLYDSL_KEY, prebuilt=tmp_path / "nowhere")])
+    session.seed()
+
+    assert list(_dirs(session)["FLYDSL_RUNTIME_CACHE_DIR"].iterdir()) == []
+
+
+#: A launch in FlyDSL 0.5.x's layout (``<function>/<sha256>.pkl``, v0.5.0 to v0.5.4), as aiter on ``main`` ships them.
+PREBUILT_LAUNCH_05 = f"gemm_a16w16/{'6' * 64}.pkl"
+
+
+def test_prebuilt_launches_in_flydsl_05s_layout_are_linked_and_what_flydsl_adds_beside_them_is_contributed(
+    store, tmp_path
+) -> None:
+    image = tmp_path / "image" / "aiter" / "jit" / "flydsl_cache"
+    _write(image, PREBUILT_LAUNCH_05, b"prebuilt pickle")
+    _write(image, PREBUILT_LAUNCH_05.replace(".pkl", ".lock"), b"")
+    _write(image, f"gemm_a16w16/.{'6' * 64}.pkl.x1y2z3.tmp", b"half written")
+    session = _session(store, tmp_path, "one", plans=[KindPlan(FLYDSL, FLYDSL_KEY, prebuilt=image)])
+    session.seed()
+    own = _dirs(session)["FLYDSL_RUNTIME_CACHE_DIR"]
+
+    assert sorted(p.relative_to(own).as_posix() for p in own.rglob("*") if p.is_file()) == [PREBUILT_LAUNCH_05]
+    assert (own / PREBUILT_LAUNCH_05).is_symlink() and not (own / "gemm_a16w16").is_symlink()
+    beside = f"gemm_a16w16/{'7' * 64}.pkl"
+    _write(own, beside, b"a call compiled beside the prebuilt one")
+    session.collect()
+
+    (kind,) = session.report(NO_BUILDS).kinds
+    assert kind.contribution is not None and kind.contribution.files == 1
+    assert _listed(tmp_path, "one", "flydsl") == [beside]

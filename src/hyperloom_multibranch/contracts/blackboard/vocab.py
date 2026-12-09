@@ -10,6 +10,10 @@ from enum import Enum
 #: The branch the integrator owns; every other branch is a specialist's.
 INTEGRATION_BRANCH = "integration"
 _NOT_STACKABLE = "not_stackable"
+#: The cause a ``STOP`` lineage event names for a branch whose specialist gave up.
+GAVE_UP_CAUSE = "gave_up"
+#: What that stop says of a specialist that gave up because its process kept crashing, before the count of crashes.
+GAVE_UP_AFTER_CRASHES = "its specialist gave up after"
 
 
 class Role(str, Enum):
@@ -210,20 +214,16 @@ class FrontierBasis(str, Enum):
     still pay off; ``new`` the floor of a branch too young to have a trend; ``repair`` the gain of the blocked
     candidate a young repair branch was opened to repair; ``pending`` the gain of a measured candidate waiting for its
     confirm; ``headroom`` the roofline bound that capped any of them; ``amdahl`` the most that speeding up the head's
-    largest op could gain, which capped any of them. ``prior`` and ``custom`` decode older sessions' scores, which
-    rested on what similar archived branches still gained and on a formula other than the built-in one; no score
-    rests on them now.
+    largest op could gain, which capped any of them.
     """
 
     TREND = "trend"
-    PRIOR = "prior"
     OBSERVING = "observing"
     NEW = "new"
     REPAIR = "repair"
     PENDING = "pending"
     HEADROOM = "headroom"
     AMDAHL = "amdahl"
-    CUSTOM = "custom"
 
 
 class UnfinishedReason(str, Enum):
@@ -237,6 +237,8 @@ class UnfinishedReason(str, Enum):
 __all__ = [
     "COMMITTING",
     "FAILED_MERGES",
+    "GAVE_UP_AFTER_CRASHES",
+    "GAVE_UP_CAUSE",
     "INTEGRATION_BRANCH",
     "INTEGRATION_CONCLUSIONS",
     "LINEAGE_STARTS",

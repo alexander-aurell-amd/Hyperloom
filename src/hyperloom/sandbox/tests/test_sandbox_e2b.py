@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -24,11 +27,10 @@ import e2b
 import pytest
 
 from hyperloom.sandbox import CreateOptions, OutputSinks, RunSettings
-from hyperloom.sandbox.e2b import E2BSandboxProvider, RetryPolicy, _LineSink
+from hyperloom.sandbox.e2b import E2BSandboxProvider, RetryPolicy, _E2BSandbox, _LineSink
 from hyperloom.sandbox.socket import (
     IDEMPOTENCY_KEY,
     PENDING_TIMEOUT_KEY,
-    WORKSPACE_KEY,
     SandboxCreateFailed,
     SandboxDenied,
     SandboxGone,
@@ -54,6 +56,8 @@ def _listed(sandbox_id: str, metadata: dict[str, str]) -> dict[str, Any]:
         "diskSizeMB": 1024,
         "state": "running",
         "metadata": metadata,
+        "pausedRetentionSeconds": None,
+        "expiresAt": None,
     }
 
 
@@ -396,6 +400,86 @@ def test_a_pending_timeout_of_a_create_without_a_key_is_asked_again_without_one(
     ]
 
 
+# -- metadata the host adds to every create ------------------------------------------------------------------------
+#: What a host adds; the value is recognisable, so a leak into a log or an error is found by a substring search.
+ADDED = {"agent-sandbox.io/workspace": "sentinel-workspace-4242", "team.example/cost-center": "cc-7"}
+
+
+def _metadata_sent(service: _Service) -> list[dict[str, str]]:
+    return [call.body["metadata"] for call in service.calls("POST", "/v2/sandboxes")]
+
+
+@pytest.fixture
+def adding(service: _Service) -> E2BSandboxProvider:
+    keys = {"dev": KEY_DEV, "measurement": KEY_MEASUREMENT}
+    return E2BSandboxProvider(keys, api_url=service.url, sandbox_url=service.url, retry=FAST, metadata=dict(ADDED))
+
+
+def test_the_added_metadata_is_on_every_send_of_a_create_beside_the_callers_own(
+    service: _Service, adding: E2BSandboxProvider, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The first send, its replay after a cut and the send under a fresh key after a pending timeout all carry it."""
+    caplog.set_level(logging.DEBUG)
+    service.reply("POST", "/v2/sandboxes", GATEWAY_CUTS[0], PENDING_TIMEOUT_REFUSAL, (201, SANDBOX))
+    given = {IDEMPOTENCY_KEY: "k-1", "hyperloom.run-id": "run-1"}
+    sb = _create(adding, metadata=given, options=CreateOptions(wait_sec=5))
+    assert sb.sandbox_id == "sbx-1"
+    assert _keys_sent(service) == ["k-1", "k-1", "k-1:p1"]
+    for sent in _metadata_sent(service):
+        assert {key: sent[key] for key in ADDED} == ADDED
+        assert sent["hyperloom.run-id"] == "run-1" and PENDING_TIMEOUT_KEY in sent
+        assert set(sent) == {*ADDED, IDEMPOTENCY_KEY, PENDING_TIMEOUT_KEY, "hyperloom.run-id"}
+    assert given == {IDEMPOTENCY_KEY: "k-1", "hyperloom.run-id": "run-1"}, "the caller's mapping is not changed"
+    assert ADDED["agent-sandbox.io/workspace"] not in caplog.text + repr(adding)
+
+
+def test_without_added_metadata_a_create_sends_what_it_always_did(
+    service: _Service, provider: E2BSandboxProvider
+) -> None:
+    service.reply("POST", "/v2/sandboxes", (201, SANDBOX))
+    _create(provider, metadata={IDEMPOTENCY_KEY: "k-1", "a": "b"}, options=CreateOptions(wait_sec=5))
+    assert _metadata_sent(service) == [{IDEMPOTENCY_KEY: "k-1", "a": "b", PENDING_TIMEOUT_KEY: "5"}]
+
+
+def test_a_key_the_caller_also_sends_is_the_callers(service: _Service) -> None:
+    """The host cannot supply a key Hyperloom writes; should a caller send one the host added, the caller's wins."""
+    shared = {"team.example/shared": "host"}
+    keys = {"dev": KEY_DEV}
+    provider = E2BSandboxProvider(keys, api_url=service.url, sandbox_url=service.url, retry=FAST, metadata=shared)
+    service.reply("POST", "/v2/sandboxes", (201, SANDBOX))
+    _create(provider, metadata={"team.example/shared": "caller"})
+    assert _metadata_sent(service)[0]["team.example/shared"] == "caller"
+
+
+def test_find_does_not_carry_the_added_metadata(service: _Service, adding: E2BSandboxProvider) -> None:
+    """A sandbox made before the host set it is still this run's, so a find matches on the caller's pairs alone."""
+    service.reply("GET", "/v2/sandboxes", (200, [_listed("sbx-a", {"k": "v"})]))
+    assert [info.sandbox_id for info in adding.find({"k": "v"}, role="dev")] == ["sbx-a"]
+    (call,) = service.calls("GET", "/v2/sandboxes")
+    assert unquote(call.query["metadata"][0]) == "k=v"
+
+
+_URLS = {"api_url": "http://api.invalid", "sandbox_url": "http://sandboxes.invalid"}
+
+
+@pytest.mark.parametrize(
+    ("added", "named"),
+    [
+        ({IDEMPOTENCY_KEY: "fixed"}, IDEMPOTENCY_KEY),
+        ({PENDING_TIMEOUT_KEY: "60"}, PENDING_TIMEOUT_KEY),
+        ({"hyperloom.purpose": "dev"}, "hyperloom.purpose"),
+        ({"team.example/n": 3}, "team.example/n"),
+    ],
+    ids=["idempotency_key", "pending_timeout", "hyperloom_prefix", "not_a_string"],
+)
+def test_the_provider_refuses_added_metadata_that_breaks_a_rule_naming_the_key(
+    added: dict[str, object], named: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(named)) as refused:
+        E2BSandboxProvider({"dev": KEY_DEV}, **_URLS, metadata=added)  # type: ignore[arg-type]
+    assert str(next(iter(added.values()))) not in str(refused.value)
+
+
 @pytest.mark.parametrize(
     "answers",
     [
@@ -585,11 +669,12 @@ def test_find_pages_through_the_listing_and_filters_running_sandboxes(
     assert second.query["nextToken"] == ["t2"]
 
 
-def test_a_role_without_a_key_is_denied_before_any_request(service: _Service, provider: E2BSandboxProvider) -> None:
-    with pytest.raises(SandboxDenied, match="subrun"):
-        provider.create("dev", role="subrun", timeout_sec=60, metadata={})
+def test_a_role_without_a_key_is_denied_before_any_request(service: _Service) -> None:
+    provider = E2BSandboxProvider({"dev": KEY_DEV}, api_url=service.url, sandbox_url=service.url, retry=FAST)
+    with pytest.raises(SandboxDenied, match="measurement"):
+        provider.create("dev", role="measurement", timeout_sec=60, metadata={})
     with pytest.raises(SandboxDenied):
-        provider.find({}, role="subrun")
+        provider.find({}, role="measurement")
     assert service.seen == []
 
 
@@ -614,71 +699,6 @@ def test_a_blank_service_url_is_refused(blank: str) -> None:
     variable = "E2B_API_URL" if blank == "api_url" else "E2B_SANDBOX_URL"
     with pytest.raises(ValueError, match=f"^{variable} is not set"):
         E2BSandboxProvider({"dev": KEY_DEV}, **urls)
-
-
-#: The workspace a SaFE key used directly names, and the variable that sets it.
-WORKSPACE = "top-models"
-WORKSPACE_ENV = "HYPERLOOM_SANDBOX_WORKSPACE"
-
-
-def test_the_workspace_goes_with_every_create_and_a_workspace_the_caller_names_wins(service: _Service) -> None:
-    keys = {"dev": KEY_DEV, "measurement": KEY_MEASUREMENT}
-    provider = E2BSandboxProvider(keys, api_url=service.url, sandbox_url=service.url, retry=FAST, workspace=WORKSPACE)
-    service.reply("POST", "/v2/sandboxes", (201, SANDBOX))
-    given = {"a": "b"}
-    provider.create("dev", role="dev", timeout_sec=60, metadata=given)
-    provider.create("dev", role="measurement", timeout_sec=60, metadata={IDEMPOTENCY_KEY: "k-1"})
-    provider.create("dev", role="dev", timeout_sec=60, metadata={WORKSPACE_KEY: "other"})
-    assert [call.body["metadata"] for call in service.calls("POST", "/v2/sandboxes")] == [
-        {"a": "b", WORKSPACE_KEY: WORKSPACE, PENDING_TIMEOUT_KEY: "60"},
-        {IDEMPOTENCY_KEY: "k-1", WORKSPACE_KEY: WORKSPACE, PENDING_TIMEOUT_KEY: "60"},
-        {WORKSPACE_KEY: "other", PENDING_TIMEOUT_KEY: "60"},
-    ]
-    assert given == {"a": "b"}, "the caller's mapping is not changed"
-
-
-def test_a_blank_workspace_is_refused() -> None:
-    with pytest.raises(ValueError, match="workspace is blank"):
-        E2BSandboxProvider(
-            {"dev": KEY_DEV}, api_url=NOWHERE["E2B_API_URL"], sandbox_url=NOWHERE["E2B_SANDBOX_URL"], workspace="  "
-        )
-
-
-#: How the service refuses a create by a key whose user may create in several workspaces when it names none (a 400
-#: ``workspace_required``), in the E2B error body (the SDK requires its ``code`` and ``message``, and keeps only
-#: ``message``): the reason alone, or first, as the service words its other reasons.
-WORKSPACE_REQUIRED_BODIES = [
-    {"code": 400, "message": "workspace_required"},
-    {"code": 400, "reason": "workspace_required", "message": "workspace_required: the user is in 5 workspaces"},
-]
-
-
-@pytest.mark.parametrize("body", WORKSPACE_REQUIRED_BODIES, ids=["bare", "with_reason"])
-def test_a_create_refused_for_want_of_a_workspace_names_the_variable_and_is_not_replayed(
-    service: _Service, provider: E2BSandboxProvider, body: dict[str, Any]
-) -> None:
-    service.reply("POST", "/v2/sandboxes", (400, body), (201, SANDBOX))
-    with pytest.raises(SandboxDenied) as refused:
-        _create(provider, metadata={IDEMPOTENCY_KEY: "k-1"})
-    said = str(refused.value)
-    assert WORKSPACE_ENV in said and "'dev' key" in said and "named none" in said
-    assert "workspace_required" in said, "the service's own reason is kept"
-    assert KEY_DEV not in said
-    assert len(service.calls("POST", "/v2/sandboxes")) == 1
-
-
-def test_a_workspace_refused_although_one_was_sent_says_which_and_another_refusal_is_left_as_it_is(
-    service: _Service,
-) -> None:
-    keys = {"measurement": KEY_MEASUREMENT}
-    provider = E2BSandboxProvider(keys, api_url=service.url, sandbox_url=service.url, retry=FAST, workspace=WORKSPACE)
-    service.reply("POST", "/v2/sandboxes", (400, WORKSPACE_REQUIRED_BODIES[0]))
-    with pytest.raises(SandboxDenied, match=f"named '{WORKSPACE}': set {WORKSPACE_ENV}"):
-        provider.create("t", role="measurement", timeout_sec=60, metadata={})
-    service.reply("POST", "/v2/sandboxes", (400, {"code": 400, "message": "template_not_allowed"}))
-    with pytest.raises(SandboxDenied) as refused:
-        provider.create("t", role="measurement", timeout_sec=60, metadata={})
-    assert str(refused.value) == "400: template_not_allowed"
 
 
 class _Refusing:
@@ -759,3 +779,24 @@ def test_chunks_reach_the_callback_as_whole_lines() -> None:
     sink.flush()
     assert lines == ["hello\n", "world\n", "\n", "last"]
     _LineSink(None).feed("ignored")
+
+
+def test_list_entries_reads_a_link_as_a_link_whatever_the_service_says_it_points_at() -> None:
+    def entry(name: str, kind: e2b.FileType | None, size: int, target: str | None = None) -> e2b.EntryInfo:
+        when = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        return e2b.EntryInfo(name, kind, f"/out/files/{name}", size, 0, "rw-r--r--", "u", "g", when, target)
+
+    listed = [
+        entry("z.log", e2b.FileType.FILE, 7),
+        entry("escape", e2b.FileType.DIR, 0, "/etc"),
+        entry("round", e2b.FileType.DIR, 4096),
+        entry("odd", None, -1),
+    ]
+    handle = SimpleNamespace(sandbox_id="sbx-1", files=SimpleNamespace(list=lambda path: listed))
+    sandbox = _E2BSandbox(handle, control=None)  # type: ignore[arg-type]
+    assert [(e.name, e.kind, e.size) for e in sandbox.list_entries("/out/files")] == [
+        ("escape", "link", 0),
+        ("odd", "other", 0),
+        ("round", "dir", 4096),
+        ("z.log", "file", 7),
+    ]

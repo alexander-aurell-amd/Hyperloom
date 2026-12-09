@@ -17,7 +17,7 @@ from kernelforge.knowledge.kb_store.identity.kernel_recipe import (
     kernel_recipe_canonical_id,
 )
 from kernelforge.workflows.flydsl_rewrite import driver_contract, identity as rewrite_identity, kb
-from kernelforge.knowledge.kb_store import record_store
+from kernelforge.knowledge.kb_store import record_store, warmstart_policy
 from kernelforge.knowledge.kb_store.recipe import (
     KernelRecipeKB,
     candidate_session_id as build_candidate_session_id,
@@ -38,12 +38,9 @@ VLLM_VERSION = framework_version("vllm")
 SOFTMAX_IDENTITY = f"kernel:flydsl:softmax:vllm:{VLLM_VERSION}:flydsl:mi355x"
 
 
-def _local_config(tmp_path, spec, **knowledge_kwargs):
+def _local_config(tmp_path, spec, **ambient_env):
     knowledge = KnowledgeConfig.from_env(
-        {},
-        mode="local",
-        local_root=tmp_path / "local-knowledge",
-        **knowledge_kwargs,
+        {"KNOWLEDGE_LOCAL_ROOT": str(tmp_path / "local-knowledge"), **ambient_env}, mode="local"
     )
     return knowledge, Config.from_env(
         workspace=spec.workspace,
@@ -206,11 +203,12 @@ def test_the_same_port_on_another_gpu_is_a_different_identity(tmp_path, monkeypa
     store = _use_in_memory_kb_store(monkeypatch)
     spec, driver = _spec(tmp_path)
     knowledge = KnowledgeConfig.from_env(
-        {},
+        {
+            "KNOWLEDGE_LOCAL_ROOT": str(tmp_path / "knowledge"),
+            "KB_STORE_URL": "http://in-memory",
+            "KB_STORE_TOKEN": "token",
+        },
         mode="remote",
-        local_root=tmp_path / "knowledge",
-        kb_store_url="http://in-memory",
-        kb_store_token="token",
     )
     other_gpu = Config.from_env(
         workspace=str(tmp_path),
@@ -636,7 +634,7 @@ def test_the_field_is_ordered_by_the_metric_the_run_is_graded_on(tmp_path, monke
     """A shape sweep makes the two aggregations disagree, and only one of them is the score.
 
     Rank 1 wins every small shape and loses the large one; rank 2 is the reverse. Summed wall time is dominated by the
-    large shape, so ordering on it adopts rank 2 -- while the equal-weight mean the arena grades on prefers rank 1.
+    large shape, so ordering on it adopts rank 2 -- while the equal-weight mean the run is graded on prefers rank 1.
     """
     _use_in_memory_kb_store(monkeypatch)
     spec, driver = _spec(tmp_path)
@@ -813,7 +811,7 @@ def test_one_trial_cannot_spend_the_whole_search_budget(tmp_path, monkeypatch):
     _use_in_memory_kb_store(monkeypatch)
     spec, driver = _spec(tmp_path)
     config = _remote_config(tmp_path)
-    monkeypatch.setenv("FORGE_KB_WARMSTART_BUDGET_SEC", "60")
+    monkeypatch.setattr(warmstart_policy, "BUDGET_SEC", 60)
 
     _publish_ranked_candidates(spec, driver, config, [(1, 10.0, 5.0)])
     stage_timeouts: list[int] = []
@@ -848,8 +846,8 @@ def test_local_mode_stores_the_same_record_shape_on_disk(tmp_path, monkeypatch):
     knowledge, config = _local_config(
         tmp_path,
         spec,
-        kb_store_url="https://ambient.invalid",
-        kb_store_token="ambient-secret",
+        KB_STORE_URL="https://ambient.invalid",
+        KB_STORE_TOKEN="ambient-secret",
     )
 
     written = kb.write_flydsl_kb_solution(
@@ -908,11 +906,7 @@ def test_config_defaults_and_normalizes_gpu_type_independently_from_target(
     monkeypatch,
     tmp_path,
 ):
-    knowledge = KnowledgeConfig.from_env(
-        {},
-        mode="local",
-        local_root=tmp_path / "knowledge",
-    )
+    knowledge = KnowledgeConfig.from_env({"KNOWLEDGE_LOCAL_ROOT": str(tmp_path / "knowledge")}, mode="local")
     monkeypatch.setenv("GPU_TYPE", "mi300x")
 
     from_environment = Config.from_env(
@@ -1065,6 +1059,16 @@ def test_a_failing_store_read_cold_starts_through_the_rewrite_reader(tmp_path, m
     assert Path(spec.flydsl_kernel).read_bytes() == seed
 
 
+def test_an_unexpected_store_error_propagates_through_the_rewrite_reader(tmp_path, monkeypatch):
+    from kernelforge.workflows.flydsl_rewrite import runner
+
+    spec, target = _failing_read_target(tmp_path, monkeypatch)
+    monkeypatch.setattr(kb, "_read_top_candidates", _raiser(TypeError("store contract drifted")))
+
+    with pytest.raises(TypeError, match="^store contract drifted$"):
+        runner._RewriteKb(target, True).read(source_case_ms={_CASE: 10.0}, search_stop_unix=0.0)
+
+
 def _artifact_read(_tmp_path, _monkeypatch, failure: Exception) -> bytes:
     plan = kb._ReadPlan(SimpleNamespace(read_bytes=_raiser(failure)), [], "hit")
     candidate = {"canonical_id": SOFTMAX_IDENTITY, "session_id": "s1", "attrs": {"flydsl_kernel": "kernel.py"}}
@@ -1074,7 +1078,7 @@ def _artifact_read(_tmp_path, _monkeypatch, failure: Exception) -> bytes:
 def _publication(tmp_path, monkeypatch, failure: Exception) -> dict:
     store = _use_in_memory_kb_store(monkeypatch)
     spec, driver = _spec(tmp_path)
-    monkeypatch.setattr(store, "put_knowledge", _raiser(failure))
+    monkeypatch.setattr(store, "replace_knowledge", _raiser(failure))
     target = kb.RewriteKbTarget(spec, str(driver), _remote_config(tmp_path))
     return kb.write_flydsl_kb_solution(target, FlydslMeasurement(10.0, 5.0, 2))
 

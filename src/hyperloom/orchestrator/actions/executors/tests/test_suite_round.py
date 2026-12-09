@@ -14,17 +14,18 @@ import yaml
 
 from hyperloom.orchestrator.state.tests._session_base import freeze_base
 from hyperloom.orchestrator.actions.cancel_channel import CancelScope, use_cancel_scope
-from hyperloom.orchestrator.actions.executors import _agentx_checkpoint
+from hyperloom.orchestrator.actions.executors.workload import _agentx_checkpoint
 from hyperloom.orchestrator.actions.executors._suite import rounds as suite_rounds
-from hyperloom.orchestrator.actions.executors._agentx_checkpoint import (
+from hyperloom.orchestrator.actions.executors.workload._agentx_checkpoint import (
     CHECKPOINT_ARTIFACT_NAME,
     AgentxCheckpoint,
     checkpoint_summary,
     read_checkpoint,
 )
-from hyperloom.orchestrator.actions.executors._grid_base import GridRound, run_grid_suite_round
+from hyperloom.orchestrator.actions.executors.grid._grid_base import GridRound, run_grid_suite_round
 from hyperloom.orchestrator.actions.executors._subprocess_kill import (
     AGENTX_EARLY_STOP_RETURNCODE,
+    BOOT_BUDGET_ENV,
     ORCHESTRATOR_CANCELLED_RETURNCODE,
 )
 from hyperloom.orchestrator.actions.executors._failed_step import failed_step_error_class
@@ -40,7 +41,7 @@ from hyperloom.orchestrator.actions.executors._suite.rounds import (
     session_route,
     suite_route,
 )
-from hyperloom.orchestrator.actions.executors.tests.test_suite_config import _base, _point
+from hyperloom.orchestrator.actions.executors.tests.test_suite_config import _base, _launch, _point
 from hyperloom.orchestrator.rehearsal import READY, LaunchAttempt, LaunchScenario, ScriptedRounds, VirtualClock
 from inference_suite.contracts import FailedStep, LifecycleMode, RunStatus
 
@@ -155,14 +156,34 @@ def test_a_discarded_warmup_round_draws_its_prompts_with_the_warmup_seed(session
     assert config.lifecycle == lifecycle
 
 
-@pytest.mark.parametrize(("session_mask", "gpus"), [("4,5,6,7", (4, 5)), (None, (0, 1))])
+@pytest.mark.parametrize(("warmup", "dataset"), [(False, "/data/prompts.jsonl"), (True, None)])
+def test_a_discarded_warmup_round_of_a_dataset_point_sends_random_prompts(
+    session, tmp_path, monkeypatch, warmup, dataset
+):
+    rounds = _rounds()
+    monkeypatch.setattr(suite_rounds, "run_round", rounds.run_round)
+    point = _write_point(tmp_path / "slot" / "point.yaml", DATASET_PATH="/data/prompts.jsonl")
+    lifecycle = round_lifecycle(point.parent / "warmup_round", LifecycleMode.BOOT if warmup else LifecycleMode.OWN)
+
+    run_suite_round(suite_route(session), SuiteRound(point, point.parent, lifecycle, warmup), on_poll=lambda: None)
+
+    (config,) = [call.config for call in rounds.calls]
+    assert (config.fixed.dataset and config.fixed.dataset.path) == dataset
+
+
+@pytest.mark.parametrize(
+    ("session_mask", "hip_mask", "gpus"),
+    [("4,5,6,7", None, (4, 5)), (None, None, (0, 1)), ("4,5,6,7", "2,3", (6, 7))],
+)
 def test_a_point_without_a_gpu_mask_runs_on_the_first_cards_of_the_sessions_mask(
-    session, tmp_path, monkeypatch, session_mask, gpus
+    session, tmp_path, monkeypatch, session_mask, hip_mask, gpus
 ) -> None:
-    if session_mask is None:
-        monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
-    else:
-        monkeypatch.setenv("ROCR_VISIBLE_DEVICES", session_mask)
+    for name, mask in (("ROCR_VISIBLE_DEVICES", session_mask), ("HIP_VISIBLE_DEVICES", hip_mask)):
+        if mask is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, mask)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     rounds = _rounds()
     monkeypatch.setattr(suite_rounds, "run_round", rounds.run_round)
     request = _maskless_round(tmp_path / "slot" / "point.yaml")
@@ -238,6 +259,45 @@ def test_a_point_that_names_its_port_keeps_it(session, tmp_path, monkeypatch) ->
     assert config.server.port == 8123
 
 
+@pytest.mark.parametrize(("budget", "ready"), [(None, "10800"), ("14400", "18000"), ("5400", "10800")])
+def test_a_rounds_framework_ready_timeout_follows_the_boot_budget_of_its_test(
+    session, tmp_path, monkeypatch, budget, ready
+) -> None:
+    """The measurement backend names a test's boot budget in the environment; the round carries it into its config and
+    the guard holds the framework's own ready timeout past it."""
+    if budget is None:
+        monkeypatch.delenv(BOOT_BUDGET_ENV, raising=False)
+    else:
+        monkeypatch.setenv(BOOT_BUDGET_ENV, budget)
+    rounds = _rounds()
+    monkeypatch.setattr(suite_rounds, "run_round", rounds.run_round)
+    point = _write_point(tmp_path / "slot" / "point.yaml")
+
+    run_suite_round(
+        suite_route(session),
+        SuiteRound(point, point.parent, round_lifecycle(point.parent, LifecycleMode.OWN)),
+        on_poll=lambda: None,
+    )
+
+    (config,) = [call.config for call in rounds.calls]
+    assert config.deadlines.boot_budget_sec == (None if budget is None else float(budget))
+    entry = {entry.name: entry for entry in _launch(config, _base("sglang")).env_sources}["SGLANG_WARMUP_TIMEOUT"]
+    assert entry.value == ready
+
+
+@pytest.mark.parametrize("budget", ["soon", "0", "-5", "inf"])
+def test_a_boot_budget_that_is_not_a_positive_number_refuses_the_round(session, tmp_path, monkeypatch, budget) -> None:
+    monkeypatch.setenv(BOOT_BUDGET_ENV, budget)
+    point = _write_point(tmp_path / "slot" / "point.yaml")
+    lifecycle = round_lifecycle(point.parent, LifecycleMode.OWN)
+
+    with pytest.raises(SuiteRoundRefused) as refused:
+        run_suite_round(suite_route(session), SuiteRound(point, point.parent, lifecycle), on_poll=lambda: None)
+
+    assert refused.value.error_class == failed_step_error_class(FailedStep.CONFIG_INVALID)
+    assert BOOT_BUDGET_ENV in refused.value.detail
+
+
 def test_the_round_sees_the_host_environment_but_not_its_gpu_masks() -> None:
     names = inherited_env_names({"PATH": "/bin", "HF_HOME": "/hf", "ROCR_VISIBLE_DEVICES": "0", "BASH_FUNC_x%%": "()"})
 
@@ -306,7 +366,6 @@ def _grid_round(point: Path, checkpoint: AgentxCheckpoint) -> GridRound:
         config_path=point,
         output_dir=point.parent,
         timeout_sec=600,
-        cwd=str(point.parent),
         checkpoint=checkpoint,
     )
 
@@ -333,7 +392,6 @@ def test_a_round_trailing_its_checkpoint_is_stopped_and_exits_as_an_early_stop(
         suite_route(session),
         _grid_round(point, AgentxCheckpoint(100.0, enforce=True)),
         env_drop=frozenset(),
-        serving_lease=None,
         on_poll=lambda: None,
     )
 
@@ -353,7 +411,6 @@ def test_a_shadow_checkpoint_records_the_ruling_and_lets_the_round_finish(
         suite_route(session),
         _grid_round(point, AgentxCheckpoint(100.0, enforce=False)),
         env_drop=frozenset(),
-        serving_lease=None,
         on_poll=lambda: None,
     )
 
@@ -377,7 +434,6 @@ def test_an_earlier_rounds_stop_ruling_does_not_turn_a_cancel_into_an_early_stop
             suite_route(session),
             _grid_round(point, AgentxCheckpoint(100.0, enforce=True)),
             env_drop=frozenset(),
-            serving_lease=None,
             on_poll=lambda: None,
         )
 

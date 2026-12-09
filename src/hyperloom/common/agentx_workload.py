@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from hyperloom.common.outside_facts import AIPERF_EXPORT_DIR, ENV_CONC
+from hyperloom_common.env import EnvValueError
+from inference_suite import AGENTX_TRACE_ENV
 
 #: The ``benchmark_script`` that marks an MLPerf point; inference_suite runs the MLPerf harness for it, and no script by
 #: this name ships.
@@ -86,9 +88,17 @@ CANON_FINALISATION_SEC = 300.0
 
 
 def agentic_backend(env: Mapping[str, str] | None = None) -> str:
-    """Return ``mlperf`` or ``inferencex`` from ``HYPERLOOM_AGENTIC_BACKEND``."""
+    """Return ``mlperf`` or ``inferencex`` from ``HYPERLOOM_AGENTIC_BACKEND``; unset or blank is ``inferencex``.
+
+    Raises:
+        EnvValueError: The variable names neither backend.
+    """
     runtime = os.environ if env is None else env
-    return "mlperf" if str(runtime.get(BACKEND_ENV) or "").strip().lower() == "mlperf" else "inferencex"
+    raw = str(runtime.get(BACKEND_ENV) or "")
+    backend = raw.strip().lower() or "inferencex"
+    if backend not in ("mlperf", "inferencex"):
+        raise EnvValueError(f"{BACKEND_ENV}={raw!r} names no AgentX backend; expected mlperf or inferencex")
+    return backend
 
 
 def is_mlperf_backend(env: Mapping[str, str] | None = None) -> bool:
@@ -147,14 +157,6 @@ def mlperf_benchmark_timeout_sec(env: Mapping[str, str] | None = None) -> float:
     return derived + AGENTX_BOOT_ALLOWANCE_SEC
 
 
-def is_canonical_agentx(env: Mapping[str, str] | None = None) -> bool:
-    """True for an AgentX run the canonical replay drives, rather than the MLPerf client."""
-    from hyperloom_common.env import env_bool
-
-    runtime = os.environ if env is None else env
-    return env_bool("HYPERLOOM_AGENTX", env=runtime) and not is_mlperf_backend(runtime)
-
-
 def agentx_concurrency(env: Mapping[str, str] | None = None) -> int:
     """The concurrency this invocation was composed for, or 0 when it pins none.
 
@@ -165,6 +167,12 @@ def agentx_concurrency(env: Mapping[str, str] | None = None) -> int:
     runtime = os.environ if env is None else env
     raw = str(runtime.get(ENV_CONC) or "").strip()
     return int(raw) if raw.isdigit() and int(raw) > 0 else 0
+
+
+def agentx_trace(point_envs: Mapping[str, str], base_client_env: Mapping[str, str]) -> str | None:
+    """The trace corpus an AgentX point replays: the point's own :data:`AGENTX_TRACE_ENV`, else its base launch's client
+    env's; ``None`` when neither names one."""
+    return point_envs.get(AGENTX_TRACE_ENV, "").strip() or base_client_env.get(AGENTX_TRACE_ENV)
 
 
 def agentx_warmup_requests(conc: int) -> int:

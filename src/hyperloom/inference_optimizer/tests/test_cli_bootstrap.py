@@ -45,11 +45,9 @@ def _args(**overrides):
         no_framework_agent=True,
         research_scout=False,
         research_scout_interval=0,
-        target_advisory=False,
         recipe_sediment=False,
         enable_conc_sweep=True,
-        conc_sweep_concs="1, bad, 4,,8",
-        conc_sweep_total_budget_sec=120,
+        conc_sweep_concs=(1, 4, 8),
         reference_script="",
     )
     base.update(overrides)
@@ -98,7 +96,7 @@ def test_seed_shared_state_populates_geak_and_cli_overrides(
         lambda frozen: {"base_launch_digest": "d" * 64} if frozen is base else {},
     )
 
-    from hyperloom.common import visible_devices
+    from hyperloom_common import visible_devices
     from hyperloom.orchestrator.policy import gate as policy
 
     monkeypatch.setattr(visible_devices, "detect_gpu_count", lambda: 8)
@@ -136,14 +134,13 @@ def test_seed_shared_state_populates_geak_and_cli_overrides(
     # One switch for the one phase.
     assert state.framework_agent_phase_enabled is False
     assert state.conc_sweep_concs == [1, 4, 8]
-    assert state.conc_sweep_total_budget_sec == 120
     assert state.base_launch_digest == "d" * 64
-    # The base is resolved for the graded concurrency and every rung of the enabled sweep.
+    # The base is resolved for the graded concurrency alone: the sweep's points never pick the recipe.
     assert resolved == {
         "session_dir": tmp_path,
         "framework": "vllm",
         "benchmark_mode": "synthetic",
-        "concurrencies": (64, 1, 4, 8),
+        "concurrencies": (64,),
     }
     assert json.loads((tmp_path / "state.json").read_text())["session_id"] == "session-1"
 
@@ -151,13 +148,16 @@ def test_seed_shared_state_populates_geak_and_cli_overrides(
 def test_seed_shared_state_records_custom_workload_paths(
     tmp_path: Path,
     monkeypatch,
+    process_environ,
 ) -> None:
+    fw = tmp_path / "fw"
+    fw.mkdir()
     monkeypatch.setenv("FRAMEWORK", "custom")
     monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", "/scripts")
-    monkeypatch.setenv("FRAMEWORK_REPO_PATH", "/fw")
+    monkeypatch.setenv("FRAMEWORK_REPO_PATH", str(fw))
     monkeypatch.setattr(cb, "_load_model_config_tags", lambda _p: {})
     monkeypatch.setattr(cb, "_load_model_arch", lambda *_a, **_k: {})
-    from hyperloom.common import visible_devices
+    from hyperloom_common import visible_devices
     from hyperloom.orchestrator.policy import gate as policy
 
     monkeypatch.setattr(visible_devices, "detect_gpu_count", lambda: 1)
@@ -171,17 +171,43 @@ def test_seed_shared_state_records_custom_workload_paths(
         settled=cb.SettledLaunch(compute_partition={}, gpu_power_settings={}, base=None),
     )
     assert state.bypass_scripts_dir == "/scripts"
-    assert state.framework_repo_path == "/fw"
+    assert state.framework_repo_path == f"{fw}/"
     assert not hasattr(state, "benchmark_backend")
     # No KB has run yet: the framework on disk comes from the seed alone.
     assert SharedState.load_or_init(tmp_path).framework == "custom"
+
+
+def test_seed_shared_state_records_the_tree_the_session_patches(tmp_path: Path, monkeypatch, process_environ) -> None:
+    """A stale FRAMEWORK_REPO_PATH beside SGLANG_REPO_PATH: the resolver patches the SGLANG one, so that is recorded."""
+    stale, patched = tmp_path / "stale", tmp_path / "patched"
+    stale.mkdir()
+    patched.mkdir()
+    monkeypatch.setenv("FRAMEWORK", "sglang")
+    monkeypatch.setenv("FRAMEWORK_REPO_PATH", str(stale))
+    monkeypatch.setenv("SGLANG_REPO_PATH", str(patched))
+    monkeypatch.setattr(cb, "_load_model_config_tags", lambda _p: {})
+    monkeypatch.setattr(cb, "_load_model_arch", lambda *_a, **_k: {})
+    from hyperloom_common import visible_devices
+    from hyperloom.orchestrator.policy import gate as policy
+
+    monkeypatch.setattr(visible_devices, "detect_gpu_count", lambda: 1)
+    monkeypatch.setattr(policy, "research_lane_ceiling", lambda: 1)
+
+    state = cb._seed_shared_state(
+        tmp_path,
+        _args(framework="sglang"),
+        session_id="s-sglang",
+        framework="sglang",
+        settled=cb.SettledLaunch(compute_partition={}, gpu_power_settings={}, base=None),
+    )
+    assert state.framework_repo_path == f"{patched}/"
 
 
 def _neutralize_seed_io(monkeypatch, *, gpu_count: int = 1, lane_ceiling: int = 1):
     """Stub the model/recipe reads so a seed can be asserted on one field."""
     monkeypatch.setattr(cb, "_load_model_config_tags", lambda _p: {})
     monkeypatch.setattr(cb, "_load_model_arch", lambda *_a, **_k: {})
-    from hyperloom.common import visible_devices
+    from hyperloom_common import visible_devices
     from hyperloom.orchestrator.policy import gate as policy
 
     monkeypatch.setattr(visible_devices, "detect_gpu_count", lambda: gpu_count)
@@ -214,7 +240,7 @@ def test_seed_records_the_launch_verdict_for_the_partition_shape(
     """The verdict carries provenance the published env cannot express."""
     _neutralize_seed_io(monkeypatch)
 
-    verdict = {"mode": "CPX", "partitions": 8, "cu_per_partition": 32, "cu_probed": True}
+    verdict = {"mode": "CPX", "partitions": 8, "cu_per_partition": 32, "gib_per_partition": 36.0}
     state = cb._seed_shared_state(
         tmp_path,
         _args(),
@@ -265,7 +291,7 @@ def test_seed_shared_state_loads_model_arch_from_session_dir(
 
     monkeypatch.setattr(cb, "_load_model_arch", _load_arch)
 
-    from hyperloom.common import visible_devices
+    from hyperloom_common import visible_devices
     from hyperloom.orchestrator.policy import gate as policy
 
     monkeypatch.setattr(visible_devices, "detect_gpu_count", lambda: 1)
@@ -293,7 +319,7 @@ def test_seed_shared_state_preserves_quantized_model_identity(
     monkeypatch.setattr(cb, "_load_model_config_tags", lambda _p: {})
     monkeypatch.setattr(cb, "_load_model_arch", lambda *_a, **_k: {})
 
-    from hyperloom.common import visible_devices
+    from hyperloom_common import visible_devices
     from hyperloom.orchestrator.policy import gate as policy
 
     monkeypatch.setattr(visible_devices, "detect_gpu_count", lambda: 8)
@@ -350,30 +376,6 @@ def test_manifest_preserves_quantized_model_identity(tmp_path: Path) -> None:
     assert built["model_path"].endswith("/quantized")
 
 
-def test_conc_sweep_parser(caplog) -> None:
-    assert cb._parse_conc_sweep_concs(_args(conc_sweep_concs=""), "synthetic") == [
-        256,
-        128,
-        64,
-        32,
-        16,
-        8,
-        4,
-        2,
-    ]
-    assert cb._parse_conc_sweep_concs(_args(conc_sweep_concs="bad,"), "synthetic") == [
-        256,
-        128,
-        64,
-        32,
-        16,
-        8,
-        4,
-        2,
-    ]
-    assert "ignoring non-integer CONC token" in caplog.text
-
-
 def test_read_failure_summary_and_final_summary_output(tmp_path: Path, capsys) -> None:
     assert cb._read_failure_summary(tmp_path) is None
     reports = tmp_path / "reports"
@@ -425,11 +427,11 @@ def test_snapshot_skeleton_and_session_dir_helpers(
     monkeypatch,
     capsys,
 ) -> None:
-    cb._snapshot_system_prompts(tmp_path, prompts={"orch": "hello", "critic": ""}, macro_cycle=0)
+    cb._snapshot_system_prompts(tmp_path, prompts={"orch": "hello", "kernel_agent": ""}, macro_cycle=0)
     assert (tmp_path / "agents" / "orch" / "system_prompt.snapshot.md").read_text(
         encoding="utf-8",
     ) == "hello"
-    assert (tmp_path / "agents" / "critic" / "system_prompt.snapshot.md").read_text(
+    assert (tmp_path / "agents" / "kernel_agent" / "system_prompt.snapshot.md").read_text(
         encoding="utf-8",
     ) == "(empty)"
 
@@ -467,13 +469,13 @@ def test_a_resume_clears_the_previous_leg_terminal_without_touching_the_budget()
 
 def test_a_resume_lets_the_new_leg_run_its_own_close_sequence() -> None:
     """A leg closed by a signal keeps its non-CLOSE phase; the next leg must still close for itself."""
-    state = SharedState(session_id="s", start_ts="2026-08-01T00:00:00+00:00", phase="SWEEP")
+    state = SharedState(session_id="s", start_ts="2026-08-01T00:00:00+00:00", phase="CYCLE_END")
     state.set_stop_reason("signal")
     state.close_sequence_done = True
 
     cb._begin_resume_leg(state)
 
-    assert state.phase == "SWEEP"
+    assert state.phase == "CYCLE_END"
     assert state.close_sequence_done is False
 
 
@@ -534,19 +536,6 @@ def test_a_resume_banks_what_the_stopped_leg_spent_in_its_phase() -> None:
     cb._begin_resume_leg(state)
 
     assert state.phase_elapsed_totals["PRELUDE"] == 1800.0
-    assert state.stop_ts == ""
-
-
-def test_a_resume_banks_a_resumable_legs_own_boundary() -> None:
-    state = SharedState(session_id="s", start_ts="2026-08-01T00:00:00+00:00")
-    state.phase = "PRELUDE"
-    state.phase_started_unix = 1785_542_400.0
-    state.leg_ended_ts = "2026-08-01T00:30:00+00:00"
-
-    cb._begin_resume_leg(state)
-
-    assert state.phase_elapsed_totals == {"PRELUDE": 1800.0}
-    assert state.leg_ended_ts == ""
     assert state.stop_ts == ""
 
 

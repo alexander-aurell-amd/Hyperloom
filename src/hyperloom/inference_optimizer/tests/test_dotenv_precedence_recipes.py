@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from hyperloom_common.llm.llm_config import ANTHROPIC_SYNTHESIZABLE_KEY_ENVS, DEFAULT_CODEX_MODEL
-from hyperloom.inference_optimizer.cli.credentials import _OFFICIAL_OPENAI_BASE_URL
+from hyperloom_common.llm.llm_config import DEFAULT_OPENAI_BASE_URL
 
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
@@ -142,16 +142,6 @@ def test_atom_run_mode_requires_user_choice() -> None:
     readme_entry = readme.split("- [`12h`]", 1)[1].split("- [`", 1)[0]
     assert "ATOM" in readme_entry
     assert "Docker as the default" not in readme_entry
-
-
-def test_atom_has_no_separate_demo_skills() -> None:
-    """ATOM is a framework option of the 12h pair, not a separate pair of skills."""
-    assert not (REPO_ROOT / "examples" / "hyperloom-qwen3-14b-fp8-12h-atom").exists()
-    assert not (REPO_ROOT / "examples" / "hyperloom-qwen3-14b-fp8-12h-atom-forge").exists()
-    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert "hyperloom-qwen3-14b-fp8-12h-atom" not in pyproject
-    setup = SETUP_DOC.read_text(encoding="utf-8")
-    assert "hyperloom-qwen3-14b-fp8-12h-atom" not in setup
 
 
 def test_atom_forge_demo_opts_into_forge_in_the_atom_shell() -> None:
@@ -389,7 +379,13 @@ def test_recipe_dotenv_interpreter_settings_follow_source(tmp_path: Path, doc: P
             "FORCE_SET",
         ),
     )
-    expected = current if caller == "explicit" else dict.fromkeys(host, "") if mode == "docker" else host
+    expected = (
+        current
+        if caller == "explicit"
+        else host
+        if caller == "unset" and mode == "baremetal"
+        else dict.fromkeys(host, "")
+    )
     assert {key: result[key] for key in host} == expected
     assert result["PATH"] == "/usr/bin:/bin"
     assert result["HYPERLOOM_RUN_MODE"] == mode
@@ -583,11 +579,11 @@ def test_recipe_still_fills_missing_values(doc: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("doc", RECIPE_DOCS, ids=lambda p: p.parent.name + "/" + p.name)
-def test_recipe_lets_dotenv_fill_a_blank_export(doc: Path, tmp_path: Path) -> None:
+def test_recipe_keeps_a_blank_export(doc: Path, tmp_path: Path) -> None:
     if not doc.exists():
         pytest.skip(f"{doc} not present in this layout")
     result = _run_recipe(_dotenv_loads(doc)[0], tmp_path, {"USER_DATA_PATH": ""})
-    assert result["USER_DATA_PATH"] == "/from/dotenv"
+    assert result["USER_DATA_PATH"] == ""
 
 
 @pytest.mark.parametrize("doc", RECIPE_DOCS, ids=lambda p: p.parent.name + "/" + p.name)
@@ -637,6 +633,6 @@ def test_setup_skill_offers_the_codex_backend_with_its_own_side() -> None:
     """A Codex-only user is asked for the OpenAI side's URL, key and model, with the runtime's defaults."""
     setup = SETUP_DOC.read_text(encoding="utf-8")
     assert "`Claude (Anthropic)`" in setup and "`Codex (OpenAI)`" in setup and "`Both`" in setup
-    assert f"`Use default ({_OFFICIAL_OPENAI_BASE_URL})`" in setup
+    assert f"`Use default ({DEFAULT_OPENAI_BASE_URL})`" in setup
     assert "OPENAI_API_KEY=<PLEASE_FILL_IN>" in setup
     assert f"`Use default ({DEFAULT_CODEX_MODEL})`" in setup

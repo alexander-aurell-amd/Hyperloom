@@ -6,14 +6,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from hyperloom.common.env_safety import is_credential_name, redact_secret_values
+from hyperloom.common.env_safety import redact_secret_values
+from hyperloom_common.credential_names import is_credential_env_name
 from hyperloom_common.io import WriteOptions, atomic_write_text
-from hyperloom.common.kernel_source_contract import SOURCE_RESOLUTION_FILENAME
-from hyperloom.inference_optimizer.roofline_snapshot import extract_workload_summary
+from hyperloom.orchestrator.kernel.campaign_baseline import RepoBaseline
 from hyperloom.orchestrator.kernel.gemm_shape_coverage import parse_aiter_shape_lookups, traced_gemm_shapes
 from hyperloom.orchestrator.measurement.runtime_findings import (
     AITER_TUNED_MISS,
@@ -21,6 +21,7 @@ from hyperloom.orchestrator.measurement.runtime_findings import (
     render_runtime_findings,
 )
 from hyperloom.orchestrator.prompts.agentx_context import corpus_lines
+from hyperloom.orchestrator.trace_analysis.hl_trace.digest import DIGEST_JSON, OPS_CSV, workload_summary
 from kernelforge.workflows.rewrite_controller import (
     REPOSITORIES_FILENAME,
     SERVING_CONTEXT_FILENAME,
@@ -93,7 +94,7 @@ def _environment_overrides(
             continue
         for key, value in source.items():
             name = str(key or "").strip()
-            if not name or is_credential_name(name):
+            if not name or is_credential_env_name(name):
                 continue
             merged[name] = redact_secret_values(str(value))
     return dict(sorted(merged.items()))
@@ -153,18 +154,19 @@ def _evidence_line(label: str, value: Any) -> str:
 
 
 def build_trace_evidence_md(state: Any) -> str:
-    """Render absolute paths to existing trace and TraceLens artifacts."""
+    """Render absolute paths to the profile's raw trace and the digest's artifacts."""
     analysis = getattr(state, "last_trace_analyze", None)
     analysis = analysis if isinstance(analysis, Mapping) else {}
     candidates_path = _absolute_path(analysis.get("candidates_path"))
-    source_resolution = str(Path(candidates_path).parent / SOURCE_RESOLUTION_FILENAME) if candidates_path else ""
+    digest_md = _absolute_path(analysis.get("analysis_md_path"))
+    digest_dir = Path(digest_md).parent if digest_md else None
     evidence = (
         ("Profile raw trace", getattr(state, "last_profile_trace", "")),
-        ("TraceLens input trace", analysis.get("trace_input")),
-        ("TraceLens steady-state trace", analysis.get("steady_state_trace")),
-        ("TraceLens analysis", analysis.get("analysis_md_path")),
+        ("Analysed raw trace", analysis.get("steady_state_trace")),
+        ("Trace digest", digest_md),
+        ("Op table", str(digest_dir / OPS_CSV) if digest_dir else ""),
+        ("Digest summary", str(digest_dir / DIGEST_JSON) if digest_dir else ""),
         ("Kernel candidates", candidates_path),
-        ("Kernel source resolution", source_resolution),
         ("Kernel roofline", analysis.get("kernel_roofline_path")),
     )
     lines = ["# Trace Evidence", ""]
@@ -196,9 +198,9 @@ def build_trace_evidence_md(state: Any) -> str:
 
 
 def _exposed_memcpy_line(analysis_md_path: Any) -> str:
-    """Exposed memcpy share read beside analysis.md, which omits it."""
+    """Exposed memcpy share of the digest's timeline."""
     path_text = _absolute_path(analysis_md_path)
-    memcpy_pct = extract_workload_summary(path_text)["memcpy_pct"] if path_text else None
+    memcpy_pct = workload_summary(Path(path_text))["memcpy_pct"] if path_text else None
     return "not available" if memcpy_pct is None else f"exposed_memcpy={memcpy_pct}% of GPU time"
 
 
@@ -231,23 +233,36 @@ def _tuned_miss_lines(candidates_path: str, profiled: Mapping[str, Any]) -> list
     return lines
 
 
+def _repositories_json(repositories: Mapping[str, RepoBaseline]) -> str:
+    """``repositories.json``: the sealed repositories, and the installed package a snapshot's checkout stands in for."""
+    served_trees = {
+        repository: str(baseline.deploy_root)
+        for repository, baseline in sorted(repositories.items())
+        if baseline.deploy_root.resolve() != Path(repository).resolve()
+    }
+    return json.dumps({"repositories": sorted(repositories), "served_trees": served_trees}, indent=2) + "\n"
+
+
 def write_forge_handoff(
     state: Any,
     *,
     handoff_dir: Path,
-    repositories: Collection[str],
+    repositories: Mapping[str, RepoBaseline],
     env_spec: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically write one Forge handoff into ``handoff_dir`` and return it.
 
-    ``repositories`` are the sealed repositories, the only ones the controller accepts a task for.
+    ``repositories`` are the sealed repositories, the only ones the controller accepts a task for. Each baseline names
+    the tree the server imports that repository from: itself for a checkout, the installed package for a snapshot. The
+    controller makes its checkout of a snapshot the package a campaign imports, so the campaign measures what it
+    edits.
     """
     handoff_dir = Path(handoff_dir)
     documents = {
         WORKLOAD_FILENAME: build_workload_md(state),
         SERVING_CONTEXT_FILENAME: build_serving_context_md(state, env_spec),
         TRACE_EVIDENCE_FILENAME: build_trace_evidence_md(state),
-        REPOSITORIES_FILENAME: json.dumps({"repositories": sorted(repositories)}, indent=2) + "\n",
+        REPOSITORIES_FILENAME: _repositories_json(repositories),
     }
     for filename, text in documents.items():
         atomic_write_text(

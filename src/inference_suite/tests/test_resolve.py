@@ -22,7 +22,6 @@ from pathlib import Path
 
 import pytest
 
-from hyperloom_common.gpu_identity import AMD_GPU_BOARDS
 from inference_suite.argv import argv_flag_occurrences
 from inference_suite.contracts import (
     BaseLaunch,
@@ -36,21 +35,18 @@ from inference_suite.contracts import (
     VersionBasis,
     Workload,
 )
+from inference_suite.frameworks import Framework, framework_facts
 from inference_suite.golden import golden_owned_settings
 from inference_suite.pins import INFERENCEX_CLIENT_COMMIT, INFERENCEX_TOOL
 from inference_suite.recipe.defaults import TABLE_PATH, default_table
 from inference_suite.recipe.golden_curve import GoldenLength, golden_requests
 from inference_suite.recipe.image_version import recipe_image_facts, tag_version
 from inference_suite.recipe.model import (
-    ATOM_TOPOLOGY,
-    SGLANG_ENTRYPOINT,
-    SGLANG_TOPOLOGY,
-    VLLM_ENTRYPOINT,
-    VLLM_TOPOLOGY,
     InferencexSnapshot,
     RecipeSourceError,
     RepoBundle,
     SourceLaunch,
+    TopologySpelling,
 )
 from inference_suite.recipe import resolve
 from inference_suite.recipe.resolve import Miss, SourceSnapshot, UnreadSource, resolve_base
@@ -157,6 +153,7 @@ def test_the_client_commit_is_the_pin_whatever_inferencex_main_is_at():
 def test_a_shell_user_file_wins_over_every_recipe():
     script = (
         b"export SGLANG_USE_AITER=1\nexport HF_TOKEN=$TOKEN\nexport HIP_VISIBLE_DEVICES=0,1,2,3\n"
+        b"export HSA_VISIBLE_DEVICES=0\nexport GPU_DEVICE_ORDINAL=0\n"
         b"python3 -m sglang.launch_server --model-path /models/r1 --tp 4 --mem-fraction-static 0.7 --port 30000\n"
     )
     user_file = parse_user_file("launch.sh", script, framework="sglang")
@@ -170,7 +167,7 @@ def test_a_shell_user_file_wins_over_every_recipe():
         Topology(4),
     )
     assert base.image.version_basis is VersionBasis.NOT_APPLICABLE
-    assert {"--port", "HIP_VISIBLE_DEVICES"} <= set(base.stripped)
+    assert {"--port", "HIP_VISIBLE_DEVICES", "HSA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"} <= set(base.stripped)
     assert base.warnings == ("launch.sh exports HF_TOKEN from shell variables; the base carries none of them",)
 
 
@@ -281,10 +278,34 @@ def test_a_frozen_base_resolved_for_an_org_repo_id_does_not_serve_a_directory_of
     )
 
 
-def test_a_frozen_base_serves_a_board_interchangeable_with_its_own():
-    frozen = _base(_fixed())
+_MI355X_CARD = {"gfx": "gfx950", "memory_mib": 294912}
 
-    assert _base(_fixed(board="mi350x"), _frozen_user_file(frozen)).digest() == frozen.digest()
+
+def test_a_frozen_base_serves_another_board_whose_query_records_the_same_card():
+    frozen = _base(_fixed(**_MI355X_CARD))
+
+    rebound = _base(_fixed(board="mi350x", **_MI355X_CARD), _frozen_user_file(frozen))
+
+    assert rebound.digest() == frozen.digest()
+    assert rebound.query.board == "mi350x"
+
+
+@pytest.mark.parametrize(
+    ("frozen_card", "session_card"),
+    [
+        ({}, _MI355X_CARD),
+        (_MI355X_CARD, {**_MI355X_CARD, "memory_mib": 262128}),
+        (_MI355X_CARD, {**_MI355X_CARD, "gfx": "gfx942"}),
+    ],
+)
+def test_a_frozen_base_refuses_another_board_unless_both_queries_record_the_same_card(frozen_card, session_card):
+    frozen = _base(_fixed(**frozen_card))
+
+    miss = _miss(_fixed(board="mi350x", **session_card), _frozen_user_file(frozen))
+
+    assert miss.reasons() == (
+        "user_file: base_launch.json was resolved for board 'mi355x', but the session asks for 'mi350x'",
+    )
 
 
 def test_a_shell_user_file_needing_more_gpus_than_the_session_sees_is_a_miss_naming_both():
@@ -357,6 +378,40 @@ def test_one_point_serves_the_whole_sweep():
     assert any("no point at concurrency 48" in warning for warning in base.warnings)
 
 
+def test_an_inferencex_base_records_every_concurrency_of_its_arm():
+    concs = _base(_fixed()).point.source_concs
+
+    assert 64 in concs and len(concs) > 1
+    assert list(concs) == sorted(set(concs))
+    assert _base(_fixed(concurrencies=(min(concs),))).point.source_concs == concs
+
+
+def test_an_inferencex_base_records_the_launch_of_every_concurrency_of_its_arm_its_own_as_it_launches():
+    base = _base(_fixed())
+    launches = {launch.conc: launch for launch in base.point.source_launches}
+
+    assert tuple(launches) == base.point.source_concs
+    own = launches[base.point.conc]
+    assert own.args == base.args and dict(own.env) == {k: v for k, v in base.env.items() if isinstance(v, str)}
+
+
+def test_an_entry_listing_each_concurrency_as_its_own_row_records_them_as_one_arm():
+    """GLM-5.3-Flash on MI300X names one override per concurrency; the rows that also offload KV are another arm."""
+    base = _base(_agentx("zai-org/GLM-5.3-Flash", board="mi300x", concurrencies=(16,), tp=4, ep=4), gpus=4)
+    launches = {launch.conc: launch for launch in base.point.source_launches}
+
+    assert base.point.source_concs == (1, 2, 4, 8, 12, 16) and tuple(launches) == base.point.source_concs
+    caps = {conc: _flag_value(launch.args, "--max-running-requests") for conc, launch in launches.items()}
+    assert caps[1] != caps[16]
+    assert [alternative.locator.rsplit(":", 1)[1] for alternative in base.point.alternatives] == [
+        "override_tp4_ep4_c24_hicache"
+    ]
+
+
+def _flag_value(args: tuple[str, ...], flag: str) -> str:
+    return args[args.index(flag) + 1]
+
+
 def test_tp_ambiguity_takes_the_largest_tp_the_gpus_fit_and_records_the_rest():
     eight = _base(_fixed(), gpus=8)
     assert eight.topology == Topology(8)
@@ -377,7 +432,7 @@ def _only_launch(monkeypatch, framework: str, args: tuple[str, ...]) -> None:
     launch = SourceLaunch(
         source=_base(_fixed()).source,
         framework=framework,
-        entrypoint=VLLM_ENTRYPOINT if framework == "vllm" else SGLANG_ENTRYPOINT,
+        entrypoint=framework_facts(Framework(framework)).server_command.entrypoint,
         topology=Topology(2),
         conc=64,
         exact=True,
@@ -419,13 +474,13 @@ def test_an_arm_offloading_no_kv_cache_wins_at_the_same_tp():
     ]
 
 
-def test_boards_of_one_architecture_and_capacity_share_launches():
-    twin = _base(_agentx("zai-org/GLM-5.2-FP8", board="mi350x"))
-    assert twin.source.kind is SourceKind.INFERENCEX
-    assert any("on mi355x, not mi350x" in warning for warning in twin.warnings)
+@pytest.mark.parametrize("board", ["mi350x", "mi300x"])
+def test_a_recipe_serves_only_the_board_it_was_tuned_on(board):
+    assert _base(_agentx("zai-org/GLM-5.2-FP8")).source.kind is SourceKind.INFERENCEX
 
-    miss = _miss(_agentx("zai-org/GLM-5.2-FP8", board="mi300x"))
-    assert miss.reasons()[0] == "inferencex: no entry serves zai-org/GLM-5.2-FP8 with sglang on a mi300x"
+    miss = _miss(_agentx("zai-org/GLM-5.2-FP8", board=board))
+
+    assert miss.reasons()[0] == f"inferencex: no entry serves zai-org/GLM-5.2-FP8 with sglang on a {board}"
 
 
 def test_an_inferencex_golden_acceptance_becomes_the_golden_layer():
@@ -586,15 +641,21 @@ _ROWS = [
     ("sglang", {"gfx950"}, "--trust-remote-code --mem-fraction-static 0.8",
      {"SGLANG_USE_AITER": "1"}),
     ("sglang", {"gfx1151"},
-     "--trust-remote-code --mem-fraction-static 0.5 --attention-backend triton --disable-cuda-graph",
+     "--trust-remote-code --mem-fraction-static 0.5 --attention-backend triton --disable-decode-cuda-graph --disable-prefill-cuda-graph",
      {"SGLANG_USE_AITER": "0"}),
+    ("sglang", {"gfx1201"},
+     "--trust-remote-code --mem-fraction-static 0.9 --attention-backend triton",
+     {"SGLANG_USE_AITER": "0"}),
+    ("sglang", set(), "--trust-remote-code", {}),
     ("vllm", {"gfx942", "gfx950"}, "--trust-remote-code --gpu-memory-utilization 0.95",
      {"VLLM_ROCM_USE_AITER": "1"}),
-    ("vllm", {"gfx1201"}, "--trust-remote-code --gpu-memory-utilization 0.9",
-     {"VLLM_ROCM_USE_AITER": "0", "FLASH_ATTENTION_TRITON_AMD_ENABLE": "TRUE"}),
-    ("vllm", {"gfx1100", "gfx1151"}, "--trust-remote-code --gpu-memory-utilization 0.95",
-     {"VLLM_ROCM_USE_AITER": "0", "VLLM_ROCM_USE_AITER_MHA": "0", "VLLM_ROCM_USE_AITER_RMSNORM": "0"}),
+    ("vllm", {"gfx1201"}, "--trust-remote-code --gpu-memory-utilization 0.9 --attention-backend ROCM_AITER_UNIFIED_ATTN",
+     {"VLLM_ROCM_USE_AITER": "1", "VLLM_ROCM_USE_AITER_RMSNORM": "0", "FLASH_ATTENTION_TRITON_AMD_ENABLE": "TRUE"}),
+    ("vllm", {"gfx1100", "gfx1151"}, "--trust-remote-code --gpu-memory-utilization 0.95 --attention-backend ROCM_AITER_UNIFIED_ATTN",
+     {"VLLM_ROCM_USE_AITER": "1", "VLLM_ROCM_USE_AITER_RMSNORM": "0", "FLASH_ATTENTION_TRITON_AMD_ENABLE": "TRUE"}),
+    ("vllm", set(), "--trust-remote-code", {}),
     ("atom", {"gfx942", "gfx950"}, "--trust-remote-code", {}),
+    ("atom", set(), "--trust-remote-code", {}),
 ]  # fmt: skip
 
 
@@ -602,7 +663,15 @@ def test_each_default_row_carries_its_launch():
     rows = default_table().rows
 
     assert [(row.framework, set(row.gfx), " ".join(row.args), dict(row.env)) for row in rows] == _ROWS
-    assert {gfx for row in rows for gfx in row.gfx} <= {board.gfx for board in AMD_GPU_BOARDS.values()}
+
+
+@pytest.mark.parametrize("framework", ["sglang", "vllm", "atom"])
+def test_each_framework_has_one_fallback_row_naming_no_architecture(framework):
+    fallbacks = [row for row in default_table().rows if row.framework == framework and not row.gfx]
+
+    assert [(row.args, dict(row.env)) for row in fallbacks] == [(("--trust-remote-code",), {})]
+    assert default_table().row(framework, "gfx9999") == fallbacks[0]
+    assert default_table().row(framework, None) == fallbacks[0]
 
 
 def test_the_default_table_leaves_dual_chunk_attention_and_the_moe_runner_to_the_host():
@@ -612,7 +681,7 @@ def test_the_default_table_leaves_dual_chunk_attention_and_the_moe_runner_to_the
 
 
 def test_a_fixed_query_no_recipe_serves_runs_the_default_row_with_its_topology():
-    base = _base(_fixed("Qwen/Qwen3-8B", framework="vllm", isl=1024, osl=1024, tp=2, ep=2))
+    base = _base(_fixed("Qwen/Qwen3-8B", framework="vllm", isl=1024, osl=1024, tp=2, ep=2, gfx="gfx950"))
 
     assert (base.source.kind, base.source.path) == (SourceKind.DEFAULT_TABLE, TABLE_PATH)
     assert base.args == (
@@ -636,9 +705,25 @@ def test_a_fixed_query_no_recipe_at_a_pinned_inferencex_serves_is_a_miss_naming_
     assert miss.reasons()[-1] == f"default_table: not taken while InferenceX is pinned at commit {pin}"
 
 
+@pytest.mark.parametrize(
+    ("gfx", "why"),
+    [
+        ("gfx1100", "the default table has no sglang launch tuned for gfx1100, so its fallback launch runs it"),
+        (None, "the GPU's architecture is unknown, so the sglang fallback launch, tuned for none, runs it"),
+    ],
+)
+def test_an_architecture_the_table_names_no_row_for_runs_the_fallback_row_and_says_so(gfx, why):
+    base = _base(_fixed("Qwen/Qwen3-8B", board="w7900", isl=1024, osl=1024, gfx=gfx))
+
+    assert base.source.kind is SourceKind.DEFAULT_TABLE
+    assert base.args == ("--trust-remote-code", "--tensor-parallel-size", "1")
+    assert base.env == {}
+    assert base.warnings[-1] == f"no recipe serves Qwen/Qwen3-8B; {why}"
+
+
 def test_no_default_row_or_no_topology_is_a_miss():
-    no_row = _miss(_fixed("Qwen/Qwen3-8B", board="r9700", isl=1024, osl=1024))
-    assert no_row.reasons()[-1] == "default_table: it has no sglang row for r9700 (gfx1201)"
+    no_row = _miss(_fixed("Qwen/Qwen3-8B", framework="xdit", isl=1024, osl=1024, gfx="gfx950"))
+    assert no_row.reasons()[-1] == "default_table: it has no xdit row"
 
     split_experts = _miss(_fixed("Qwen/Qwen3-8B", framework="vllm", isl=1024, osl=1024, tp=4, ep=2))
     assert "its experts span all 4 TP ranks, so it runs no ep 2" in split_experts.reasons()[-1]
@@ -660,7 +745,7 @@ def _unread_snapshot() -> SourceSnapshot:
 
 
 def test_a_fixed_query_whose_source_could_not_be_read_runs_the_default_row_and_records_why():
-    base = _base(_fixed(tp=8), _unread_snapshot())
+    base = _base(_fixed(tp=8, gfx="gfx950"), _unread_snapshot())
 
     assert (base.source.kind, base.source.path) == (SourceKind.DEFAULT_TABLE, TABLE_PATH)
     assert base.client.commit == INFERENCEX_CLIENT_COMMIT
@@ -713,17 +798,17 @@ def test_a_user_file_is_the_base_whatever_source_could_not_be_read():
 
 
 @pytest.mark.parametrize(
-    ("spelling", "args", "topology"),
+    ("framework", "args", "topology"),
     [
-        (SGLANG_TOPOLOGY, ("--tp-size", "4", "--ep-size", "2"), Topology(4, 2)),
-        (VLLM_TOPOLOGY, ("-tp", "4", "--data-parallel-size", "2", "--enable-expert-parallel"), Topology(4, 8)),
-        (VLLM_TOPOLOGY, ("-tp", "4", "-ep"), Topology(4, 4)),
-        (ATOM_TOPOLOGY, ("-tp", "8", "--enable-expert-parallel"), Topology(8, 8)),
-        (VLLM_TOPOLOGY, ("--max-num-seqs", "8"), Topology(1, 1)),
+        (Framework.SGLANG, ("--tp-size", "4", "--ep-size", "2"), Topology(4, 2)),
+        (Framework.VLLM, ("-tp", "4", "--data-parallel-size", "2", "--enable-expert-parallel"), Topology(4, 8)),
+        (Framework.VLLM, ("-tp", "4", "-ep"), Topology(4, 4)),
+        (Framework.ATOM, ("-tp", "8", "--enable-expert-parallel"), Topology(8, 8)),
+        (Framework.VLLM, ("--max-num-seqs", "8"), Topology(1, 1)),
     ],
 )
-def test_each_framework_reads_its_topology_spellings(spelling, args, topology):
-    assert spelling.read(args) == topology
+def test_each_framework_reads_its_topology_spellings(framework, args, topology):
+    assert TopologySpelling.of(framework).read(args) == topology
 
 
 def test_a_snapshot_missing_the_framework_cookbook_is_refused():
@@ -749,7 +834,7 @@ def test_vllm_short_expert_parallel_reads_the_same_topology_from_a_recipe_and_th
 
     assert (recipe.source.kind, default.source.kind) == (SourceKind.VLLM_RECIPES, SourceKind.DEFAULT_TABLE)
     for base in (recipe, default):
-        assert base.topology == VLLM_TOPOLOGY.read(base.args) == Topology(4, 4)
+        assert base.topology == TopologySpelling.of(Framework.VLLM).read(base.args) == Topology(4, 4)
 
 
 def test_a_base_records_the_revision_each_source_was_read_at():
@@ -780,3 +865,18 @@ def test_a_frozen_base_keeps_the_revisions_it_was_resolved_at():
     frozen = dataclasses.replace(_base(_fixed()), upstream=_base(_fixed()).upstream[:1])
 
     assert _base(_fixed(), _frozen_user_file(frozen)).upstream == frozen.upstream
+
+
+def test_a_llama_server_script_is_a_llamacpp_base_on_one_replica():
+    script = (
+        b"export GGML_CUDA_GRAPH_OPT=1\n"
+        b"/opt/llama.cpp/bin/llama-server -m /models/q/q8.gguf -ngl 99 -fa on -c 16384 -np 4 "
+        b"--host 0.0.0.0 --port 8080 --alias qwen --jinja > server.log 2>&1 &\n"
+    )
+    user_file = parse_user_file("launch.sh", script, framework="llamacpp")
+    base = _base(_fixed(framework="llamacpp", tp=1), dataclasses.replace(_snapshot(), user_file=user_file), gpus=1)
+
+    assert base.entrypoint == ("llama-server",)
+    assert base.args == ("-ngl", "99", "-fa", "on", "-c", "16384", "-np", "4", "--jinja")
+    assert base.topology == Topology(1)
+    assert {"--host", "--port", "--alias"} <= set(base.stripped)

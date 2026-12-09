@@ -393,6 +393,56 @@ def test_a_build_for_a_cards_cu_count_is_installed_only_when_it_covers_that_card
         )
 
 
+_A4W4 = "module_gemm_a4w4_blockscale"
+_A4W4_CK = "a4w4_blockscale_256x64x128x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8_2x2_intrawave_v3"
+
+
+@pytest.mark.parametrize(("kernels", "installed"), [(_A4W4_CK, True), ("another_ck_kernel", False)])
+def test_an_a4w4_build_is_held_to_the_ck_kernels_of_the_narrow_n_overlay_not_its_triton_and_flydsl_ones(
+    tmp_path: Path, kernels: str, installed: bool
+) -> None:
+    """aiter's narrow-N overlay of the a4w4 table (``model_configs/narrow_n_a4w4_blockscale_tuned_gemm.csv``, no libtype
+    column) selects Triton and FlyDSL kernels that its CK codegen leaves out of the module, and the CK kernels they fall
+    back to, which it builds in: the module is installed when it holds those, whatever the overlay's own kernels."""
+    package = image(tmp_path / "image", missing=(standin.MODULE,))
+    config_file = package / "jit" / "optCompilerConfig.json"
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    entry = config.pop(standin.MODULE)
+    config[_A4W4] = {
+        **entry,
+        "blob_gen_cmd": standin.GENERATOR.replace(standin.TABLE_VARIABLE, "AITER_CONFIG_GEMM_A4W4"),
+    }
+    config_file.write_text(json.dumps(config), encoding="utf-8")
+    (package / "configs" / "a4w4_blockscale_tuned_gemm.csv").write_text(
+        "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio\n"
+        "gfx950,256,32,800,5120,21,0,9.9035,_ZN5aiter41f4gemm_bf16_per1x32Fp4_BpreShuffle_32x128E,26.47,220.24,0.0\n",
+        encoding="utf-8",
+    )
+    overlays = package / "configs" / "model_configs"
+    overlays.mkdir(exist_ok=True)
+    (overlays / "narrow_n_a4w4_blockscale_tuned_gemm.csv").write_text(
+        "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio,fallbackKernelName,fallbackSplitK\n"
+        "gfx950,256,96,512,7168,-1,0,7.3241,triton_preshuffle_bm32_bn128_bk256_ks8_w4_wpe2_s3_g1_mi16_cmcg,96.21,310.94,"
+        f"0.01,{_A4W4_CK},0\n"
+        "gfx950,256,32,256,4096,-1,0,5.1356,flydsl_mxpsh_32x32x256_F4_F4_B16_w4_x0_sk8,13.07,118.04,0.01,,0\n",
+        encoding="utf-8",
+    )
+
+    def builder(_package: Path, modules: frozenset[str], scratch: Path) -> Mapping[str, Path]:
+        (scratch / f"{_A4W4}.so").write_bytes(b"\x7fELF " + kernels.encode())
+        return {_A4W4: scratch / f"{_A4W4}.so"}
+
+    report = prewarm.prewarm(package, builder, gfx=GFX, cu_num=256, tables=["AITER_CONFIG_GEMM_A4W4"])
+
+    if installed:
+        assert report.built == (_A4W4,) and not report.failure
+    else:
+        assert report.built == () and not (package / "jit" / f"{_A4W4}.so").exists()
+        assert report.failure == (
+            "PrewarmError: the built modules lack kernels of gfx950/256 rows of narrow_n_a4w4_blockscale_tuned_gemm.csv"
+        )
+
+
 def test_the_command_builds_for_the_cards_cu_count_into_the_package_it_is_given(tmp_path, monkeypatch, capsys) -> None:
     package = _a8w8_image(tmp_path / "image", built_from="k")
     seen: dict[str, object] = {}
@@ -445,38 +495,34 @@ def test_the_launch_preflights_build_is_the_commands_in_this_process_with_its_re
 
 
 def test_the_build_runs_under_what_a_tests_server_has_with_the_cards_cu_count() -> None:
-    """A local runner's template carries the image's variables only (``local_templates.image_env``): a variable only the
-    orchestrator has (``FLATMM_HIP_CLANG_PATH``, ``ENABLE_CK``) never reaches a test's server, so the build does not
-    see it either; ``CU_NUM`` is the card's, ``GPU_ARCHS`` the build's own target."""
-    orchestrator = {
+    """The build takes the runner's environment, which a test's server inherits, whatever a variable's name
+    (``FLATMM_HIP_CLANG_PATH``, ``ENABLE_CK``, ``CC``), less the GPU masks and credentials; ``CU_NUM`` is the card's,
+    ``GPU_ARCHS`` the build's own target."""
+    runner = {
         "FLATMM_HIP_CLANG_PATH": "/custom/llvm/bin",
         "ENABLE_CK": "0",
         "CC": "/usr/bin/gcc-13",
         "GPU_ARCHS": "gfx942",
         "CU_NUM": "304",
         "HIP_CLANG_PATH": "/opt/rocm/llvm/bin",
-        "HIP_VISIBLE_DEVICES": "0,1",
         "AITER_LOG_MORE": "1",
         "ROCM_PATH": "/opt/rocm",
         "LD_LIBRARY_PATH": "/opt/rocm/lib",
         "PATH": "/usr/bin",
     }
+    masks_and_secrets = {"HIP_VISIBLE_DEVICES": "0,1", "ROCR_VISIBLE_DEVICES": "0", "OPENAI_API_KEY": "sk-secret"}
 
-    assert prewarm.build_environment(orchestrator, 256) == {
-        "HIP_CLANG_PATH": "/opt/rocm/llvm/bin",
-        "AITER_LOG_MORE": "1",
-        "ROCM_PATH": "/opt/rocm",
-        "LD_LIBRARY_PATH": "/opt/rocm/lib",
-        "CU_NUM": "256",
-    }
-    assert "CU_NUM" not in prewarm.build_environment(orchestrator, None)
+    built = prewarm.build_environment({**runner, **masks_and_secrets}, 256)
+
+    assert built == {**runner, "CU_NUM": "256"}
+    assert "CU_NUM" not in prewarm.build_environment(runner, None)
 
 
 def test_the_command_builds_under_a_tests_environment_and_records_what_the_build_read(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    """A ``*_HIP_CLANG_PATH`` set only in the orchestrator was baked into a module every test linked.
-    The module is built without it, and a test whose server sets a variable its build read otherwise builds its own."""
+    """A variable the build reads (``FLATMM_HIP_CLANG_PATH``, ``ENABLE_CK``) is built under as the environment has it,
+    and recorded, so a test whose server sets it otherwise builds its own."""
     package = _a8w8_image(tmp_path / "image", built_from="k")
     config_file = package / "jit" / "optCompilerConfig.json"
     config = json.loads(config_file.read_text(encoding="utf-8"))
@@ -504,14 +550,15 @@ def test_the_command_builds_under_a_tests_environment_and_records_what_the_build
     assert json.loads(capsys.readouterr().out)["built"] == ["module_gemm_a8w8"]
     [environ] = built_under
     assert environ["CU_NUM"] == "256" and environ["AITER_LOG_MORE"] == "1"
-    assert "FLATMM_HIP_CLANG_PATH" not in environ and "ENABLE_CK" not in environ
+    assert environ["FLATMM_HIP_CLANG_PATH"] == "/custom/llvm/bin" and environ["ENABLE_CK"] == "0"
     entry = read_prewarm_manifest(package / "jit")["module_gemm_a8w8"]
     assert {"FLATMM_HIP_CLANG_PATH", "ENABLE_CK", "GPU_ARCHS"} <= set(entry["build_variables"])
-    assert entry["build_environment"] == {} and entry["cu_num"] == 256 and entry["gfx"] == GFX
-    untouched = {"AITER_LOG_MORE": "1", "ROCM_PATH": "/opt/rocm"}
-    assert unlike_prewarmed(package / "jit", [untouched], GFX) == frozenset()
-    orchestrators = {**untouched, "FLATMM_HIP_CLANG_PATH": "/custom/llvm/bin"}
-    assert unlike_prewarmed(package / "jit", [orchestrators], GFX) == {"module_gemm_a8w8"}
+    assert entry["build_environment"] == {"FLATMM_HIP_CLANG_PATH": "/custom/llvm/bin", "ENABLE_CK": "0"}
+    assert entry["cu_num"] == 256 and entry["gfx"] == GFX
+    same = {"AITER_LOG_MORE": "1", "FLATMM_HIP_CLANG_PATH": "/custom/llvm/bin", "ENABLE_CK": "0"}
+    assert unlike_prewarmed(package / "jit", [same], GFX) == frozenset()
+    without = {name: value for name, value in same.items() if name != "FLATMM_HIP_CLANG_PATH"}
+    assert unlike_prewarmed(package / "jit", [without], GFX) == {"module_gemm_a8w8"}
 
 
 def test_a_test_that_starts_while_a_module_is_installed_links_none_or_the_whole_module(tmp_path, monkeypatch) -> None:

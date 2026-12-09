@@ -12,21 +12,16 @@ The shared compiled-code cache is in ``LocalOptions.jit_store``, else in the dir
 account's uid below this host's temporary directory (``TMPDIR`` honoured), not beside the session root: that lies on the
 session's shared storage, where a CK module build crawls. Tests read the directory's verified snapshots before their
 server starts, and what an accepted test compiled is published to it by this host. The runners load what it holds as
-compiled code, so the build refuses a link there, and a directory that is not this account's own or that its group or
-others can write: another account could otherwise put snapshots of its own there.
+compiled code, so a link there, a directory that is not this account's own or that its group or others can write, and
+one that cannot be made or checked are not used: the session then runs without the cache, as
+:func:`~.jit_store.session_jit_store` says (:data:`~.jit_store.REFUSED_LOCAL`).
 
-The short-prompt consistency check is on by default: ``LocalOptions.short_prompts``, or the key named by
-``HYPERLOOM_SHORT_PROMPTS`` in the host environment when the option is not given (``off`` turns it off), else the set
-for the session model's tokenizer, staged here at the build when it is missing (``short_prompts.default_short_prompts``;
-a failure leaves the check off with a warning that says why). The set is read in the runner cache of
-this host (``HYPERLOOM_RUNNER_CACHE``, where ``python -m hyperloom.measure.short_prompts.build`` staged it) before the
-toolbox is built, and the runners are told that directory; one that is not staged there refuses the build.
-
-The long-context check is on by default the same way: ``LocalOptions.long_context``, or the key named by
-``HYPERLOOM_LONG_CONTEXT`` (``off`` turns it off), else the set ``python -m hyperloom.measure.long_context.build`` makes for
-the session model at the context the test's launch serves, staged here when acceptance first plans a test of that context
-and it is missing (``long_context.ServedLongContext``). It runs under the short-prompt check's triggers, on the test's own
-server.
+The long-context check is on by default: ``LocalOptions.long_context``, or the key named by
+``HYPERLOOM_LONG_CONTEXT`` in the host environment when the option is not given (``off`` turns it off), else the set
+``python -m hyperloom.measure.long_context.build`` makes for the session model at the context the test's launch serves,
+staged here when acceptance first plans a test of that context and it is missing (``long_context.ServedLongContext``).
+A named set is read in the runner cache of this host (``HYPERLOOM_RUNNER_CACHE``) before the toolbox is built, and the
+runners are told that directory; one that is not staged there refuses the build. It runs on the test's own server.
 
 A test's server runs a branch's patches, so where bubblewrap can sandbox it, every sandbox runs confined
 (:mod:`hyperloom.sandbox.confined`): it writes its own tree and reads its toolchain, its own signing key and what
@@ -52,14 +47,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
+from hyperloom.agents.framework.sources.github import token_configured
+from hyperloom_common import hf_cache
 from hyperloom.common.confinement import credential_paths
+from hyperloom.common.outside_facts import ROCR_VISIBLE_DEVICES_ENV
 from hyperloom.common.outside_facts.rule_pack import PACK_ENV, rule_pack_identity
 from hyperloom.measure.archive import ResultArchive
 from hyperloom.measure.hosted import FILES_ROOT, HostedConfig, HostedMeasurementBackend
 from hyperloom.measure.hosted_log import STATE_FINISHED
 from hyperloom.measure.hosted_spec import SpecContext
-from hyperloom.measure.jit.key import build_surface
-from hyperloom.measure.jit.store import DirJitStore
 from hyperloom.measure.live_log import last_output_below
 from hyperloom.measure.local import SUPPORTED_KINDS
 from hyperloom.measure.framework.base import (
@@ -67,22 +63,28 @@ from hyperloom.measure.framework.base import (
     SNAPSHOT_ENV,
     FrameworkBaseError,
     framework_envs,
-    image_configs,
     load_snapshot,
 )
 from hyperloom.measure.jit.native.config import BUILD_STORE_ENV, BUILD_TRUST_ENV
-from hyperloom.measure.local_templates import host_hf_env, image_env, local_runner_template
+from hyperloom.measure.local_templates import (
+    host_hf_env,
+    host_prefetch_env,
+    launch_env,
+    local_runner_template,
+)
+from hyperloom.measure.long_context.staging import CACHE_ENV as RUNNER_CACHE_ENV
+from hyperloom.measure.long_context.staging import cache_root
+from hyperloom.measure.pins import ActiveImage
 from hyperloom.measure.rule_pack_stage import rule_pack_envs
 from hyperloom.measure.runner.jit import JIT_CACHE_ENV
-from hyperloom.measure.short_prompts.staging import CACHE_ENV as RUNNER_CACHE_ENV
-from hyperloom.measure.short_prompts.staging import cache_root
+from hyperloom.orchestrator.actions.executors import SERVER_CPUS_ENV
 from hyperloom.sandbox.card_occupancy import (
     CARD_GUARD_ENV,
     CardGuard,
     CardReading,
     card_guard,
-    read_holders,
     read_listed,
+    read_settled_holders,
 )
 from hyperloom.sandbox.gated_pool import GatedPool
 from hyperloom.sandbox.gpu_pool import GpuPool
@@ -90,13 +92,17 @@ from hyperloom.sandbox.local import CARD_RELEASE_WAIT_SEC, LocalSandboxProvider,
 from hyperloom.sandbox.rooted import open_rooted
 from hyperloom.sandbox.socket import SandboxDenied
 from hyperloom.sandbox.templates import LocalTemplate
-from hyperloom_common.fs_utils import is_private_dir
 from hyperloom_multibranch.blackboard import LocalBlackboard
 from hyperloom_multibranch.contracts.blackboard.interfaces import BlackboardError
 from hyperloom_multibranch.toolbox.attempts import DEFAULT_MAX_INFRA_RETRIES, INFRA_BACKOFF_SECONDS
 from hyperloom_multibranch.toolbox.branch_leases import BranchLeases, CardDrain
-from hyperloom_multibranch.toolbox.build_preflight import changeable_by_others
 from hyperloom_multibranch.toolbox.hosted_executor import DEFAULT_TEST_TIMEOUT_SEC, HostedExecutor
+from hyperloom_multibranch.toolbox.jit_store import (
+    JIT_STORE_ENV,
+    REFUSED_LOCAL,
+    named_jit_store,
+    session_jit_store,
+)
 from hyperloom_multibranch.toolbox.merge_smoke import merge_smoke_from
 from hyperloom_multibranch.toolbox.leased_toolbox import (
     LeasedToolbox,
@@ -106,18 +112,20 @@ from hyperloom_multibranch.toolbox.leased_toolbox import (
     session_tools,
     started_backend,
     with_long_context,
-    with_short_prompts,
 )
 from hyperloom_multibranch.toolbox.queue import QueuePolicy
 from hyperloom_multibranch.toolbox.long_context import LongContextSetup, staged_long_context
-from hyperloom_multibranch.toolbox.native_builds import native_builds, with_native_plan
-from hyperloom_multibranch.toolbox.short_prompts import ShortPromptSetup, staged_short_prompts
+from hyperloom_multibranch.toolbox.native_builds import (
+    NativeBuilds,
+    base_bins_env,
+    native_builds,
+    with_native_plan,
+)
 from hyperloom_multibranch.toolbox.tools import (
     AsyncTool,
     UpstreamPrSearch,
-    kernel_tune_tool,
-    roofline_tool,
-    tracelens_tool,
+    knob_tune_tool,
+    trace_tool,
 )
 from hyperloom_multibranch.toolbox.toolbox import AcceptanceSetup, ToolboxTuning
 
@@ -125,7 +133,6 @@ __all__ = [
     "DEFAULT_JIT_STORE",
     "HOST_TOOL_REPO_ENVS",
     "JIT_STORE_ENV",
-    "JitStoreNotPrivate",
     "LocalHostedToolbox",
     "LocalOptions",
     "LocalSession",
@@ -133,15 +140,12 @@ __all__ = [
     "build_local_toolbox",
     "host_tool_repos",
     "hub_cache",
-    "private_jit_store",
     "runner_cache_dir",
     "runner_plan",
 ]
 
 #: One node serves at most eight cards, so at most ``8 / TP`` tests run at once.
 MAX_CARDS_PER_NODE = 8
-#: The host environment variable that names the shared compiled-code cache when ``LocalOptions.jit_store`` is not given.
-JIT_STORE_ENV = "HYPERLOOM_JIT_STORE"
 #: The shared compiled-code cache below this host's temporary directory when neither the options nor the environment
 #: name one, followed by ``-<uid>``: each account on the host keeps its own.
 DEFAULT_JIT_STORE = "hyperloom-jit-store"
@@ -162,13 +166,14 @@ RUNNER_READS: Final = (
     *HOST_TOOL_REPO_ENVS,
 )
 _FILE_URL = "file://"
-_HUB = "hub"
-_HUGGINGFACE = "huggingface"
 #: A Hugging Face hub repository's directory starts so; its snapshots' files, nested ones too, link into its ``blobs``.
 _HUB_REPOS = ("models--", "datasets--", "spaces--")
 _BLOBS = "blobs"
 _SANDBOXES = "sandboxes"
 _BRANCH_SANDBOXES = "branch-sandboxes"
+#: Where the base builds of the frameworks built from a pinned checkout are laid for the tests to run.
+_BASE_BUILDS = "base-builds"
+_KNOB_TUNE = "knob-tune"
 _RULE_PACK = "rule-pack"
 _POLL_INTERVAL_SEC = 2.0
 LEAKED_CARDS_REASON = "sandbox processes not provably gone"
@@ -347,43 +352,42 @@ class LocalOptions:
     """What :func:`build_local_toolbox` may be told besides the session, the blackboard, acceptance and the spec.
 
     ``policy`` is the quota and priority policy; its ``global_concurrency`` is lowered to ``8 // tp`` when higher.
-    ``runner_envs`` add to the image's variables the runner template carries (for example ``INFERENCEX_REPO``) and win
+    ``runner_envs`` add to the launch variables the runner template carries (for example ``INFERENCEX_REPO``) and win
     over the same name in the host's ``INFERENCEX_REPO``, which the template carries when set.
     ``archive`` is the result archive, a directory archive below ``session_dir`` when omitted. ``python`` is the interpreter the
-    runner and the measurement run with. ``timeout_sec`` is the timeout of one attempt, ``max_infra_retries`` the
+    runner and the measurement run with. ``timeout_sec`` is the timeout of one attempt, ``boot_budget_sec`` how long, at
+    least, its server may take to be ready (``TestCall.boot_budget_sec``; ``None`` for the default share of the timeout),
+    ``max_infra_retries`` the
     infrastructure retries per test before it ends as ``measurement_failed``, ``infra_backoff_seconds`` the wait before
     each one after a failure that is not the node's (:class:`~.attempts.InfraBackoff`) and ``poll_interval_sec`` how
     often the backend polls a runner for its result. ``tools`` are the asynchronous tools ``start_analysis``
     may reach; ``None``
-    is the local set: TraceLens, the roofline of a profile test's trace (``non-llm`` analysis, no model, and a leased card
-    only to measure a board TraceLens has no arch spec for), the
-    upstream PR search (GitHub is asked from this process, never from a sandbox) and ``kernel_tune`` when the pool can spare a
-    card for it without leaving fewer than one test needs (it leases the card from the pool the branches' sandboxes lease
-    from). The orchestrator's own roofline profiles on a host card outside the card leases, so it is not offered.
+    is the local set: the digest of a profile test's trace (no model and no card), the
+    upstream PR search (GitHub is asked from this process, never from a sandbox) and ``knob_tune`` where the native builds
+    pin a component with a kernel knob compiled for the session's GPU architecture and the pool can spare a card for it
+    without leaving fewer than one test needs (it leases the card from the pool the branches' sandboxes lease from).
     ``framework_configs`` is the directory of aiter's tuned tables that every test reads private
     copies of, snapshotted below ``session_dir/framework`` as the toolbox is built: the image's when omitted, ``""`` for
     none (the tests then share the tables). ``jit_store`` is the directory of the shared compiled-code cache: the
     runners read it (``HYPERLOOM_JIT_CACHE`` in their template, which therefore wins over the same name in
     ``runner_envs``) and this host publishes into it; ``None`` takes ``HYPERLOOM_JIT_STORE`` of the host environment,
-    and without either :data:`DEFAULT_JIT_STORE` and this account's uid below this host's temporary directory; the
-    build refuses a link there, and one that is not this account's own or that its group or others can write.
+    and without either :data:`DEFAULT_JIT_STORE` and this account's uid below this host's temporary directory; a link
+    there, one that is not this account's own or that its group or others can write, or one that cannot be made or
+    checked, is not used: the session runs without the cache and refuses candidates that patch aiter's ``csrc`` or
+    ``hsa`` (:func:`~.jit_store.session_jit_store`).
     ``card_guard`` is what is done about a process that holds a card of a test or of a lease: observed
     (kept and recorded) or enforced (the test refused and retried, the card not handed out); ``None`` takes
     ``HYPERLOOM_CARD_GUARD`` of the host environment, and without it the guard enforces. The runners get the same
     setting. ``card_holders`` says who holds some cards, which the pool asks before it hands a card out: the kernel's list
     of the machine unless a test of this module says otherwise; ``card_memory`` lists what the kernel has on some cards,
     which a released lease and an ended test's sandbox wait on before their cards go back
-    (:func:`~hyperloom.sandbox.card_occupancy.read_listed` unless a test says otherwise). ``short_prompts`` is the
-    staged prompt set of the
-    short-prompt consistency check (``acceptance.short_prompts`` of a builder that names it there says the same and must
-    not differ); ``None`` takes the key in ``HYPERLOOM_SHORT_PROMPTS`` of the host environment (``off`` for no check),
-    and without either the set for the session model's tokenizer, staged at the build when missing. It is read in this
-    host's runner cache (``HYPERLOOM_RUNNER_CACHE``, ``/runner-cache`` when unset) and the build refuses one that is not staged
-    there; the runners read the same directory (``HYPERLOOM_RUNNER_CACHE`` in
-    their template, which therefore wins over the same name in ``runner_envs``), the branches' sandboxes are not told.
-    ``long_context`` is the staged prompt set of the long-context check, named, found and read the same way (``None`` takes
-    the key in ``HYPERLOOM_LONG_CONTEXT``, ``off`` for no check, and without either the model's own set at the context
-    each test's launch serves). ``tests_end_by`` is when every test of the session must have ended, Unix seconds, in a
+    (:func:`~hyperloom.sandbox.card_occupancy.read_listed` unless a test says otherwise). ``long_context`` is the
+    staged prompt set of the long-context check (``acceptance.long_context`` of a builder that names it there says the
+    same and must not differ); ``None`` takes the key in ``HYPERLOOM_LONG_CONTEXT`` of the host environment (``off`` for
+    no check), and without either the model's own set at the context each test's launch serves. It is read in this
+    host's runner cache (``HYPERLOOM_RUNNER_CACHE``, ``/runner-cache`` when unset) and the build refuses one that is not
+    staged there; the runners read the same directory (``HYPERLOOM_RUNNER_CACHE`` in their template, which therefore
+    wins over the same name in ``runner_envs``), the branches' sandboxes are not told. ``tests_end_by`` is when every test of the session must have ended, Unix seconds, in a
     hosted run measured on this container's cards (the grant's
     :attr:`~hyperloom_multibranch.scheduling.hosted_run.GrantEnd.tests_end_by`): no infrastructure retry, FINAL's on
     the integration branch included, waits past the time a test of its kind can still end by it; ``None`` for no such
@@ -395,6 +399,7 @@ class LocalOptions:
     archive: ResultArchive | None = None
     python: str = sys.executable
     timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC
+    boot_budget_sec: int | None = None
     max_infra_retries: int = DEFAULT_MAX_INFRA_RETRIES
     infra_backoff_seconds: tuple[float, ...] = INFRA_BACKOFF_SECONDS
     poll_interval_sec: float = _POLL_INTERVAL_SEC
@@ -402,9 +407,8 @@ class LocalOptions:
     framework_configs: str | None = None
     jit_store: Path | None = None
     card_guard: CardGuard | None = None
-    card_holders: Callable[[Sequence[int]], CardReading] = read_holders
+    card_holders: Callable[[Sequence[int]], CardReading] = read_settled_holders
     card_memory: Callable[[Sequence[int]], CardReading] = read_listed
-    short_prompts: ShortPromptSetup | None = None
     long_context: LongContextSetup | None = None
     tests_end_by: float | None = None
 
@@ -418,57 +422,23 @@ def card_guard_of(options: LocalOptions, environ: Mapping[str, str] | None = Non
     return options.card_guard or card_guard(os.environ if environ is None else environ)
 
 
-class JitStoreNotPrivate(ValueError):
-    """The compiled-code cache is not a directory of this account's that only it can write, or another account could
-    change a directory above it."""
-
-
 def jit_store_root(options: LocalOptions, environ: Mapping[str, str] | None = None) -> Path:
     """The absolute directory of the shared compiled-code cache: the one ``options`` (or ``HYPERLOOM_JIT_STORE``) names,
     else :data:`DEFAULT_JIT_STORE` and this account's uid below this host's temporary directory.
 
     The runner starts in a directory of its own, so a relative path is made absolute here, once. A link is not resolved:
-    :func:`private_jit_store` judges what stands under the name, and a link there is refused, never followed.
+    :func:`~.jit_store.private_jit_store` judges what stands under the name, and a link there is refused, never followed.
     """
-    source = os.environ if environ is None else environ
-    default = Path(tempfile.gettempdir(), f"{DEFAULT_JIT_STORE}-{os.getuid()}")
-    named = options.jit_store or source.get(JIT_STORE_ENV, "").strip() or default
-    return Path(named).expanduser().absolute()
-
-
-def private_jit_store(root: Path) -> Path:
-    """``root``, made (mode 0700) when nothing stands under its name.
-
-    Raises:
-        JitStoreNotPrivate: ``root`` is not a directory of this account's (a link to one is refused too), or its group or
-            others can write it: the runners load what it holds as compiled code, and the snapshots prove only their own
-            content. Another account can plant the default name, which stops the build here but feeds it nothing. Nor
-            may a directory above it be another account's or writable by its group or others unless it is sticky (as a
-            host's temporary directory is): whoever can change one could move the store aside and put one of their own
-            in its place (:func:`~.build_preflight.changeable_by_others`, the build store's check).
-    """
-    with contextlib.suppress(FileExistsError):  # what already stands there, a link included, is judged below
-        root.mkdir(mode=0o700, parents=True)
-    if not is_private_dir(root):
-        raise JitStoreNotPrivate(
-            f"the compiled-code cache {root} is not a directory of this account's that only it can write (nor may it "
-            f"be a link to one); name one that is with {JIT_STORE_ENV}"
-        )
-    problem = changeable_by_others(root, os.getuid())
-    if problem is not None:
-        raise JitStoreNotPrivate(
-            f"users other than this account could change the compiled-code cache {root}: {problem}; name one below "
-            f"directories only this account or root can change with {JIT_STORE_ENV}"
-        )
-    return root
+    named = named_jit_store(options.jit_store, os.environ if environ is None else environ)
+    return named or Path(tempfile.gettempdir(), f"{DEFAULT_JIT_STORE}-{os.getuid()}").absolute()
 
 
 def aiter_builds_missing(runner_envs: Mapping[str, str]) -> str | None:
     """Why the tests of runners with ``runner_envs`` cannot build the aiter modules a ``csrc``/``hsa`` patch touches,
     ``None`` when they can: a runner builds them in the test's own aiter JIT directory, which only the shared
-    compiled-code cache gives (the CPU build of touched modules seeds that directory too), unless every module is
-    rebuilt (``AITER_REBUILD``)."""
-    if runner_envs.get(JIT_CACHE_ENV, "").strip() or build_surface((), runner_envs, {}).rebuild:
+    compiled-code cache gives (the CPU build of touched modules seeds that directory too); rebuilding every module
+    (``AITER_REBUILD``) does not, as the runner refuses such a test without that directory first."""
+    if runner_envs.get(JIT_CACHE_ENV, "").strip():
         return None
     return f"no JIT store ({JIT_STORE_ENV}) gives its tests an aiter JIT directory to build the touched modules in"
 
@@ -488,18 +458,8 @@ def hub_cache(environ: Mapping[str, str] | None = None) -> Path | None:
     """This host's Hugging Face hub cache, where a model's snapshot links point: ``HF_HUB_CACHE``, else ``hub`` below
     ``HF_HOME``, ``$XDG_CACHE_HOME/huggingface`` or ``~/.cache/huggingface``; ``None`` when that is not a directory.
     Never the login files beside it."""
-    source = os.environ if environ is None else environ
-    if source.get("HF_HUB_CACHE"):
-        hub = Path(source["HF_HUB_CACHE"])
-    elif source.get("HF_HOME"):
-        hub = Path(source["HF_HOME"], _HUB)
-    elif source.get("XDG_CACHE_HOME"):
-        hub = Path(source["XDG_CACHE_HOME"], _HUGGINGFACE, _HUB)
-    elif source.get("HOME"):
-        hub = Path(source["HOME"], ".cache", _HUGGINGFACE, _HUB)
-    else:
-        return None
-    return hub if hub.is_absolute() and hub.is_dir() else None
+    hub = hf_cache.hub_cache(os.environ if environ is None else environ)
+    return hub if hub is not None and hub.is_dir() else None
 
 
 def _named_path(value: str) -> Path | None:
@@ -641,13 +601,20 @@ def _snapshot_source(envs: Mapping[str, str]) -> tuple[Path, ...]:
         return ()  # no snapshot was taken: each test says so in its result
 
 
-def _runner_template(session: LocalSession, options: LocalOptions) -> LocalTemplate:
-    """The runner template: the image's variables, the host's Hugging Face settings
-    (:func:`~hyperloom.measure.local_templates.host_hf_env`) and tool repositories (:func:`host_tool_repos`),
-    ``runner_envs`` over them, and the variable that names the session's rule pack. ``runner_envs`` add to the image's variables, never
-    replace them: without ``ROCM_PATH`` and ``LD_LIBRARY_PATH`` the runner cannot import torch on an image whose ROCm
-    libraries are not in the loader's path."""
-    envs = {**image_env(), **host_hf_env(), **host_tool_repos(), **(options.runner_envs or {})}
+def _runner_template(session: LocalSession, options: LocalOptions, variables: Mapping[str, str]) -> LocalTemplate:
+    """The runner template: ``variables``, the host's Hugging Face settings
+    (:func:`~hyperloom.measure.local_templates.host_hf_env`), its checkpoint prefetch switch
+    (:func:`~hyperloom.measure.local_templates.host_prefetch_env`) and tool repositories (:func:`host_tool_repos`),
+    ``runner_envs`` over them, and the variable that names the session's rule pack. ``runner_envs`` add to
+    ``variables``, never replace them: without ``ROCM_PATH`` and ``LD_LIBRARY_PATH`` the runner cannot import torch on
+    an image whose ROCm libraries are not in the loader's path."""
+    envs = {
+        **variables,
+        **host_hf_env(),
+        **host_prefetch_env(),
+        **host_tool_repos(),
+        **(options.runner_envs or {}),
+    }
     template = local_runner_template(f"runner-{session.tp}", gpus=session.tp, python=options.python, envs=envs)
     pack = rule_pack_envs(Path(session.session_dir) / _RULE_PACK)
     return replace(template, envs={**template.envs, **pack})
@@ -668,13 +635,22 @@ def _shared_dirs(jit_store: Path | None, environ: Mapping[str, str]) -> dict[str
 
 
 def _measured_template(
-    session: LocalSession, template: LocalTemplate, options: LocalOptions, shared_dirs: Mapping[str, str]
+    session: LocalSession,
+    template: LocalTemplate,
+    options: LocalOptions,
+    shared_dirs: Mapping[str, str],
+    base_bins: Mapping[str, str] | None = None,
 ) -> LocalTemplate:
-    """The runner template that also carries the session's framework tables, the card guard and the directories of the
-    shared stores that are on: none is part of the environment the branches' own sandboxes get."""
+    """The runner template that also carries the session's framework tables, the card guard, the directories of the
+    shared stores that are on, the CPUs this host pins a measured server to (``HYPERLOOM_SERVER_CPUS``, when it names
+    them) and the directories of the base builds' executables the runner puts ahead of its ``PATH`` (``base_bins``,
+    :func:`~hyperloom_multibranch.toolbox.native_builds.base_bins_env`): none is part of the environment the branches'
+    own sandboxes get."""
     framework = framework_envs(Path(session.session_dir) / SESSION_SNAPSHOT_DIR, options.framework_configs)
     guard = {CARD_GUARD_ENV: card_guard_of(options).value}
-    return replace(template, envs={**template.envs, **framework, **shared_dirs, **guard})
+    named = os.environ.get(SERVER_CPUS_ENV, "").strip()
+    cpus = {SERVER_CPUS_ENV: named} if named else {}
+    return replace(template, envs={**template.envs, **framework, **shared_dirs, **guard, **cpus, **(base_bins or {})})
 
 
 def _provider(
@@ -704,16 +680,28 @@ def _provider(
     return provider
 
 
-def _local_tools(leases: BranchLeases, options: LocalOptions) -> Sequence[AsyncTool]:
-    """What ``options`` serves: its own tools, or TraceLens, the roofline, the upstream PR search and the tuner, which is
-    served only where a card can be spared for it. The first three read a trace that is already there, or ask GitHub from
-    this process; TraceLens and the roofline lease a card from ``leases`` only to measure a board's arch spec."""
+def _local_tools(
+    leases: BranchLeases, options: LocalOptions, native: NativeBuilds | None, directory: Path
+) -> Sequence[AsyncTool]:
+    """What ``options`` serves: its own tools, or the trace digest, the upstream PR search and, where the native builds
+    pin a component with a kernel knob compiled for their GPU architecture, the knob sweep (its builds laid below
+    ``directory``); the last is served only where a card can be spared for it. The first two read a trace that is
+    already there, or ask GitHub from this process."""
     if options.tools is not None:
         return options.tools
-    tuner = (
-        (kernel_tune_tool(leases, Path(options.framework_configs or image_configs())),) if leases.can_lease(1) else ()
-    )
-    return (tracelens_tool(leases), roofline_tool(leases), UpstreamPrSearch(), *tuner)
+    tuners: list[AsyncTool] = []
+    if leases.can_lease(1) and native is not None:
+        sweep = knob_tune_tool(leases, native.session, directory / _KNOB_TUNE)
+        tuners.extend([sweep] if sweep is not None else [])
+    if token_configured():
+        logger.info("upstream PR search asks GitHub with this host's token")
+    else:
+        logger.warning(
+            "upstream PR search has no GitHub token: neither GITHUB_TOKEN nor GH_TOKEN is set in this process's "
+            "environment, so it asks GitHub anonymously, which allows this address few requests "
+            '(docs/how-to/run-multibranch.md, "Upstream pull-request search")'
+        )
+    return (trace_tool(), UpstreamPrSearch(), *tuners)
 
 
 def _accepting_local_kinds(acceptance: AcceptanceSetup) -> AcceptanceSetup:
@@ -724,20 +712,15 @@ def _accepting_local_kinds(acceptance: AcceptanceSetup) -> AcceptanceSetup:
 def _acceptance_with_prompts(
     acceptance: AcceptanceSetup, options: LocalOptions, environ: Mapping[str, str], model_dir: Path | None
 ) -> AcceptanceSetup:
-    """``acceptance`` with the short-prompt set the options (else the acceptance setup, else ``HYPERLOOM_SHORT_PROMPTS``)
+    """``acceptance`` with the long-context set the options (else the acceptance setup, else ``HYPERLOOM_LONG_CONTEXT``)
     name, read in this host's runner cache: the runners read the same files.
 
     Raises:
-        ShortPromptsNotStaged: A set is asked for and is not staged there.
+        LongContextNotStaged: A set is asked for and is not staged there.
         ValueError: The options and the acceptance setup name different sets.
     """
-    named = with_short_prompts(acceptance, options.short_prompts).short_prompts
-    long_named = with_long_context(acceptance, options.long_context).long_context
-    return replace(
-        acceptance,
-        short_prompts=staged_short_prompts(named, environ, model_dir, stage=True),
-        long_context=staged_long_context(long_named, environ, model_dir, stage=True),
-    )
+    named = with_long_context(acceptance, options.long_context).long_context
+    return replace(acceptance, long_context=staged_long_context(named, environ, model_dir, stage=True))
 
 
 def build_local_toolbox(
@@ -761,18 +744,16 @@ def build_local_toolbox(
         options: Everything else, see :class:`LocalOptions`.
 
     Raises:
-        JitStoreNotPrivate: The compiled-code cache is not this account's own directory that only it can write; nothing
-            has been started.
-        ShortPromptsNotStaged: The short-prompt check is asked for (the option or ``HYPERLOOM_SHORT_PROMPTS``) and its
-            set is not staged in this host's runner cache; nothing has been started.
-        LongContextNotStaged: The same for the long-context check (the option or ``HYPERLOOM_LONG_CONTEXT``).
-        ValueError: The options and the acceptance setup name different short-prompt or long-context sets.
+        LongContextNotStaged: The long-context check is asked for (the option or ``HYPERLOOM_LONG_CONTEXT``) and its set
+            is not staged in this host's runner cache; nothing has been started.
+        ValueError: The options and the acceptance setup name different long-context sets.
         IsolationRefused: In a hosted run, where bubblewrap cannot sandbox a test; nothing has been started.
     """
 
     directory, cards, tp = Path(session.session_dir), tuple(session.cards), session.tp
     parallel = max_parallel_tests(len(cards), tp)
-    jit_root = private_jit_store(jit_store_root(options))
+    jit_store = session_jit_store(jit_store_root(options), REFUSED_LOCAL)
+    jit_root = None if jit_store is None else jit_store.root
     acceptance = _acceptance_with_prompts(acceptance, options, os.environ, spec.model_dir)
     native = native_builds(os.environ, spec.blobs, acceptance.active_image_digest or spec.image_digest)
     acceptance = with_native_plan(acceptance, native)
@@ -785,27 +766,36 @@ def build_local_toolbox(
         archive=session_archive(options.archive, directory),
         max_parallel_tests=parallel,
         poll_interval_sec=options.poll_interval_sec,
-        jit_store=DirJitStore(jit_root),
+        jit_store=jit_store,
     )
-    template = _runner_template(session, options)
+    # The runner compares the sheet's image with the one it is told it runs, which the session may have pinned after
+    # this process was launched: its launch environment does not show that.
+    pinned = ActiveImage(spec.image_ref, spec.image_digest).env()
+    template = _runner_template(session, options, {**launch_env(), **pinned})
+    if jit_root is None:  # a refused store is not read either, whatever the runner environment names
+        template = replace(template, envs={name: v for name, v in template.envs.items() if name != JIT_CACHE_ENV})
+    # An agent's lease starts where a test's runner does, so what it tries on its cards runs as the test will measure it.
+    lease_envs = template.envs
     shared_dirs = {**_shared_dirs(jit_root, os.environ), **(native.runner_envs if native else {})}
     acceptance = replace(acceptance, aiter_builds_missing=aiter_builds_missing({**template.envs, **shared_dirs}))
-    measured = _measured_template(session, template, options, shared_dirs)
+    base_bins = base_bins_env(native, directory / _BASE_BUILDS)
+    measured = _measured_template(session, template, options, shared_dirs, base_bins)
     provider = _provider(session, cards, measured, options, spec.model_dir)
     backend = started_backend(provider, config)
-    leases = BranchLeases(provider, directory / _BRANCH_SANDBOXES, tp, template.envs, CardDrain(options.card_memory))
+    leases = BranchLeases(provider, directory / _BRANCH_SANDBOXES, tp, lease_envs, CardDrain(options.card_memory))
     executor = HostedExecutor(
         backend,
         directory,
         timeout_sec=options.timeout_sec,
+        boot_budget_sec=options.boot_budget_sec,
         workload_kind=acceptance.workload_kind,
     )
-    executor.smoke = merge_smoke_from(os.environ)
+    executor.smoke = merge_smoke_from(os.environ, spec.card)
     toolbox = LocalHostedToolbox(
         session_stores(blackboard, directory, session.run_id, native.driver if native else None),
         executor,
         _accepting_local_kinds(acceptance),
-        tools=session_tools(_local_tools(leases, options), blackboard, directory),
+        tools=session_tools(_local_tools(leases, options, native, directory), blackboard, directory),
         tuning=ToolboxTuning(
             policy=capped_policy(options.policy, parallel),
             max_infra_retries=options.max_infra_retries,
@@ -817,4 +807,6 @@ def build_local_toolbox(
     toolbox.attach_leases(leases)
     toolbox.sandboxes = directory / _SANDBOXES
     toolbox.blobs = spec.blobs
+    if base_bins:
+        toolbox.base_probe_env = {**base_bins, ROCR_VISIBLE_DEVICES_ENV: ",".join(map(str, cards[:1]))}
     return toolbox

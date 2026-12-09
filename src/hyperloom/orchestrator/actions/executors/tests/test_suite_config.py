@@ -19,7 +19,7 @@ import yaml
 
 from hyperloom.orchestrator.actions.executors._suite.config import RoundSettings, fixed_workload, suite_config
 from hyperloom.orchestrator.actions.executors._suite.rounds import point_server
-from hyperloom.orchestrator.actions.executors._workload_envs import (
+from hyperloom.orchestrator.actions.executors.workload._workload_envs import (
     BenchmarkTarget,
     LaunchLayer,
     materialize_config_with_envs,
@@ -34,6 +34,7 @@ from inference_suite.contracts import (
     GpuTelemetry,
     Lifecycle,
     LifecycleMode,
+    PromptDataset,
     RunPaths,
     SuiteConfig,
     Telemetry,
@@ -50,6 +51,7 @@ _EXTRA = {
     "sglang": ("EXTRA_SGLANG_ARGS", "--context-length 8192 --cuda-graph-max-bs 64"),
     "vllm": ("EXTRA_VLLM_ARGS", "--max-num-seqs 64 --gpu-memory-utilization 0.9"),
     "atom": ("EXTRA_ATOM_ARGS", "--trust-remote-code"),
+    "llamacpp": ("EXTRA_LLAMACPP_ARGS", "-np 4"),
 }
 _PYTHON = "/opt/venv/bin/python"
 _SGLANG_ENTRY = (_PYTHON, "-m", "sglang.launch_server")
@@ -76,8 +78,8 @@ _POINT_ENV = {
     "ROCR_VISIBLE_DEVICES": "4,5",
     "HIP_VISIBLE_DEVICES": "0,1",
 }
-#: The guard's hold on each framework's own ready timeout; ATOM has none.
-_SGLANG_READY = {"SGLANG_WARMUP_TIMEOUT": str(READY_TIMEOUT_SEC)}
+#: The guard's hold on each framework's own ready timeout, and on SGLang's wait for core dumps; ATOM has neither.
+_SGLANG_READY = {"SGLANG_WARMUP_TIMEOUT": str(READY_TIMEOUT_SEC), "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0"}
 _VLLM_READY = {"VLLM_ENGINE_READY_TIMEOUT_S": str(READY_TIMEOUT_SEC)}
 #: (server command under the framework python, argv after it, server environment) per framework and board.
 _LAUNCH = {
@@ -128,7 +130,8 @@ def _seeded(point: dict, base: BaseLaunch) -> dict:
 
 def _base(framework: str, board: str = "mi355x", tp: int = 2) -> BaseLaunch:
     snapshot = SourceSnapshot(None, 1_793_000_000, unread=UnreadSource("InferenceX", "offline"))
-    query = LaunchQuery(_MODEL_ID, framework, board, Workload.FIXED, (64,), isl=1024, osl=1024, tp=tp)
+    gfx = {"mi300x": "gfx942", "mi355x": "gfx950"}[board]
+    query = LaunchQuery(_MODEL_ID, framework, board, Workload.FIXED, (64,), isl=1024, osl=1024, tp=tp, gfx=gfx)
     base = resolve_base(query, snapshot, gpus=8)
     assert isinstance(base, BaseLaunch), base
     return base
@@ -227,6 +230,28 @@ def test_the_fixed_workload_of_a_point_is_the_one_its_round_sends() -> None:
     assert fixed_workload(point) == suite_config(point, _base("vllm"), _settings()).fixed
 
 
+def test_a_point_naming_a_prompt_dataset_sends_its_prompts_and_keeps_the_names_off_the_server() -> None:
+    point = _point("vllm", DATASET_PATH="/data/prompts.jsonl")
+    config = suite_config(point, _base("vllm"), _settings())
+
+    assert config.fixed.dataset == PromptDataset("/data/prompts.jsonl")
+    assert "DATASET_PATH" not in config.server.user.env_set
+    assert fixed_workload(_point("vllm")).dataset is None
+
+
+def test_a_prompt_dataset_the_operator_exports_reaches_the_materialized_point(tmp_path, monkeypatch) -> None:
+    session = tmp_path / "session"
+    base = freeze_base(session, _base("sglang"))
+    monkeypatch.setenv("INFERENCE_OPTIMIZER_CURRENT_SESSION_DIR", str(session))
+    monkeypatch.setenv("DATASET_PATH", "/data/prompts.jsonl")
+    source = tmp_path / "recipe.yaml"
+    source.write_text(yaml.safe_dump(_point("sglang")), encoding="utf-8")
+    point = materialize_config_with_envs(source, tmp_path / "point", target=BenchmarkTarget(model_path=_MODEL))
+
+    config = suite_config(yaml.safe_load(point.read_text(encoding="utf-8")), base, _settings())
+    assert config.fixed.dataset == PromptDataset("/data/prompts.jsonl")
+
+
 def test_a_server_phase_point_boots_the_server_and_runs_no_load_or_eval() -> None:
     config = suite_config(_point("vllm", HYPERLOOM_RUN_PHASE="server"), _base("vllm"), _settings(LifecycleMode.BOOT))
 
@@ -323,12 +348,12 @@ def _profile_point(framework: str, **envs: str) -> dict:
 
 
 def test_a_sglang_profile_point_opens_the_window_its_start_body_bounds() -> None:
-    body = {"shape_discovery": True, "detailed_annotations": True, "start_step": 40, "num_steps": 16}
+    body = {"detailed_annotations": True, "start_step": 40, "num_steps": 16}
     config = suite_config(_profile_point("sglang", PROFILE_EXTRA_BODY=json.dumps(body)), _base("sglang"), _settings())
 
     profile = config.profile
     assert (profile.enabled, profile.num_prompts, profile.delay_iters, profile.max_iters) == (True, 96, 40, 16)
-    assert profile.start_body == {"shape_discovery": True, "detailed_annotations": True}
+    assert profile.start_body == {"detailed_annotations": True}
     assert {"PROFILE", "PROFILE_EXTRA_BODY"}.isdisjoint(config.server.user.env_set)
     assert SuiteConfig.from_document(json.loads(json.dumps(config.to_document()))) == config
 
@@ -410,7 +435,7 @@ def test_a_round_without_an_external_server_keeps_its_own_lifecycle_and_telemetr
     assert (config.server.host, config.telemetry.gpu.enabled) == ("127.0.0.1", True)
 
 
-#: What the AgentX switch writes into an MLPerf point (``_workload_envs.apply_agentx_switch``).
+#: What the AgentX switch writes into an MLPerf point (``_agentx_switch.apply_agentx_switch``).
 _MLPERF_ENVS = {
     "HYPERLOOM_AGENTIC_BACKEND": "mlperf",
     "MLPERF_AGENTIC_MODEL": "kimi-k3",

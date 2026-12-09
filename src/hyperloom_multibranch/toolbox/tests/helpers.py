@@ -34,6 +34,7 @@ from hyperloom.measure.tests.bundle_factory import base_launch, lm_eval_at_its_p
 from hyperloom.measure.tests.gpu_free_host import IDLE_CARDS_PYTHON
 from hyperloom.orchestrator.state import base_launch as state_base_launch
 from hyperloom.orchestrator.state.base_launch import freeze_base
+from hyperloom.orchestrator.actions.executors import GoldenLookup
 from hyperloom.contracts.recipe import ConfigDelta, Recipe, RecipeDelta, RecipeError
 from hyperloom_multibranch.contracts.gate import ResultUnverified
 from hyperloom_multibranch.contracts.blackboard import INTEGRATION_BRANCH, Role, Writer
@@ -44,7 +45,6 @@ from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.toolbox.attempts import MeasurementRefused, TestJob
 from hyperloom_multibranch.toolbox.pending_builds import BuildDriver
 from hyperloom_multibranch.toolbox.queue import QueuePolicy
-from hyperloom_multibranch.toolbox.short_prompt_pool import ShortPromptPool
 from hyperloom_multibranch.toolbox.submission_log import SubmissionLog
 from hyperloom_multibranch.toolbox.toolbox import AcceptanceSetup, RealToolbox, ToolboxStores, ToolboxTuning
 
@@ -52,6 +52,14 @@ IMAGE = "sha256:" + "a" * 64
 OTHER_IMAGE = "sha256:" + "b" * 64
 PARENT = "c0"
 BAD_DELTA = RecipeDelta(config=ConfigDelta(server_args="--does-not-compile"))
+
+
+async def settled_result(toolbox: RealToolbox, request_id: str, timeout_sec: float = 60) -> TestResult:
+    """The result ``toolbox`` recorded for ``request_id``, read once its queue has drained."""
+    await asyncio.wait_for(toolbox.drain(), timeout_sec)
+    entry = toolbox._log.get(request_id)
+    assert entry is not None and entry.outcome is not None and "result" in entry.outcome, entry
+    return TestResult.from_document(entry.outcome["result"])
 
 
 def delta(server_args: str = "--max-num-seqs 256") -> RecipeDelta:
@@ -189,6 +197,12 @@ class Rig:
     root: Path
     clock: Callable[[], float]
 
+    async def submit_drain(self, request: TestRequest) -> str:
+        """Submits ``request`` and waits until the toolbox has nothing left to run; the id of the request."""
+        request_id = await self.toolbox.submit_test(request)
+        await self.toolbox.drain()
+        return request_id
+
     def open_blackboard(self, role: Role, branch: str = "", name: str = "") -> LocalBlackboard:
         return LocalBlackboard(
             self.root / "blackboard", Writer(role, name or branch or role.value, branch), clock=self.clock
@@ -202,19 +216,18 @@ def build(
     policy: QueuePolicy | None = None,
     repo: FakeRepo | None = None,
     active_image: str | None = IMAGE,
-    with_claims: bool = True,
     clock: Callable[[], float] | None = None,
     wrap_sink: Callable[[LocalBlackboard], object] | None = None,
     planner: object | None = None,
     tools: Callable[[LocalBlackboard], object] | None = None,
     workload_kind: WorkloadKind = WorkloadKind.INFERENCEX,
     builds: BuildDriver | None = None,
-    short_prompt_pool: ShortPromptPool | None = None,
     aiter_builds_missing: str | None = None,
     infra_backoff: tuple[float, ...] = (),
     sleep: Callable[[float], Awaitable[None]] | None = None,
     tests_end_by: float | None = None,
     kind: type[RealToolbox] = RealToolbox,
+    golden: GoldenLookup | None = None,
 ) -> Rig:
     """A toolbox of class ``kind`` over a blackboard directory and a submit log under ``tmp_path``; building again over
     the same ``tmp_path`` is a restart. ``builds`` drives the native builds a test waits for. Infrastructure retries wait
@@ -232,15 +245,16 @@ def build(
         log=SubmissionLog(tmp_path / "toolbox" / "submissions.jsonl", "campaign-1"),
         sink=wrap_sink(blackboard) if wrap_sink else blackboard,  # type: ignore[arg-type]
         health=blackboard,
-        claims=blackboard if with_claims else None,
+        claims=blackboard,
         records=blackboard,
         builds=builds,
-        short_prompt_pool=short_prompt_pool,
     )
     toolbox = kind(
         stores,
         executor,
-        AcceptanceSetup(repo, planner, active_image, workload_kind, aiter_builds_missing=aiter_builds_missing),
+        AcceptanceSetup(
+            repo, planner, active_image, workload_kind, aiter_builds_missing=aiter_builds_missing, golden=golden
+        ),
         tools=tools(blackboard) if tools else None,  # type: ignore[arg-type]
         tuning=ToolboxTuning(
             policy=policy,

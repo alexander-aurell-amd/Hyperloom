@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-# Kernel-tool steps of install.sh: Ray + the Ray head, TraceLens, GEAK, the
-# Claude CLI and the kernel-agent env file. install.sh sources this file in a
+# Kernel-tool steps of install.sh: TraceLens, GEAK, the Claude CLI and the
+# kernel-agent env file. install.sh sources this file in a
 # subshell after its own setup (paths, .env, credentials, install lock) and
 # calls install_kernel_tools; the file has no entry point of its own.
 
@@ -11,7 +11,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   exit 2
 fi
 
-# Ray/K8s subprocesses may inherit a minimal PATH; prepend the standard system
+# K8s subprocesses may inherit a minimal PATH; prepend the standard system
 # bins, then the interpreter install.sh selected, so the bare python3 calls
 # below install into its environment.
 export PATH="$(dirname -- "$PYTHON"):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
@@ -42,6 +42,20 @@ _compose_pythonpath() {
 # including one install.sh loaded from .env.
 PYTHONPATH="$(_compose_pythonpath "${REPO_ROOT:-}" "${PYTHONPATH:-}")"
 INFERENCEX_PATH="${INFERENCEX_PATH:-}"
+
+# Some GPU tooling ctypes-loads $ROCM_PATH/lib/librocm_smi64.so and defaults to
+# /opt/rocm, which a rocm-sdk wheel venv never populates. No-op on a system ROCm
+# install or an operator-set ROCM_PATH.
+_resolve_rocm_path() {
+  if [ -n "${ROCM_PATH:-}" ]; then
+    printf '%s' "$ROCM_PATH"
+    return 0
+  fi
+  local root
+  root="$("$PYTHON" -m rocm_sdk path --root 2>/dev/null)" || return 0
+  [ -n "$root" ] && [ -d "$root" ] && printf '%s' "$root"
+}
+ROCM_PATH="$(_resolve_rocm_path)"
 # TraceLens base repo is required; the internal extension is OPTIONAL.
 #   1. AMD-AGI/TraceLens          -> $TRACELENS_ROOT  (base: skills, patches, CLI, analysis orchestrator)
 #   2. TraceLens-internal -> $TRACELENS_INTERNAL_ROOT (optional rehydration module)
@@ -51,7 +65,7 @@ INFERENCEX_PATH="${INFERENCEX_PATH:-}"
 # (env / .env); leave it unset for the base-only report. No separate toggle.
 TRACELENS_REPO="https://github.com/AMD-AGI/TraceLens.git"
 # TraceLens SHA.
-TRACELENS_REF="1f6d6183852fa9321f7ab10a8587c78ca04e618b"
+TRACELENS_REF="a601b9d0530fb5b5e53b99bcb29ab26a6acf8d65"
 # Operator override iff TRACELENS_ROOT is not a TraceLens@<sha> checkout in the
 # cache root. Installs re-export that path (kernel-agent env, .env), so a
 # presence-only check would freeze a rerun on the old checkout instead of
@@ -106,16 +120,6 @@ TRACELENS_MIRROR_DIR="${TRACELENS_MIRROR_DIR:-${_open_source_root}/TraceLens-int
 
 DOTENV="${REPO_ROOT}/.env"
 
-# kernel-agent consumes ANTHROPIC_* and nothing else. Translating a retired
-# DEEPSEEK_* config into the standard variables belongs to whoever owns the
-# entrypoint -- assets/install.sh for a chained install, llm_config for the
-# Python side -- and both do it before this script is reached. Repeating it
-# here bought nothing: the chained caller unsets the retired keys and exports
-# the Anthropic side first, so a second translation could never fire. It only
-# added a copy of the endpoint derivation that no test covered and that would
-# drift out of step with deepseek_compat_env. A retired variable reaching this
-# far is a stale leftover; the .env writer below purges it rather than acting
-# on it.
 # e2e whole-pipeline optimizer — Hyperloom calls it simply "geak" (formerly the
 # standalone PerfSkills repo / GEAK_v4). Its code lives IN GEAK (interface/run_e2e.py
 # + e2e_workflow/), tracked on the ``main`` branch. Hyperloom calls
@@ -151,39 +155,23 @@ if [ -z "${GEAK_ROOT:-}" ]; then
   GEAK_ROOT="${_open_source_root}/GEAK@${_GEAK_SHA}"
 fi
 GEAK_E2E_RUNNER="${GEAK_E2E_RUNNER:-${GEAK_ROOT}/interface/run_e2e.py}"
-GEAK_CLAUDE_MODEL_VAL="${GEAK_CLAUDE_MODEL:-${CLAUDE_MODEL:-claude-opus-5-5}}"
-# Run mode for the GEAKv4 Claude Code workflow. ``full`` (default) selects the
-# 2 h / 5-round preset; ``quick`` selects the 1 h / 2-round smoke-test preset.
-# GEAK still honours later CLI ``--mode`` or LLM-parsed task-hint overrides.
-GEAK_RUN_MODE_VAL="${GEAK_RUN_MODE:-full}"
-case "$GEAK_RUN_MODE_VAL" in
-  quick|full) ;;
-  *) die "GEAK_RUN_MODE must be 'quick' or 'full'; got '$GEAK_RUN_MODE_VAL'" ;;
-esac
 # GEAK's workflow runtime (interface/runtime/engine) needs Node 20 or newer.
 _GEAK_NODE_MIN_MAJOR=20
-HYPERLOOM_GEAK_NODE_VERSION="${HYPERLOOM_GEAK_NODE_VERSION:-22.23.3}"
+_GEAK_NODE_VERSION=22.23.3
 # Split-provider aware per-side credentials: each protocol side keeps its own
 # base URL/key. A dual-protocol gateway simply has both pointed at one host.
 _ANTHROPIC_BASE_URL_VAL="${ANTHROPIC_BASE_URL:-}"
 # API-credits credentials only. CLAUDE_CODE_OAUTH_TOKEN must never reach this
-# variable: it feeds ~/.claude/config.json primaryApiKey, which would move a
+# variable: it is persisted as ANTHROPIC_API_KEY, which would move a
 # subscription run onto API billing.
 _ANTHROPIC_KEY_VAL="${ANTHROPIC_API_KEY:-${ANTHROPIC_AUTH_TOKEN:-}}"
 # Part of the Anthropic-side credential for a header-authenticated gateway, and
 # not derivable from the key, so it is persisted alongside the URL and key.
 _ANTHROPIC_CUSTOM_HEADERS_VAL="${ANTHROPIC_CUSTOM_HEADERS:-}"
 # GEAK_BASE_URL / GEAK_API_KEY are neither derived nor written here: GEAKv4 runs
-# on the Anthropic side via GEAK_CLAUDE_MODEL + Claude Code auth, and an operator
-# value reaches it from the environment. write_env_file removes both from the
-# shared .env so a stale entry cannot outlive this install.
-# Optional build-time escape hatch: skip Ray daemon startup while still
-# installing Ray itself and all downstream dependencies (TraceLens/GEAK).
-# Useful in Docker image builds where launching background daemons is fragile.
-case "${SKIP_RAY_START:-0}" in
-  1|true|TRUE|yes|YES|on|ON) SKIP_RAY_START=1 ;;
-  *) SKIP_RAY_START=0 ;;
-esac
+# on the Anthropic side via GEAK_CLAUDE_MODEL + Claude Code auth and reads
+# neither. write_env_file removes both from the shared .env so a stale entry
+# cannot outlive this install.
 upsert_dotenv_var() {
   local key="$1" value="$2" tmp found=0 line stripped
   [ -n "$key" ] || return 0
@@ -260,30 +248,12 @@ ensure_python() {
   python3 -m pip --version >/dev/null || die "pip is required"
 }
 
-# PR-D §3: pin `git` and `patch` so the TraceLens server patcher has the
-# binaries it expects on every deployment.
-#
-# Background: `src/hyperloom/orchestrator/actions/executors/_server_patcher.py`
-# uses two binaries to apply TraceLens patches to vLLM/SGLang installs:
-#   * `git apply` — strict path, default; bails immediately on context drift.
-#   * `patch -p<N> --fuzz=2` — PR-C fuzzy fallback (tightened from
-#     PR-C's original `--fuzz=10` to GNU patch's default `--fuzz=2` in
-#     PR-D §6 to reject multi-line context drift that could mis-apply
-#     patch CHANGE lines to wrong-but-similar-looking call sites).
-#     Still tolerates whitespace and single-line drift, the common
-#     point-release case the fuzzy fallback was designed for.
-#
-# Stripped upstream runtime images (minimal SGLang/vLLM serving images, as
-# opposed to the `rocm/hyperloom` ones) sometimes ship without one or both
-# binaries.
-# `_server_patcher` fail-softs in that case → `--enable-shape-discovery-
-# for-cuda-graph-profile` is silently never injected → graph-replayed
-# kernels stay opaque, exactly what #194 §5 was trying to fix.
-#
-# Apt-installing here is the cheap, framework-agnostic safety net for the
-# TraceLens server patcher, so it carries no new failure modes.
+# Pin `git` and `patch`: applying a kernel or recipe patch to a framework tree
+# runs `git apply`, and `patch` where the tree is not a git checkout
+# (orchestrator/actions/executors/patching/). Stripped upstream runtime images
+# sometimes ship without one or both.
 ensure_patch_tools() {
-  log "ensuring git + patch (required by src/hyperloom/orchestrator/actions/executors/_server_patcher.py fuzzy-fallback path)"
+  log "ensuring git + patch (required to apply kernel and recipe patches)"
   local need_git=0 need_patch=0
   command -v git >/dev/null 2>&1   || need_git=1
   command -v patch >/dev/null 2>&1 || need_patch=1
@@ -293,8 +263,8 @@ ensure_patch_tools() {
     return 0
   fi
   if [ "$CHECK_ONLY" -eq 1 ]; then
-    [ "$need_git" -eq 1 ]   && warn "git missing; TraceLens server-patch strict path (\`git apply\`) will fail-soft"
-    [ "$need_patch" -eq 1 ] && warn "patch missing; TraceLens server-patch fuzzy fallback (\`patch --fuzz=2\`) will fail-soft"
+    [ "$need_git" -eq 1 ]   && warn "git missing; patches to a git checkout cannot be applied"
+    [ "$need_patch" -eq 1 ] && warn "patch missing; patches to a tree that is not a git checkout cannot be applied"
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -302,8 +272,8 @@ ensure_patch_tools() {
     return 0
   fi
   if ! command -v apt-get >/dev/null 2>&1; then
-    [ "$need_git" -eq 1 ]   && warn "git missing and apt-get unavailable; install \`git\` manually for TraceLens server patching"
-    [ "$need_patch" -eq 1 ] && warn "patch missing and apt-get unavailable; install \`patch\` manually for TraceLens server patching fuzzy fallback"
+    [ "$need_git" -eq 1 ]   && warn "git missing and apt-get unavailable; install \`git\` manually"
+    [ "$need_patch" -eq 1 ] && warn "patch missing and apt-get unavailable; install \`patch\` manually"
     return 0
   fi
   local pkgs=()
@@ -312,7 +282,7 @@ ensure_patch_tools() {
   log "apt-get installing: ${pkgs[*]}"
   apt-get update >/dev/null 2>&1 || warn "apt-get update failed; install may pull stale package indices"
   if ! apt-get -y install "${pkgs[@]}" >/dev/null; then
-    warn "apt-get install of ${pkgs[*]} failed; TraceLens server patching may fail-soft on this host"
+    warn "apt-get install of ${pkgs[*]} failed; patches may not apply on this host"
     return 0
   fi
   command -v git >/dev/null 2>&1   || warn "git still missing after apt-get install"
@@ -364,338 +334,6 @@ ensure_moreutils() {
     return 0
   fi
   command -v ts >/dev/null 2>&1 || warn "ts still missing after apt-get install moreutils"
-}
-
-_RAY_VERSION_WAS_SET="${RAY_VERSION+x}"
-RAY_VERSION="${RAY_VERSION:-2.44.1}"
-RAY_INSTALL_SPEC="ray[default]==${RAY_VERSION}"
-# A representative `ray start` argv of the one this script runs on the head below:
-# every option, with values of its kind (probed ports, the node's GPU count, the
-# head's custom resources). ensure_ray certifies the CLI by handing this argv to
-# Ray's own parser rather than by checking the version of click it is built on, so
-# a click release that leaves the CLI working is never a reason to refuse or
-# downgrade the install. Quoted the way a shell quotes it: the probe uses shlex.
-RAY_START_ARGV="--head --disable-usage-stats --port=6379 --ray-client-server-port=10001 --num-gpus=1 --include-dashboard=false --resources='{\"serving_slot\": 1}'"
-
-# The default Ray pin predates newer CPython ABIs (no cp314 wheels before
-# 2.55.0), so on such interpreters the exact pin cannot resolve at all. Print
-# the lowest published version that does ship a wheel here, or nothing when
-# the pin itself is installable. Only consulted for the built-in default; an
-# operator-supplied RAY_VERSION is always honoured as-is.
-lowest_ray_version_for_interpreter() {
-  local pinned="$1"
-  RAY_PINNED_VERSION="$pinned" python3 - <<'PY' 2>/dev/null
-import os
-import re
-import subprocess
-import sys
-
-pinned = os.environ["RAY_PINNED_VERSION"]
-
-
-def as_tuple(version):
-    parts = [int(p) for p in re.findall(r"\d+", version)[:3]]
-    parts.extend([0] * (3 - len(parts)))
-    return tuple(parts[:3])
-
-
-try:
-    out = subprocess.run(
-        [sys.executable, "-m", "pip", "index", "versions", "ray"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    ).stdout
-except Exception:
-    raise SystemExit(0)
-
-match = re.search(r"Available versions:\s*(.+)", out)
-if not match:
-    raise SystemExit(0)
-# pip filters this list by the running interpreter, so anything listed has a
-# usable wheel here.
-available = [v.strip() for v in match.group(1).split(",") if v.strip()]
-if pinned in available:
-    raise SystemExit(0)
-newer = sorted((v for v in available if as_tuple(v) >= as_tuple(pinned)), key=as_tuple)
-if newer:
-    print(newer[0])
-PY
-}
-
-# Relax the pin only when the default is genuinely uninstallable on this
-# interpreter, and say so loudly: the kernel-agent runtime version is part of
-# what a release gate certifies.
-resolve_ray_version() {
-  [ -n "$_RAY_VERSION_WAS_SET" ] && return 0
-  local resolved
-  resolved="$(lowest_ray_version_for_interpreter "$RAY_VERSION")"
-  [ -n "$resolved" ] || return 0
-  warn "ray ${RAY_VERSION} has no wheel for this interpreter ($(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)); using ray ${resolved} instead"
-  RAY_VERSION="$resolved"
-  RAY_INSTALL_SPEC="ray[default]==${RAY_VERSION}"
-}
-
-# Exit code of ray_cli_probe for the one failure a click hold can fix: Ray 2.44.1's
-# CLI fails to import under click 8.3+ (`ValueError: ... is not a valid Sentinel`).
-RAY_CLI_PROBE_CLICK_RC=75
-# That hold is fixed, not an operator knob, and only for the default pin.
-RAY_CLICK_HOLD_VERSION="2.44.1"
-RAY_CLICK_HOLD_SPEC="click<8.3"
-
-# Certify the installed Ray CLI with Ray's own parser (see RAY_START_ARGV above).
-ray_cli_probe() {
-  RAY_VERSION="$RAY_VERSION" RAY_START_ARGV="$RAY_START_ARGV" RAY_CLICK_HOLD_VERSION="$RAY_CLICK_HOLD_VERSION" \
-    RAY_CLI_PROBE_CLICK_RC="$RAY_CLI_PROBE_CLICK_RC" python3 - <<'PY'
-import os
-import shlex
-import sys
-
-import ray
-
-RAY_VERSION = os.environ["RAY_VERSION"]
-RAY_START_ARGV = shlex.split(os.environ["RAY_START_ARGV"])
-
-if ray.__version__ != RAY_VERSION:
-    raise SystemExit(f"ray version mismatch: {ray.__version__} != {RAY_VERSION}")
-try:
-    import click
-    from ray.scripts.scripts import cli as _ray_cli  # `main` only wraps this group
-except Exception as exc:
-    print(f"ray CLI import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-    # Only this failure, on the pinned Ray, is one a click hold can fix.
-    sentinel = "is not a valid Sentinel" in str(exc) and ray.__version__ == os.environ["RAY_CLICK_HOLD_VERSION"]
-    raise SystemExit(int(os.environ["RAY_CLI_PROBE_CLICK_RC"]) if sentinel else 1) from exc
-try:
-    _ray_start = _ray_cli.commands["start"]
-    _ray_start.make_context("start", list(RAY_START_ARGV), resilient_parsing=False).close()
-except click.UsageError as exc:
-    raise SystemExit(f"ray start does not accept {' '.join(RAY_START_ARGV)}: {exc.format_message()}") from exc
-except Exception as exc:
-    raise SystemExit(f"ray CLI has no usable start command: {type(exc).__name__}: {exc}") from exc
-print(f"[kernel-agent] ray version: {ray.__version__}, ray start accepts {' '.join(RAY_START_ARGV)}")
-PY
-}
-
-ensure_ray() {
-  resolve_ray_version
-  log "ensuring ${RAY_INSTALL_SPEC}"
-  if [ "$CHECK_ONLY" -eq 0 ]; then
-    run python3 -m pip install --quiet --no-cache-dir --break-system-packages "$RAY_INSTALL_SPEC"
-  fi
-  [ "$DRY_RUN" -eq 0 ] || return 0
-  local rc=0
-  ray_cli_probe || rc=$?
-  [ "$rc" -ne 0 ] || return 0
-  # Every other failure (version mismatch, other import error, a rejected argv,
-  # a missing start command) ends the install without touching click.
-  if [ "$rc" -eq "$RAY_CLI_PROBE_CLICK_RC" ] && [ "$CHECK_ONLY" -eq 0 ] && [ "$RAY_VERSION" = "$RAY_CLICK_HOLD_VERSION" ]; then
-    warn "the ray ${RAY_VERSION} CLI cannot import under this environment's click (is not a valid Sentinel); holding ${RAY_CLICK_HOLD_SPEC}"
-    run python3 -m pip install --quiet --no-cache-dir --break-system-packages "$RAY_CLICK_HOLD_SPEC"
-    ray_cli_probe
-    return
-  fi
-  return "$rc"
-}
-
-# Minimum soft `ulimit -n` the Ray raylet needs to stay up (issue #433).
-# The raylet opens a large number of fds (sockets, plasma store, per-worker
-# pipes); at the container default soft limit (1024) it aborts on startup /
-# lingers as a zombie that only `ray stop --force` clears. Operators can
-# override via RAY_MIN_NOFILE.
-RAY_MIN_NOFILE="${RAY_MIN_NOFILE:-65536}"
-
-# Raise this shell's soft open-files limit before `ray start` so the raylet
-# child inherits a high enough ceiling (issue #433). Raising the soft limit
-# up to the hard cap needs no privileges; only `docker run --ulimit
-# nofile=...` at container launch can lift the hard cap, so when the hard cap
-# is itself below the target we raise soft as high as allowed and warn.
-ensure_fd_limit_for_ray() {
-  local soft hard target
-  soft="$(ulimit -Sn 2>/dev/null || echo unknown)"
-  hard="$(ulimit -Hn 2>/dev/null || echo unknown)"
-  case "$soft" in
-    ''|*[!0-9]*)
-      log "fd-limit: soft nofile unknown ('$soft'); skipping raylet fd preflight (issue #433)"
-      return 0
-      ;;
-  esac
-  if [ "$soft" -ge "$RAY_MIN_NOFILE" ]; then
-    log "fd-limit: soft nofile=$soft already >= $RAY_MIN_NOFILE"
-    return 0
-  fi
-  target="$RAY_MIN_NOFILE"
-  case "$hard" in
-    unlimited|''|*[!0-9]*) : ;;
-    *) [ "$hard" -lt "$RAY_MIN_NOFILE" ] && target="$hard" ;;
-  esac
-  if ulimit -Sn "$target" 2>/dev/null; then
-    log "fd-limit: raised soft nofile $soft -> $(ulimit -Sn) before 'ray start' (issue #433)"
-  else
-    warn "fd-limit: could not raise soft nofile to $target (soft=$soft hard=$hard); Ray raylet may be unstable. Launch container with --ulimit nofile=1048576 (issue #433)."
-  fi
-  case "$hard" in
-    unlimited|''|*[!0-9]*) : ;;
-    *)
-      if [ "$hard" -lt "$RAY_MIN_NOFILE" ]; then
-        warn "fd-limit: hard nofile cap=$hard < $RAY_MIN_NOFILE; only 'docker run --ulimit nofile=1048576' lifts the hard cap (issue #433)."
-      fi
-      ;;
-  esac
-  # Never leak a non-zero status to the caller: under `set -e` the healthy path
-  # (hard cap >= target) left the trailing test as the function's exit status,
-  # which aborted the whole installer (issue #433).
-  return 0
-}
-
-# Whether the running head declares serving_slot, asked through a driver
-# connect. A raylet that accepts a driver and never registers it holds ray.init
-# forever, with the GIL held, so the connect is bounded from outside: `timeout`
-# signals the child's whole process group, SIGKILL 5 s after SIGTERM. The bound is
-# HYPERLOOM_RAY_CONNECT_PROBE_TIMEOUT_SEC, the one the optimizer puts on its own
-# connect probe (default 60 s). Returns 0 with the slot, 124 (timeout's own
-# status) when the head did not answer in time, saying so, and 1 otherwise.
-ray_head_has_serving_slot() {
-  local bound="${HYPERLOOM_RAY_CONNECT_PROBE_TIMEOUT_SEC:-}" rc=0
-  if ! [[ "$bound" =~ ^[0-9]+([.][0-9]+)?$ && "$bound" =~ [1-9] ]]; then
-    bound=60
-  fi
-  timeout -k 5 "$bound" python3 - <<'PY' >/dev/null 2>&1 || rc=$?
-import ray
-
-ray.init(address="auto", ignore_reinit_error=True, log_to_driver=False, logging_level="error")
-try:
-    resources = ray.cluster_resources()
-finally:
-    ray.shutdown()
-raise SystemExit(0 if "serving_slot" in resources else 1)
-PY
-  case "$rc" in
-    0) return 0 ;;
-    124 | 137)
-      warn "ray head did not answer a driver within ${bound}s (HYPERLOOM_RAY_CONNECT_PROBE_TIMEOUT_SEC); restarting local Ray head"
-      return 124
-      ;;
-    *) return 1 ;;
-  esac
-}
-
-# Idempotently bring up a Ray head node. Kernel backends submit Ray tasks with
-# `num_gpus>=1`; if no head is running (or one is running with --num-gpus=0)
-# kernel optimization will hang forever even when GPUs are idle. We:
-#   1. detect a live Ray head via `ray status`
-#   2. reuse it only when it declares the Hyperloom `serving_slot` resource
-#   3. otherwise force-stop stale/incompatible local Ray and start a fresh head
-#      with all visible GPUs advertised
-#   4. tolerate the no-GPU case (CPU-only dev box) so `--check-only` stays
-#      non-fatal in environments without ROCm
-_free_tcp_port() {
-  # Print a currently-free loopback TCP port (probe via an ephemeral bind).
-  # Echoes 0 on failure so callers fall back to Ray's default port.
-  python3 - <<'PY' 2>/dev/null || echo 0
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-finally:
-    s.close()
-PY
-}
-
-# Run ``ray start`` so the daemons it leaves behind (gcs_server, raylet,
-# dashboard, ...) are detached from this installer: a new session (so they are
-# not in the caller's process group) and no stdio of the caller's. A shell that
-# tracks a background job by its process group (an agent's sandbox bash) would
-# otherwise see the installer as running for as long as Ray lives, and an
-# inherited stderr pipe keeps that shell's output stream open. ray start's own
-# stderr is relayed to ours after it exits; its stdout is discarded as before.
-_ray_start_detached() {
-  local err_file rc=0
-  err_file="$(mktemp "${TMPDIR:-/tmp}/hl-ray-start.XXXXXX")" || err_file=/dev/null
-  if command -v setsid >/dev/null 2>&1 && setsid -w true </dev/null >/dev/null 2>&1; then
-    setsid -w ray start "$@" </dev/null >/dev/null 2>"$err_file" || rc=$?
-  else
-    warn "setsid -w unavailable; Ray daemons stay in this shell's process group"
-    ray start "$@" </dev/null >/dev/null 2>"$err_file" || rc=$?
-  fi
-  if [ "$err_file" != /dev/null ]; then
-    cat "$err_file" >&2 || true
-    rm -f "$err_file"
-  fi
-  return "$rc"
-}
-
-ensure_ray_started() {
-  if [ "$CHECK_ONLY" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
-    return 0
-  fi
-  if [ "$SKIP_RAY_START" -eq 1 ]; then
-    log "skipping ray head startup (SKIP_RAY_START=1)"
-    return 0
-  fi
-  if ! command -v ray >/dev/null 2>&1; then
-    warn "ray CLI missing; cannot start ray head"
-    return 0
-  fi
-  if ray status >/dev/null 2>&1; then
-    local slot_rc=0
-    ray_head_has_serving_slot || slot_rc=$?
-    if [ "$slot_rc" -eq 0 ]; then
-      log "ray head already running with serving_slot"
-      return 0
-    fi
-    # 124: the head did not answer at all, which ray_head_has_serving_slot reported.
-    if [ "$slot_rc" -ne 124 ]; then
-      warn "ray head already running without serving_slot; restarting local Ray head"
-    fi
-  else
-    log "no live ray head detected; starting one"
-  fi
-  # issue #433: raise fd limit BEFORE starting the head so the raylet inherits
-  # a ceiling high enough to stay up (container default 1024 makes it abort).
-  ensure_fd_limit_for_ray
-  ray stop --force >/dev/null 2>&1 || true
-  local num_gpus
-  num_gpus="$(python3 - <<'PY' 2>/dev/null || echo 0
-try:
-    import torch
-    print(torch.cuda.device_count() or 0)
-except Exception:
-    print(0)
-PY
-)"
-  if [ "${RAY_NUM_GPUS:-}" != "" ]; then
-    num_gpus="$RAY_NUM_GPUS"
-  fi
-  # Bind the head to FREE, probed ports instead of Ray's fixed defaults (GCS
-  # 6379, client 10001). On spur many sessions share a node's host network, so
-  # the fixed ports collide: a later head attaches to an earlier/leftover head's
-  # GCS and aborts with a session-name mismatch (ray-session-isolation). No
-  # rendezvous is needed -- Ray records the chosen address in the container-
-  # private /tmp/ray/ray_current_cluster, which ``ray status`` /
-  # ``ray.init(address="auto")`` read. HL_RAY_HEAD_PORT pins the GCS port.
-  local ray_port_args=()
-  local ray_gcs_port ray_client_port
-  ray_gcs_port="${HL_RAY_HEAD_PORT:-$(_free_tcp_port)}"
-  ray_client_port="$(_free_tcp_port)"
-  [ -n "$ray_gcs_port" ] && [ "$ray_gcs_port" != "0" ] && ray_port_args+=(--port="$ray_gcs_port")
-  [ -n "$ray_client_port" ] && [ "$ray_client_port" != "0" ] && ray_port_args+=(--ray-client-server-port="$ray_client_port")
-  log "starting ray head with --num-gpus=${num_gpus} port=${ray_gcs_port}"
-  # Declare the ``serving_slot`` custom resource so serving-family GPU work
-  # (baseline / profile / explore / sweep / gpu_research) routed through the
-  # Ray execution backend can hold the whole-machine mutex serialising
-  # GPU work. Without it those tasks request an undeclared resource and deadlock
-  # PENDING forever, since ensure_ray_cluster connects to this existing head
-  # instead of starting its own with the resource.
-  if ! _ray_start_detached --head --disable-usage-stats \
-       "${ray_port_args[@]}" \
-       --num-gpus="$num_gpus" --include-dashboard=false \
-       --resources='{"serving_slot": 1}'; then
-    warn "ray start failed; kernel optimization will hang. Check ROCm visibility."
-    return 0
-  fi
-  ray status >/dev/null 2>&1 || warn "ray status reports no live head after start"
 }
 
 _pip_install_editable() {
@@ -785,6 +423,15 @@ _tracelens_internal_enabled() {
   [ -n "${TRACELENS_INTERNAL_ROOT:-}" ]
 }
 
+# TraceLens runs only as an optional reference report beside the trace digest
+# (HYPERLOOM_TRACELENS_REPORT; orchestrator/trace_analysis/tracelens/report.py).
+_tracelens_enabled() {
+  case "$(printf '%s' "${HYPERLOOM_TRACELENS_REPORT:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 ensure_tracelens() {
   if [ -n "${_tracelens_root_was_set:-}" ]; then
     # Operator override: never auto-clone, but still fail fast when the checkout
@@ -807,9 +454,7 @@ ensure_tracelens() {
     else
       # An existing dir without .git is a half-done/incomplete clone (e.g. a
       # crashed installer). On this installer-managed default path, drop it and
-      # rebuild so it never lingers as an unusable tree that trace_analyze's
-      # self-heal would treat as complete (#722/PR#789) — matches
-      # _ensure_tracelens_checkout, which moves aside and re-clones.
+      # rebuild so it never lingers as an unusable tree (#722/PR#789).
       if [ -e "$TRACELENS_ROOT" ]; then
         warn "TraceLens checkout at ${TRACELENS_ROOT} is not a git repo; rebuilding"
         rm -rf "$TRACELENS_ROOT"
@@ -817,10 +462,7 @@ ensure_tracelens() {
       # Clone AND pin the ref inside a temp sibling, then atomically rename into
       # place only after everything succeeds. Publishing before the ref pin (or
       # on a mid-clone crash) would leave an unpinned/half-cloned $TRACELENS_ROOT
-      # that a concurrent reader (trace_analyze self-heal) treats as complete (#722).
-      # Keep this temp-clone+pin+atomic-rename in lockstep with
-      # src/hyperloom/orchestrator/trace_analysis/tracelens_analysis.py
-      # (_ensure_tracelens_checkout).
+      # that a concurrent reader treats as complete (#722).
       mkdir -p "$(dirname "$TRACELENS_ROOT")"
       _tl_tmp="$(dirname "$TRACELENS_ROOT")/.$(basename "$TRACELENS_ROOT").clone.$$"
       rm -rf "$_tl_tmp"
@@ -855,6 +497,11 @@ ensure_tracelens() {
   _pip_install_editable "$TRACELENS_ROOT" "TraceLens (public)" "kernel_source" || {
     [ "$DRY_RUN" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ] || die "install AMD-AGI/TraceLens at TRACELENS_ROOT=${TRACELENS_ROOT}"
   }
+  # TraceLens at this commit fails on pandas 3's string dtype, as rocprof-compute
+  # does (install.sh pins pandas<3 for it too).
+  if [ "$DRY_RUN" -eq 0 ] && [ "$CHECK_ONLY" -eq 0 ]; then
+    run python3 -m pip install -q --no-cache-dir --break-system-packages "pandas<3"
+  fi
 
   if ! _tracelens_internal_enabled; then
     log "TraceLens-internal: not provided (open-source-only; set TRACELENS_INTERNAL_ROOT to enable)"
@@ -903,7 +550,7 @@ ensure_tracelens() {
 }
 
 # Write the container-local kernel-agent env file users should source so subsequent CLI calls
-# (and Ray workers via runtime_env) pick up the upstream gateway URLs.
+# pick up the upstream gateway URLs.
 write_env_file() {
   if [ "$CHECK_ONLY" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
     return 0
@@ -916,7 +563,7 @@ write_env_file() {
   # first install runs install.sh -- so a credential re-exported unconditionally
   # outranks a key the operator just rotated, on every later launch, with nothing
   # to show for it (#1169). Assigning only when unset keeps the snapshot useful
-  # for the slurm/Ray paths that source the env file alone, and announces a
+  # for a shell whose .env lends no credential, and announces a
   # mismatch (never a value) so a rotation that has not reached this file stays
   # visible at launch. Defined here so the emitted block travels with the
   # function body.
@@ -956,6 +603,7 @@ write_env_file() {
     [ -n "${KERNEL_AGENT_ENV:-}" ] && echo "export KERNEL_AGENT_ENV='${KERNEL_AGENT_ENV}'"
     [ -n "${PYTHONPATH:-}" ] && echo "export PYTHONPATH='${PYTHONPATH}'"
     [ -n "${INFERENCEX_PATH:-}" ] && echo "export INFERENCEX_PATH='${INFERENCEX_PATH}'"
+    [ -n "${ROCM_PATH:-}" ] && echo "export ROCM_PATH='${ROCM_PATH}'"
     # The kernel-agent drives Claude Code, so only the Anthropic side is
     # exported here; gateway/OpenAI credentials are never persisted.
     [ -n "${_anthropic_url}" ] && _emit_credential_fallback ANTHROPIC_BASE_URL "${_anthropic_url}"
@@ -979,12 +627,11 @@ write_env_file() {
       echo "export TRACELENS_INTERNAL_ROOT='${TRACELENS_INTERNAL_ROOT}'"
       echo "export TL_EXTENSION='TraceLens_internal'"
     fi
-    [ -n "${HYPERLOOM_ROOT:-}" ] && echo "export HYPERLOOM_ROOT='${HYPERLOOM_ROOT}'"
     # e2e optimizer ("geak") checkout + runner (GEAK_ROOT / GEAK_E2E_RUNNER),
     # consumed by src/hyperloom/orchestrator/kernel/geak_runner.py.
     [ -n "${GEAK_E2E_RUNNER}" ] && echo "export GEAK_E2E_RUNNER='${GEAK_E2E_RUNNER}'"
     [ -n "${GEAK_ROOT}" ] && echo "export GEAK_ROOT='${GEAK_ROOT}'"
-    [ -n "${GEAK_CLAUDE_MODEL_VAL}" ] && echo "export GEAK_CLAUDE_MODEL='${GEAK_CLAUDE_MODEL_VAL}'"
+    [ -n "${GEAK_CLAUDE_MODEL:-}" ] && echo "export GEAK_CLAUDE_MODEL='${GEAK_CLAUDE_MODEL}'"
     [ -n "${_claude_path_dir:-}" ] && echo "export PATH='${_claude_path_dir}':\"\$PATH\""
     # Pin the claude binary the GEAK SDK path uses (else claude_agent_sdk may
     # fall back to its older bundled CLI). run_e2e.py maps this to cli_path.
@@ -993,23 +640,9 @@ write_env_file() {
     # GEAK runs bare `node` / `codex` when these are unset, and neither is on a stock image's PATH.
     [ -n "${_geak_node_bin:-}" ] && echo "export GEAK_NODE_BIN='${_geak_node_bin}'"
     [ -n "${_geak_codex_bin:-}" ] && echo "export GEAK_CODEX_BIN='${_geak_codex_bin}'"
-    # e2e optimizer budget mode (read by the inference_optimizer kernel request
-    # handler to pick the backend budget default) + LLM connection for the runner.
-    [ -n "${GEAK_RUN_MODE_VAL}" ] && echo "export GEAK_RUN_MODE='${GEAK_RUN_MODE_VAL}'"
     # GEAK_API_KEY / GEAK_BASE_URL are intentionally NOT emitted: they derive
     # from Anthropic/DeepSeek values and would reintroduce
     # cross-provider leakage into the sourced runtime env.
-    # GEAK scoring / profiler / shape knobs. These are read by GEAK itself (the
-    # Ray actor), but the optimize CLI sources THIS file and its env replaces the
-    # launcher's exports -- so any knob not persisted here is silently dropped
-    # before reaching the actor (e.g. GEAK_SCORE_TARGET=kernel fell back to wall).
-    # Passthrough-if-set (no hardcoded defaults):
-    #   GEAK_SCORE_TARGET         -> score best-patch on kernel_ms vs wall (E2E-transferable)
-    #   GEAK_SKIP_PROFILE         -> skip the advisory profiler-mcp roofline pass
-    #   GEAK_MAX_BENCHMARK_SHAPES -> harness benchmark-shape cap
-    [ -n "${GEAK_SCORE_TARGET:-}" ] && echo "export GEAK_SCORE_TARGET='${GEAK_SCORE_TARGET}'"
-    [ -n "${GEAK_SKIP_PROFILE:-}" ] && echo "export GEAK_SKIP_PROFILE='${GEAK_SKIP_PROFILE}'"
-    [ -n "${GEAK_MAX_BENCHMARK_SHAPES:-}" ] && echo "export GEAK_MAX_BENCHMARK_SHAPES='${GEAK_MAX_BENCHMARK_SHAPES}'"
   } > "$written"
   mv -f -- "$written" "$env_file"
   log "wrote ${env_file} (source it before running kernel-agent tools)"
@@ -1020,7 +653,7 @@ write_env_file() {
   # (with their retired spellings) are removed first, before any write below copies .env; a link there is replaced, or
   # removed when it points at anything but a regular file. They were never loaded (load_dotenv_no_clobber skips them
   # in such a .env), so none of them, another account's included, reached the file above. Readers that took them from
-  # .env take them from that file instead (install.sh preflight_load_dotenv, preflight's _load_dotenv_fallback).
+  # .env take them from that file instead (install.sh preflight_load_dotenv, preflight's load_dotenv_fallback).
   # Asked before the first write below, which replaces .env with a file of this account's.
   # Every other line such a .env would not lend goes with them (runtime_env_keep_lent_dotenv_lines): the writes below
   # leave a file of this account's, which the next reader may find private, so a line another account planted
@@ -1043,8 +676,8 @@ write_env_file() {
   [ -n "${USER_DATA_PATH:-}" ] && upsert_dotenv_var USER_DATA_PATH "$USER_DATA_PATH"
   remove_derived_dotenv_path HYPERLOOM_RUNTIME_DIR /runtime
   remove_derived_dotenv_path KERNEL_AGENT_ENV /runtime/kernel-agent.env.sh
-  remove_derived_dotenv_path HYPERLOOM_ROOT /runtime/source-mirrors
   [ -n "${PYTHONPATH:-}" ] && upsert_dotenv_var PYTHONPATH "$PYTHONPATH"
+  [ -n "${ROCM_PATH:-}" ] && upsert_dotenv_var ROCM_PATH "$ROCM_PATH"
   remove_dotenv_var INFERENCEX_PATH
   # Persist each provider's own canonical vars (write when present, clear when
   # absent) so an operator's .env creds survive a re-install. Never cross-write
@@ -1079,9 +712,6 @@ write_env_file() {
   # shared .env are owned elsewhere and left untouched -- which is also what
   # keeps the OpenAI half of a dual-protocol gateway alive across a re-install.
   # Retired provider vars never survive one.
-  remove_dotenv_var DEEPSEEK_BASE_URL
-  remove_dotenv_var DEEPSEEK_API_KEY
-  remove_dotenv_var DEEPSEEK_MODEL
   remove_dotenv_var ANTHROPIC_AUTH_TOKEN
   # Legacy gateway key: not read, purged if present.
   remove_dotenv_var SAFE_API_KEY
@@ -1099,16 +729,12 @@ write_env_file() {
     remove_dotenv_var GEAK_ROOT
     remove_dotenv_var GEAK_E2E_RUNNER
   fi
-  [ -n "${GEAK_CLAUDE_MODEL_VAL}" ] && upsert_dotenv_var GEAK_CLAUDE_MODEL "$GEAK_CLAUDE_MODEL_VAL"
+  [ -n "${GEAK_CLAUDE_MODEL:-}" ] && upsert_dotenv_var GEAK_CLAUDE_MODEL "$GEAK_CLAUDE_MODEL"
   [ -n "${_geak_claude_bin}" ] && upsert_dotenv_var GEAK_CLAUDE_BIN "$_geak_claude_bin"
   [ -n "${_geak_node_bin:-}" ] && upsert_dotenv_var GEAK_NODE_BIN "$_geak_node_bin"
   [ -n "${_geak_codex_bin:-}" ] && upsert_dotenv_var GEAK_CODEX_BIN "$_geak_codex_bin"
-  [ -n "${GEAK_RUN_MODE_VAL}" ] && upsert_dotenv_var GEAK_RUN_MODE "$GEAK_RUN_MODE_VAL"
   remove_dotenv_var GEAK_API_KEY
   remove_dotenv_var GEAK_BASE_URL
-  [ -n "${GEAK_SCORE_TARGET:-}" ] && upsert_dotenv_var GEAK_SCORE_TARGET "$GEAK_SCORE_TARGET"
-  [ -n "${GEAK_SKIP_PROFILE:-}" ] && upsert_dotenv_var GEAK_SKIP_PROFILE "$GEAK_SKIP_PROFILE"
-  [ -n "${GEAK_MAX_BENCHMARK_SHAPES:-}" ] && upsert_dotenv_var GEAK_MAX_BENCHMARK_SHAPES "$GEAK_MAX_BENCHMARK_SHAPES"
   log "updated ${DOTENV} with kernel-agent runtime env"
 }
 
@@ -1199,42 +825,23 @@ ensure_claude_cli() {
     log "would ensure the claude CLI on PATH and write ~/.claude/config.json"
     return 0
   fi
-  if [ -n "${HYPERLOOM_CLAUDE_CODE_VERSION:-}" ] || ! command -v claude >/dev/null 2>&1; then
+  if ! command -v claude >/dev/null 2>&1; then
     [ -n "$_claude_home" ] || die "no home directory for uid $(id -u); the claude CLI installs under ~/.local/bin"
     command -v curl >/dev/null 2>&1 || die "curl missing; the claude CLI cannot be installed"
-    local _claude_target="${HYPERLOOM_CLAUDE_CODE_VERSION:-latest}"
-    log "installing the claude CLI (${_claude_target}) into ${_claude_bin_dir}"
-    curl -fsSL --connect-timeout 20 https://claude.ai/install.sh | HOME="$_claude_home" bash -s -- "$_claude_target" \
+    log "installing the claude CLI (latest) into ${_claude_bin_dir}"
+    curl -fsSL --connect-timeout 20 https://claude.ai/install.sh | HOME="$_claude_home" bash -s -- latest \
       || die "the claude CLI installer failed"
   fi
   command -v claude >/dev/null 2>&1 || die "claude CLI is not on PATH after the install"
-  # ~/.claude authenticates the Claude Code CLI for Anthropic-compatible flows.
-  # Its readers resolve Path.home(), so ~ must come from _home_dir here too.
-  local _claude_key="${_ANTHROPIC_KEY_VAL:-}"
-  if [ -n "$_claude_key" ]; then
-    if [ -z "$_claude_home" ]; then
-      warn "no home directory for uid $(id -u) (HOME unset, no passwd entry); ~/.claude/config.json not written"
-      return 0
-    fi
-    mkdir -p "${_claude_home}/.claude"
-    local _anthropic_url="${_ANTHROPIC_BASE_URL_VAL:-}"
-    _anthropic_url="${_anthropic_url%/}"
-    _anthropic_url="${_anthropic_url%/v1}"
-    cat > "${_claude_home}/.claude/config.json" <<EOF
-{
-  "theme": "dark",
-  "hasCompletedOnboarding": true,
-  "primaryApiKey": "${_claude_key}",
-  "customApiUrl": "${_anthropic_url}"
-}
-EOF
-    chmod 600 "${_claude_home}/.claude/config.json"
-    log "wrote ${_claude_home}/.claude/config.json"
-  elif [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-    log "subscription token in use; ~/.claude/config.json left alone (primaryApiKey would override it)"
-  else
-    warn "Anthropic/DeepSeek key not set; ~/.claude/config.json not written"
+  # ~/.claude authenticates the Claude Code CLI for Anthropic-compatible flows; preflight's writer owns it. Its
+  # readers resolve Path.home(), so ~ must come from _home_dir here too.
+  if [ -z "$_claude_home" ]; then
+    warn "no home directory for uid $(id -u) (HOME unset, no passwd entry); ~/.claude/config.json not written"
+    return 0
   fi
+  HOME="$_claude_home" "${PYTHON:-python3}" -c \
+    'from hyperloom.common.preflight.credentials import write_claude_config; write_claude_config()' \
+    || warn "~/.claude/config.json not written"
 }
 
 # The Codex CLI Hyperloom's own specialists resolve: an operator's GEAK_CODEX_BIN, then PATH, then the
@@ -1288,7 +895,7 @@ ensure_geak_node() {
     aarch64|arm64) _arch=arm64 ;;
     *) die "no Node build for $(uname -m); set GEAK_NODE_BIN to a Node ${_GEAK_NODE_MIN_MAJOR}+ binary" ;;
   esac
-  local _name="node-v${HYPERLOOM_GEAK_NODE_VERSION}-linux-${_arch}"
+  local _name="node-v${_GEAK_NODE_VERSION}-linux-${_arch}"
   local _dir="${_open_source_root}/${_name}"
   if [ -x "${_dir}/bin/node" ]; then
     _geak_node_bin="${_dir}/bin/node"
@@ -1303,7 +910,7 @@ ensure_geak_node() {
     return 0
   fi
   command -v curl >/dev/null 2>&1 || { _geak_node_unavailable "curl missing; Node for GEAK cannot be fetched"; return 0; }
-  local _base="https://nodejs.org/dist/v${HYPERLOOM_GEAK_NODE_VERSION}" _tmp
+  local _base="https://nodejs.org/dist/v${_GEAK_NODE_VERSION}" _tmp
   mkdir -p "${_open_source_root}"
   _tmp="$(mktemp -d "${_open_source_root}/.${_name}.XXXXXX")"
   log "fetching ${_name} for GEAK into ${_dir}"
@@ -1328,25 +935,19 @@ ensure_geak_node() {
 }
 
 report_status() {
-  log "ray: $(python3 - <<'PY' 2>/dev/null || echo missing
-try:
-    import ray
-    print(ray.__version__)
-except Exception:
-    raise SystemExit(1)
-PY
-)"
-  # The analysis agent's report step runs through this config-driven CLI.
-  if command -v TraceLens_generate_perf_report_from_config >/dev/null 2>&1; then
-    log "found TraceLens_generate_perf_report_from_config: $(command -v TraceLens_generate_perf_report_from_config)"
-  else
-    warn "TraceLens_generate_perf_report_from_config not found"
+  # The optional TraceLens reference report runs through this config-driven CLI.
+  if _tracelens_enabled; then
+    if command -v TraceLens_generate_perf_report_from_config >/dev/null 2>&1; then
+      log "found TraceLens_generate_perf_report_from_config: $(command -v TraceLens_generate_perf_report_from_config)"
+    else
+      warn "TraceLens_generate_perf_report_from_config not found"
+    fi
   fi
   for tool in git patch; do
     if command -v "$tool" >/dev/null 2>&1; then
       log "found ${tool}: $(command -v "$tool")"
     else
-      warn "${tool} not found (TraceLens server patcher will fail-soft without it)"
+      warn "${tool} not found (kernel and recipe patches need it)"
     fi
   done
   if _is_git_checkout_root "${GEAK_ROOT}"; then
@@ -1365,10 +966,10 @@ install_kernel_tools() {
   ensure_python
   ensure_patch_tools
   ensure_moreutils
-  ensure_ray
-  ensure_ray_started
   # TraceLens / GEAK clones run under the install lock install.sh holds.
-  ensure_tracelens
+  if _tracelens_enabled; then
+    ensure_tracelens
+  fi
   ensure_claude_cli
   ensure_geak_node
   _geak_codex_bin="$(_resolve_geak_codex_bin)"

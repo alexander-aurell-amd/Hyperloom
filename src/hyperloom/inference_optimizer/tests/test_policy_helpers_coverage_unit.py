@@ -10,14 +10,13 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from hyperloom.common.visible_devices import detect_gpu_count
+from hyperloom_common.visible_devices import detect_gpu_count
 from hyperloom.orchestrator.policy import gate as pol
 from hyperloom.orchestrator.policy.gate import (
     PolicyGate,
     research_lane_ceiling,
 )
 from hyperloom.orchestrator.policy.projection import gpu_specialist_ceiling
-from hyperloom.orchestrator.roles.agent_role import default_role_registry
 
 
 # -- detect_gpu_count ------------------------------------------------------
@@ -84,7 +83,7 @@ def test_gpu_specialist_ceiling_shared_state_invalid() -> None:
 
 # -- PolicyGate path helpers ----------------------------------------------
 def _gate(session_dir: Path | None = None) -> PolicyGate:
-    return PolicyGate(role_registry=default_role_registry(), session_dir=session_dir)
+    return PolicyGate(session_dir=session_dir)
 
 
 def test_path_under_session_inside_and_escape(tmp_path: Path) -> None:
@@ -92,12 +91,3 @@ def test_path_under_session_inside_and_escape(tmp_path: Path) -> None:
     assert g._path_under_session(str(tmp_path / "a" / "b.txt")) is True
     assert g._path_under_session(str(tmp_path)) is True
     assert g._path_under_session("/etc/passwd") is False
-
-
-def test_path_in_trace_allowlist(monkeypatch) -> None:
-    g = _gate(None)
-    monkeypatch.setattr(pol, "_trace_path_allowlist", lambda: ("/shared/profile/",))
-    assert g._path_in_trace_allowlist("/shared/profile/run.json.gz") is True
-    assert g._path_in_trace_allowlist("/elsewhere/run.json.gz") is False
-    assert g._path_in_trace_allowlist("/shared/profile/../secret") is False
-    assert g._path_in_trace_allowlist("/shared/profileX/run.json.gz") is False

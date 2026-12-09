@@ -9,9 +9,9 @@ to compute (InferenceX's variant selection and golden acceptance) is recorded be
 no external code. A source answers a query with the launches it holds
 for it (:class:`SourceLaunch`), or with why it holds none (:class:`SourceMiss`).
 
-The per-framework facts every source and the resolver share live here as well: the serving entrypoint as recipes spell
-it (named from :mod:`inference_suite.frameworks`), the flags the runner owns, and how the framework spells its
-topology (:class:`TopologySpelling`), read and written in one place.
+What every source and the resolver derive from a framework's facts (:mod:`inference_suite.frameworks`) lives here as
+well: the flags the runner owns (:func:`runner_owned`) and how the framework spells its topology
+(:class:`TopologySpelling`), read and written in one place.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hyperloom_common.contract_fields import ContractFields
-from hyperloom_common.gpu_identity import AMD_GPU_BOARDS
 from inference_suite.argv import argv_flag_occurrences, canonical_flag_name, last_alias_value
 from inference_suite.contracts.base_launch import GoldenCurve, LaunchSource, SourceApi, SourceKind, Topology
 from inference_suite.frameworks import Framework, framework_facts
@@ -53,19 +52,30 @@ class TopologySpelling:
     ep_switch: tuple[str, ...] = ()
     dp: tuple[str, ...] = ()
 
+    def value(self, args: Sequence[str], spellings: tuple[str, ...]) -> str | None:
+        """The value ``args`` give the last of ``spellings``, ``None`` when they give none."""
+        return last_alias_value(argv_flag_occurrences(args), frozenset(map(canonical_flag_name, spellings)))
+
     def read(self, args: Sequence[str]) -> Topology:
         """The topology ``args`` run, an unset size being 1."""
-        occurrences = argv_flag_occurrences(args)
-
-        def value(spellings: tuple[str, ...]) -> str | None:
-            return last_alias_value(occurrences, frozenset(map(canonical_flag_name, spellings)))
-
-        tp = _size(value(self.tp), "tp")
+        tp = _size(self.value(args, self.tp), "tp")
         if self.ep:
-            return Topology(tp=tp, ep=_size(value(self.ep), "ep"))
-        if value(self.ep_switch) is None:
+            return Topology(tp=tp, ep=_size(self.value(args, self.ep), "ep"))
+        if self.value(args, self.ep_switch) is None:
             return Topology(tp=tp)
-        return Topology(tp=tp, ep=tp * _size(value(self.dp), "dp"))
+        return Topology(tp=tp, ep=tp * _size(self.value(args, self.dp), "dp"))
+
+    @classmethod
+    def of(cls, framework: Framework) -> TopologySpelling | None:
+        """How ``framework`` spells its topology, from its facts; ``None`` when it runs no server."""
+        facts = framework_facts(framework)
+        if facts.server_command is None:
+            return None
+        ep = facts.expert_parallel
+        if ep is None or ep.takes_size:
+            return cls(tp=facts.tensor_parallel, ep=ep.aliases if ep is not None else ())
+        dp = facts.data_parallel.aliases if facts.data_parallel is not None else ()
+        return cls(tp=facts.tensor_parallel, ep_switch=ep.aliases, dp=dp)
 
     def argv(self, topology: Topology) -> tuple[str, ...] | str:
         """The flags that run ``topology`` on one replica, or why the framework cannot."""
@@ -79,52 +89,14 @@ class TopologySpelling:
         return (*args, self.ep_switch[0])
 
 
-def _entrypoint(framework: Framework) -> tuple[str, ...]:
-    command = framework_facts(framework).server_command
-    if command is None:
-        raise RecipeSourceError(f"{framework.value} runs no server")
-    return command.entrypoint
-
-
-#: The spelling sglang, vLLM and ATOM share for the TP size.
-_TENSOR_PARALLEL_SIZE = "--tensor-parallel-size"
-
-
-def _runner_owned(framework: Framework, *allocated: str) -> frozenset[str]:
-    """The server flags the runner sets for every round of ``framework`` (canonical names): its guard's flags and the
-    metrics switch it turns on when the round scrapes ``/metrics``, as the framework's facts spell them, and the
-    ``allocated`` ones srtctl owns beside them."""
+def runner_owned(framework: Framework) -> frozenset[str]:
+    """The server flags the runner sets for every round of ``framework`` (canonical names): its guard's flags, the
+    metrics switch it turns on when the round scrapes ``/metrics`` and the flags a launcher allocates beside them, as
+    the framework's facts spell them."""
     facts = framework_facts(framework)
     guard = facts.server_flags.guarded() if facts.server_flags is not None else ()
-    return frozenset({*allocated, *(canonical_flag_name(flag) for flag in (*guard, facts.metrics_flag) if flag)})
-
-
-SGLANG_ENTRYPOINT = _entrypoint(Framework.SGLANG)
-SGLANG_RUNNER_OWNED = _runner_owned(Framework.SGLANG, "nccl-port", "grpc-http-sidecar-port", "smg-http-sidecar-port")
-SGLANG_TOPOLOGY = TopologySpelling(
-    tp=(_TENSOR_PARALLEL_SIZE, "--tp-size", "--tp"), ep=("--ep-size", "--expert-parallel-size", "--ep")
-)
-
-VLLM_ENTRYPOINT = _entrypoint(Framework.VLLM)
-VLLM_RUNNER_OWNED = _runner_owned(Framework.VLLM, "headless", "master-addr", "nnodes", "node-rank")
-VLLM_TOPOLOGY = TopologySpelling(
-    tp=(_TENSOR_PARALLEL_SIZE, "-tp"),
-    ep_switch=("--enable-expert-parallel", "-ep"),
-    dp=framework_facts(Framework.VLLM).data_parallel.aliases,
-)
-
-
-ATOM_ENTRYPOINT = _entrypoint(Framework.ATOM)
-ATOM_RUNNER_OWNED = _runner_owned(Framework.ATOM)
-ATOM_TOPOLOGY = TopologySpelling(tp=("-tp", _TENSOR_PARALLEL_SIZE), ep_switch=("--enable-expert-parallel",))
-
-
-def boards_interchangeable(board: str, other: str) -> bool:
-    """Whether a launch tuned on ``other`` runs as tuned on ``board``: the same architecture and HBM capacity."""
-    first, second = AMD_GPU_BOARDS.get(board), AMD_GPU_BOARDS.get(other)
-    if first is None or second is None:
-        return board == other
-    return (first.gfx, first.hbm_gb) == (second.gfx, second.hbm_gb)
+    flags = (*facts.allocated_flags, *guard, facts.metrics_flag)
+    return frozenset(canonical_flag_name(flag) for flag in flags if flag)
 
 
 @dataclass(frozen=True)
@@ -309,6 +281,9 @@ class SourceLaunch:
     ``conc`` is the source point's concurrency and ``exact`` whether that is the one the query asked for. ``args``
     and ``env`` carry no runner-owned keys; ``stripped`` names what was taken out for that reason. ``client_env`` is
     the load generator's environment the source pairs with the launch, the point's own workload settings left out.
+    ``source_concs`` are the concurrencies, ascending, the source publishes for the launch's arm; empty for none.
+    ``source_launches`` are the launches the source binds at those concurrencies, each as this one is bound, one per
+    concurrency the source could reproduce; empty for a source that publishes no arm.
     """
 
     source: LaunchSource
@@ -325,6 +300,8 @@ class SourceLaunch:
     kv_offloading: str = "none"
     stripped: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    source_concs: tuple[int, ...] = ()
+    source_launches: tuple[SourceLaunch, ...] = ()
 
     @property
     def cards(self) -> int:
@@ -351,24 +328,15 @@ def adaptive_verification_reason(spec: Mapping[str, Any]) -> str | None:
 
 
 __all__ = [
-    "ATOM_ENTRYPOINT",
-    "ATOM_RUNNER_OWNED",
-    "ATOM_TOPOLOGY",
     "ApiResponse",
     "InferencexSelection",
     "InferencexSnapshot",
     "RecipeSourceError",
     "RepoBundle",
-    "SGLANG_ENTRYPOINT",
-    "SGLANG_RUNNER_OWNED",
-    "SGLANG_TOPOLOGY",
     "SourceGolden",
     "SourceLaunch",
     "SourceMiss",
     "TopologySpelling",
-    "VLLM_ENTRYPOINT",
-    "VLLM_RUNNER_OWNED",
-    "VLLM_TOPOLOGY",
     "adaptive_verification_reason",
-    "boards_interchangeable",
+    "runner_owned",
 ]

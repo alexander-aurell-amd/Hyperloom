@@ -21,9 +21,6 @@ _TEST_DIR_NAMES = frozenset({"tests", "test", "testing"})
 _UNPACKAGED_ASSETS = (
     # Developer-only tooling, meaningless in an installed package.
     "**/.gitignore",
-    # Container image build context: the Dockerfile clones the repo and the scripts hardcode /opt/Hyperloom, so they
-    # are only used from a checkout.
-    "hyperloom/inference_optimizer/assets/quick-start/*",
     # The gemm-tune subpackage's own docs describe the source tree (how to run the tuner from a checkout), not the
     # installed package.
     "kernelforge/workflows/gemm_tune/*.md",
@@ -124,12 +121,6 @@ def _defines_top_level(path: Path, name: str) -> bool:
         ):
             return True
     return False
-
-
-def test_legacy_optimizer_console_scripts_are_removed() -> None:
-    scripts = _pyproject()["project"]["scripts"]
-    assert "inference_optimizer" not in scripts
-    assert "quantization-agent" not in scripts
 
 
 def test_console_script_targets_resolve():

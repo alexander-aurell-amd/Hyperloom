@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from hyperloom_common import gpu_card
 from hyperloom.common.benchmark_config import BENCHMARK_CONFIG_ENV, benchmark_config_path
 from hyperloom.common.perf_metric import agentx_enabled
 from hyperloom.inference_optimizer import cli
@@ -19,12 +20,13 @@ from hyperloom.inference_optimizer.cli.benchmark_config import (
     write_agentx_benchmark,
 )
 from hyperloom.inference_optimizer.cli.parser import _build_parser
-from hyperloom.orchestrator.actions.executors._workload_envs import (
+from hyperloom.orchestrator.actions.executors.workload._workload_envs import (
     default_baseline_config,
     materialize_benchmark_config,
     LaunchLayer,
 )
 from hyperloom.orchestrator.actions.executors.agentx_point import enable_profile
+from hyperloom.orchestrator.tests._fixtures import MI355X_CARD
 
 
 def load_benchmark(path: Path) -> dict:
@@ -40,7 +42,6 @@ def isolated_env(monkeypatch):
         "FRAMEWORK",
         "FRAMEWORK_VERSION",
         "GPU_TYPE",
-        "TARGET_GPU_TYPE",
         "MODEL_PATH",
         "TP",
         "EP",
@@ -52,9 +53,7 @@ def isolated_env(monkeypatch):
         "INFERENCE_OPTIMIZER_EXTRA_ENV",
         "INFERENCE_OPTIMIZER_SERVER_ARGS",
         "TEST_SERVER_KNOB",
-        "INFERENCE_OPTIMIZER_NODES",
         "SKIP_VARIANTS",
-        "PD_MODE",
     ):
         monkeypatch.setenv(key, "")
     monkeypatch.setenv("HYPERLOOM_AGENTX", "1")
@@ -106,7 +105,7 @@ def test_standard_cli_generates_native_yaml_and_candidate_controls(tmp_path, mon
     assert bench["agentx"]["mode"] == "canonical"
     assert bench["profiler"]["torch_profiler"] == {"enabled": False}
     assert "benchmark_script" not in bench
-    assert args.enable_conc_sweep is False
+    assert args.enable_conc_sweep is True
     assert agentx_enabled()
     assert default_baseline_config() == source
     candidate = materialize_benchmark_config(
@@ -215,10 +214,8 @@ def test_native_resume_does_not_regenerate_missing_snapshot(tmp_path):
 @pytest.mark.parametrize(
     "flags",
     [
-        ["--nodes", "2"],
         ["--isl", "1024"],
         ["--osl", "512"],
-        ["--enable-conc-sweep"],
         ["--quantize", "fp8"],
         ["--extra-env", "AIPERF_BIN=/tmp/client"],
         ["--extra-env", "CONC=0", "--extra-env", "ISL=2048"],
@@ -245,8 +242,8 @@ def test_an_operator_launch_file_is_accepted_for_agentx(tmp_path):
 
 def test_operator_switch_uses_same_native_validation(monkeypatch):
     monkeypatch.setenv("HYPERLOOM_AGENTX", "")
-    args = _build_parser().parse_args(["optimize", "--extra-env", "HYPERLOOM_AGENTX=1", "--nodes", "2"])
-    with pytest.raises(ValueError, match="one node"):
+    args = _build_parser().parse_args(["optimize", "--extra-env", "HYPERLOOM_AGENTX=1", "--isl", "1024"])
+    with pytest.raises(ValueError, match="does not support these CLI overrides"):
         configure_benchmark(args)
 
 
@@ -278,13 +275,11 @@ def test_generated_snapshot_records_the_base_topology_and_precedes_manifest(tmp_
     configure_benchmark(args)
     launch_shape._resolve_run_topology(args)
     for name in (
-        "_enforce_expected_framework",
         "_apply_operator_supplied_paths",
         "_require_custom_entrypoint",
-        "_check_gfx_arch_resolvable",
     ):
         monkeypatch.setattr(cli, name, lambda *a, **kw: None)
-    monkeypatch.setattr(cli, "_autodetect_gpu_type", lambda: "mi355x")
+    monkeypatch.setattr(gpu_card, "read_cards", lambda: [MI355X_CARD])
     monkeypatch.setattr(cli, "resolve_framework_version", lambda args: "test-version")
     monkeypatch.setattr(cli, "make_session_dir", lambda **kw: tmp_path)
     monkeypatch.setattr(cli, "_acquire_session_lock_or_exit", lambda path: None)
@@ -304,7 +299,7 @@ def test_generated_snapshot_records_the_base_topology_and_precedes_manifest(tmp_
 
     monkeypatch.setattr(cli, "write_manifest", manifest)
     with pytest.raises(ManifestReached):
-        asyncio.run(cli._seed_fresh_session(args, nodes_resolved=1))
+        asyncio.run(cli._seed_fresh_session(args))
 
 
 def test_operator_argument_can_be_ablated(tmp_path, monkeypatch):

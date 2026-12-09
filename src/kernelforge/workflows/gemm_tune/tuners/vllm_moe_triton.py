@@ -8,7 +8,6 @@ from __future__ import annotations
 import itertools
 import json
 import logging
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -147,7 +146,6 @@ _AXES: dict[str, tuple[int, ...]] = {
 
 # The measurement above sampled 160 points of this grid; keep that as the default budget so --thorough reproduces a
 # search we have evidence for.
-_THOROUGH_CAP_ENV = "FORGE_MOE_TRITON_MAX_CONFIGS"
 _DEFAULT_THOROUGH_CAP = 160
 
 
@@ -157,15 +155,6 @@ def _grid_configs() -> list[dict[str, int]]:
     return [
         dict(zip(names, values, strict=True), SPLIT_K=1) for values in itertools.product(*(_AXES[n] for n in names))
     ]
-
-
-def _thorough_cap() -> int:
-    raw = os.environ.get(_THOROUGH_CAP_ENV, "").strip()
-    try:
-        cap = int(raw)
-    except ValueError:
-        return _DEFAULT_THOROUGH_CAP
-    return cap if cap > 0 else _DEFAULT_THOROUGH_CAP
 
 
 def build_search_space(thorough: bool) -> list[dict[str, int]]:
@@ -183,7 +172,7 @@ def build_search_space(thorough: bool) -> list[dict[str, int]]:
     # A cap below the seed count would truncate inside the seed prefix, which contradicts the reason the seeds are
     # first: a capped run is supposed to keep the configs already measured to work and give up only the generated
     # ones.
-    return space[: max(_thorough_cap(), len(_SEED_CONFIGS))]
+    return space[: max(_DEFAULT_THOROUGH_CAP, len(_SEED_CONFIGS))]
 
 
 #: Every timed batch size's config -- winner or vLLM's default -- in the layout of a vLLM tuned MoE config file.
@@ -213,10 +202,11 @@ from pathlib import Path
 # Load config from file (avoids path injection issues)
 _config = json.loads(Path("{config_path}").read_text())
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", _config["gpu_id"])
-os.environ.setdefault("HIP_VISIBLE_DEVICES", _config["gpu_id"])
+if "HIP_VISIBLE_DEVICES" not in os.environ and "CUDA_VISIBLE_DEVICES" not in os.environ:
+    os.environ["HIP_VISIBLE_DEVICES"] = _config["gpu_id"]
 
 import torch
+from triton.errors import TritonError
 
 VLLM_AVAILABLE = False
 USE_CONTEXT_MANAGER = False
@@ -303,14 +293,10 @@ def _create_tensors(M, dtype=torch.bfloat16):
 
 
 def benchmark_baseline(M, dtype=torch.bfloat16):
-    """Microseconds for vLLM's default config, or None when it did not run."""
+    """Microseconds for vLLM's default config; one that does not run ends the sweep, as nothing can be judged."""
     hidden_states, w1, w2, topk_weights, topk_ids = _create_tensors(M, dtype)
     for _ in range(WARMUP):
-        try:
-            _call_fused_experts_default(hidden_states, w1, w2, topk_weights, topk_ids)
-        except Exception as e:
-            print(f"  [baseline warmup error M={{M}}] {{type(e).__name__}}: {{e}}", file=sys.stderr)
-            return None
+        _call_fused_experts_default(hidden_states, w1, w2, topk_weights, topk_ids)
     torch.cuda.synchronize()
     start = time.time()
     for _ in range(ITERS):
@@ -320,14 +306,10 @@ def benchmark_baseline(M, dtype=torch.bfloat16):
 
 
 def benchmark_config(M, config, dtype=torch.bfloat16):
-    """Microseconds for one Triton config at batch size M, or None when it did not run."""
+    """Microseconds for one Triton config at batch size M; a config the device cannot run raises."""
     hidden_states, w1, w2, topk_weights, topk_ids = _create_tensors(M, dtype)
     for _ in range(WARMUP):
-        try:
-            _call_fused_experts(hidden_states, w1, w2, topk_weights, topk_ids, config)
-        except Exception as e:
-            print(f"  [warmup error M={{M}}] {{type(e).__name__}}: {{e}}", file=sys.stderr)
-            return None
+        _call_fused_experts(hidden_states, w1, w2, topk_weights, topk_ids, config)
     torch.cuda.synchronize()
     start = time.time()
     for _ in range(ITERS):
@@ -356,13 +338,6 @@ def main():
 
     for M in BATCH_SIZES:
         baseline_time = benchmark_baseline(M)
-        if baseline_time is None:
-            # Without the default config's own time there is nothing to be faster than, and dividing by a stand-in
-            # would report this shape as an unbounded win.
-            errors.append(f"M={{M}}: the default config did not benchmark")
-            print(f"M={{M}}: baseline did not benchmark; no config can be judged", file=sys.stderr)
-            torch.cuda.empty_cache()
-            continue
         print(f"M={{M}}: baseline={{baseline_time:.1f}}us", file=sys.stderr)
         config_table[str(M)] = dict(try_get_optimal_moe_config(w1_shape, w2_shape, TOPK, None, M))
 
@@ -372,11 +347,12 @@ def main():
         for config in CONFIGS:
             try:
                 elapsed = benchmark_config(M, config)
-            except Exception as e:
+            except (TritonError, RuntimeError) as e:  # the config does not compile or run here; anything else ends the sweep
+                print(f"  [benchmark error M={{M}}] {{type(e).__name__}}: {{e}}", file=sys.stderr)
                 if not errors:
                     errors.append(f"M={{M}}: {{type(e).__name__}}: {{e}}")
                 continue
-            if elapsed is not None and (best_time is None or elapsed < best_time):
+            if best_time is None or elapsed < best_time:
                 best_time = elapsed
                 best_config = dict(config)
 

@@ -23,6 +23,7 @@ from hyperloom.contracts.measurement import Purpose, TestKind, TestResult
 from hyperloom.inference_optimizer.roofline_ceiling import compute_roofline_breakdown_from_state
 from hyperloom.contracts.recipe import PATCH_ROOT, LaunchConfig, PatchRef, RecipeDelta
 from hyperloom.measure.compile import LocalBlobStore
+from hyperloom.orchestrator.tests._fixtures import MI355X_CARD, publish_card
 from hyperloom_multibranch.contracts.blackboard import INTEGRATION_BRANCH, Role, Writer
 from hyperloom_multibranch.contracts.blackboard.interfaces import NotRecorded
 from hyperloom_multibranch.contracts.blackboard.records import ToolResultPointer
@@ -50,6 +51,7 @@ from hyperloom_multibranch.rulegate.agentx import AgentXObjective
 from hyperloom_multibranch.rulegate.rules import AgentXRule, Rule
 from hyperloom_multibranch.rulegate.service import GateService
 from hyperloom_multibranch.scheduling import prelude as prelude_module
+from hyperloom_multibranch.toolbox.quality_reference import QualityReferenceMissing
 from hyperloom_multibranch.scheduling.prelude import (
     BASELINE_ESTABLISHED,
     PREFLIGHT_OUT_OF_TIME,
@@ -59,6 +61,7 @@ from hyperloom_multibranch.scheduling.prelude import (
     PreludeServices,
     ReplayChampion,
     WarmStartSource,
+    roofline_ceiling,
 )
 from hyperloom_multibranch.scheduling.prelude_reader import MB_FRAMEWORK_REPO_ENV, MB_FRAMEWORK_VERSION_ENV
 from hyperloom_multibranch.scheduling.processes import ProcessRegistry
@@ -94,7 +97,7 @@ WORKLOAD = Workload(
     inferencex=InferenceXShape(isl=1024, osl=1024),
 )
 AGENTX = replace(WORKLOAD, inferencex=None)
-#: The op shares :class:`AnalysingToolbox`'s TraceLens job finds in every profile.
+#: The op shares :class:`AnalysingToolbox`'s trace job finds in every profile.
 ROOT_SHARES = {"gemm": 48.0, "attention": 31.0}
 
 
@@ -108,7 +111,7 @@ def framework(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 class AnalysingToolbox(RecordingToolbox):
-    """The recording toolbox with a TraceLens route whose job ends at once, leaving :data:`ROOT_SHARES` on the commit
+    """The recording toolbox with a trace route whose job ends at once, leaving :data:`ROOT_SHARES` on the commit
     the profile test measured, or refused with ``analysis_refusal``; ``analysed`` holds each profile test analysed, and
     ``baseline_written`` whether the rule gate had written the baseline when its analysis was submitted. A double for a
     backend that profiles, not a placeholder: the fake has no tool jobs of its own."""
@@ -129,7 +132,7 @@ class AnalysingToolbox(RecordingToolbox):
             self.baseline_written.append(bool(await self.blackboard.baseline()))
         except NotRecorded:
             self.baseline_written.append(False)
-        job = f"tracelens-{len(self.analysed)}"
+        job = f"trace-{len(self.analysed)}"
         commit = self.requests[profile_request_id].parent_commit
         pointer = ToolResultPointer(branch, job, "/analysis", "trace analysed", commit, profile_request_id, ROOT_SHARES)
         await self.blackboard.notify_tool_result(pointer)
@@ -197,6 +200,7 @@ def _prelude(
     recipe_kb: RecipeDownloader | None = None,
     replay: ReplayChampion | None = None,
     processes: ProcessRegistry | None = None,
+    quality: Any = None,
 ) -> Prelude:
     """``replay`` replays the champion in place of the integrator; by default it only notes the replay in
     ``peers.replays`` and waits for the baseline's anchoring."""
@@ -230,6 +234,7 @@ def _prelude(
         open_integration,
         replay or replay_champion,
         profiler.profile_root,
+        quality,
     )
     return Prelude(context, services, warm_start=warm_start)
 
@@ -286,7 +291,7 @@ async def test_prelude_starts_no_process_and_roots_on_the_checkout_with_root_tes
     assert (session_profile.model_type, session_profile.architectures) == ("", ())
     shares = await _blackboard(layout).op_shares(root)
     assert shares is not None and (dict(shares.shares), shares.profile_request_id) == (ROOT_SHARES, profile)
-    assert result.root_profile_job == "tracelens-1"
+    assert result.root_profile_job == "trace-1"
     assert peers.replays == [("inference:champion", False)]
     rows = _logged(layout)
     [rooted] = [entry["detail"] for entry in rows if entry["reason"] == "root committed"]
@@ -297,6 +302,63 @@ async def test_prelude_starts_no_process_and_roots_on_the_checkout_with_root_tes
         root,
         profile,
     )
+
+
+@dataclass
+class _Quality:
+    """Stands in for a scriptable session's quality reference: notes what PRELUDE keeps it from, or refuses."""
+
+    refusal: Exception | None = None
+    kept: list[tuple[tuple[Path, ...], object]] = field(default_factory=list)
+
+    def establish(self, landed: Sequence[Path], blobs: object) -> None:
+        if self.refusal is not None:
+            raise self.refusal
+        self.kept.append((tuple(landed), blobs))
+
+
+async def test_a_scriptable_prelude_keeps_the_quality_reference_its_anchored_baseline_tests_made(
+    tmp_path: Path, framework: Path
+) -> None:
+    layout, quality = _layout(tmp_path), _Quality()
+    peers = _peers(layout)
+    peers.toolbox.trace_root = tmp_path / "landed"
+
+    await _run(_prelude(layout, peers, quality=quality))
+
+    baseline = await _blackboard(layout).baseline()
+    landed = tuple(tmp_path / "landed" / "tests" / request_id for request_id in baseline.request_ids)
+    assert quality.kept == [(landed, peers.toolbox.blobs)] and _established(layout)
+
+
+@pytest.mark.parametrize(
+    ("refusal", "why"),
+    [
+        (QualityReferenceMissing("the script saved no image"), "the baseline made no quality reference"),
+        (RequestRejected("attachment is 70000000 bytes"), "the baseline's quality reference cannot be kept"),
+    ],
+)
+async def test_a_scriptable_baseline_whose_quality_reference_cannot_be_kept_fails_prelude(
+    tmp_path: Path, framework: Path, refusal: Exception, why: str
+) -> None:
+    layout = _layout(tmp_path)
+    peers = _peers(layout)
+
+    with pytest.raises(PreludeFailed, match=f"{why}: {refusal}"):
+        await _run(_prelude(layout, peers, quality=_Quality(refusal=refusal)))
+    assert not _established(layout)
+
+
+async def test_a_scriptable_sessions_champion_is_checked_and_replayed_once_the_baseline_kept_its_reference(
+    tmp_path: Path, framework: Path
+) -> None:
+    layout, quality = _layout(tmp_path), _Quality()
+    peers = _peers(layout)
+
+    result = await _run(_prelude(layout, peers, recipe_kb=OneChampionKB(), quality=quality))
+
+    [lead] = result.warm_leads
+    assert lead.refusal is None and peers.replays == [(lead.canonical_id, True)] and quality.kept
 
 
 class _BaselineAfterProfile:
@@ -328,7 +390,7 @@ async def test_an_agentx_prelude_anchors_its_baseline_on_one_root_test_and_has_n
 
     [root_test], [profile] = _by_purpose(peers.toolbox, Purpose.BASELINE), _by_purpose(peers.toolbox, Purpose.PROFILE)
     baseline = await _blackboard(layout).baseline()
-    assert (baseline.root_commit, baseline.request_ids, baseline.source) == (result.root_commit, (root_test,), "")
+    assert (baseline.root_commit, baseline.request_ids) == (result.root_commit, (root_test,))
     assert result.longest_root_test == FakeToolboxConfig().attempt_seconds
     assert peers.toolbox.analysed == [profile]
     # Its point names no prompt and output length, which the analysis takes from the baseline: it waited for it.
@@ -360,7 +422,10 @@ def _main_flow_ceiling(tmp_path: Path, workload: Workload) -> float:
     return compute_roofline_breakdown_from_state(state, arm="baseline").peak_tok_per_sec
 
 
-async def test_the_session_profile_bounds_output_throughput_by_the_main_flows_decode_ceiling(tmp_path: Path) -> None:
+async def test_the_session_profile_bounds_output_throughput_by_the_main_flows_decode_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_card(monkeypatch, MI355X_CARD)
     workload = replace(WORKLOAD, model=str(model_checkout(tmp_path)))
     layout = _layout(tmp_path)
 
@@ -370,6 +435,10 @@ async def test_the_session_profile_bounds_output_throughput_by_the_main_flows_de
     assert ceiling > 0
     assert dict(result.profile.roofline_ceiling) == {GRADED_OUTPUT: pytest.approx(ceiling)}
     assert await _blackboard(layout).session_profile() == result.profile
+
+
+def test_a_session_that_published_no_card_has_no_ceiling(tmp_path: Path) -> None:
+    assert roofline_ceiling(replace(WORKLOAD, model=str(model_checkout(tmp_path)))) == {}
 
 
 async def test_an_agentx_session_profile_names_its_objective_and_has_no_roofline_ceiling(tmp_path: Path) -> None:
@@ -386,10 +455,34 @@ async def test_an_agentx_session_profile_names_its_objective_and_has_no_roofline
     assert result.profile.agentx_objective is AgentXObjective.TOTAL_TOKEN_THROUGHPUT
 
 
+@pytest.mark.parametrize(
+    ("workload", "recorded"),
+    [
+        (
+            replace(WORKLOAD, inferencex=replace(WORKLOAD.inferencex, dataset="/data/prompts.jsonl")),
+            "/data/prompts.jsonl",
+        ),
+        (WORKLOAD, ""),
+        (AGENTX, ""),
+    ],
+)
+async def test_the_session_profile_records_the_prompt_dataset_of_the_workload_not_of_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workload: Workload, recorded: str
+) -> None:
+    monkeypatch.delenv("HYPERLOOM_BENCHMARK_CONFIG", raising=False)
+    monkeypatch.setenv("DATASET_PATH", "/data/other.jsonl")
+    layout = _layout(tmp_path)
+
+    result = await _run(_prelude(layout, _peers(layout)), workload)
+
+    assert result.profile.dataset == recorded
+    assert await _blackboard(layout).session_profile() == result.profile
+
+
 async def test_a_prelude_whose_backend_cannot_analyse_the_root_profile_records_it_and_goes_on(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     peers = _peers(layout)
-    peers.toolbox.analysis_refusal = RequestRejected("no TraceLens on this backend", CODE_TOOL_UNAVAILABLE)
+    peers.toolbox.analysis_refusal = RequestRejected("no trace digest on this backend", CODE_TOOL_UNAVAILABLE)
 
     result = await _run(_prelude(layout, peers))
 

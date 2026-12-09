@@ -12,8 +12,9 @@ import pytest
 
 from hyperloom.contracts.measurement import Purpose, RoundValue, TestKind, TestResult, Validity
 from hyperloom.measure.points import AcceptedMeasurement
-from hyperloom.measure.tests.hosted_fixtures import Rig, make_rig, point_yaml
+from hyperloom.measure.tests.hosted_fixtures import Rig, point_yaml
 from hyperloom_multibranch.contracts.gate import ResultUnverified
+from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.toolbox.attempts import MeasurementRefused, TestJob
 from hyperloom_multibranch.toolbox.hosted_executor import PROFILE_WITHOUT_STEPS, HostedExecutor
 from hyperloom_multibranch.toolbox.tests.helpers import BackendSpy, req
@@ -22,19 +23,11 @@ from hyperloom_multibranch.toolbox.tests.helpers import BackendSpy, req
 _ROUND = RoundValue("measure", None, {"output_throughput": 1.0})
 
 
-@pytest.fixture
-def rig(tmp_path: Path):
-    made: Rig = make_rig(tmp_path)
-    yield made
-    made.backend.close()
-    made.provider.close()
-
-
 def _job(tmp_path: Path, kind: TestKind, **fake: object) -> TestJob:
     point = point_yaml(tmp_path, "planned.yaml", **fake)
     purpose = Purpose.PROFILE if kind is TestKind.PROFILE else Purpose.EXPLORE
     accepted = AcceptedMeasurement(None, (point,))  # type: ignore[arg-type]
-    return TestJob(req(kind=kind, purpose=purpose).accepted("b1-000001"), 1, (), 2, 2, accepted)
+    return TestJob(req(kind=kind, purpose=purpose).accepted("b1-000001"), 1, (), 2, accepted)
 
 
 async def _profile(tmp_path: Path, rig: Rig, **fake: object) -> tuple[HostedExecutor, TestResult]:
@@ -106,6 +99,15 @@ async def test_a_plain_test_has_no_profile_location_and_the_default_warmup_plan(
     )
 
     assert result.profile_location == "" and spy.calls[0].rounds.warmup_rounds is None
+
+
+async def test_a_scriptable_test_runs_no_warmup_round_as_its_script_warms_itself(tmp_path: Path, rig: Rig) -> None:
+    spy = BackendSpy(rig.backend)
+    executor = HostedExecutor(spy, tmp_path / "session", workload_kind=WorkloadKind.SCRIPTABLE)  # type: ignore[arg-type]
+
+    await executor.run(_job(tmp_path, TestKind.TEST, fake_trace="true"))
+
+    assert spy.calls[0].rounds.warmup_rounds == 0
 
 
 async def test_a_profile_result_verifies_again_from_its_bundle(tmp_path: Path, rig: Rig) -> None:

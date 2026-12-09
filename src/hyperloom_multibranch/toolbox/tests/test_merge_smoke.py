@@ -18,11 +18,12 @@ import pytest
 
 from hyperloom.contracts.measurement import FailureClass, TestResult, Validity
 from hyperloom.contracts.recipe import RecipeDelta
-from hyperloom.measure.compile import CompiledEnvironment, LocalBlobStore, PackageBase, compile_environment
+from hyperloom.measure.compile import CompiledEnvironment, EnvironmentCompiler, LocalBlobStore, PackageBase
 from hyperloom.measure.jit.native.needs import EnvEntry, EnvRoot
 from hyperloom.measure.points import AcceptedMeasurement
 from hyperloom.measure.tests._recipes import IMAGE, PREFIX, git_patch, put_patch, recipe_with
 from hyperloom.measure.tests.hosted_fixtures import make_rig, point_yaml
+from hyperloom_common.gpu_card import GpuCard
 from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.toolbox.hosted_executor import HostedExecutor
 from hyperloom_multibranch.toolbox.merge_smoke import (
@@ -90,8 +91,8 @@ def _environment(tmp_path: Path, framework: Framework, *stack: dict[str, tuple[s
         after = {f"{PREFIX}/{rel}": new for rel, (_, new) in changes.items()}
         refs.append(put_patch(blobs, f"{index}.patch", git_patch(tmp_path / f"patch-{index}", before, after)))
     base = PackageBase("sglang", framework.package, "sglang", "0.0.1")
-    return compile_environment(
-        recipe_with(tuple(refs)), RecipeDelta(), blobs=blobs, active_image_digest=IMAGE, locator=lambda _: base
+    return EnvironmentCompiler(blobs=blobs, active_image_digest=IMAGE, locator=lambda _: base).compile(
+        recipe_with(tuple(refs)), RecipeDelta()
     )
 
 
@@ -132,11 +133,14 @@ def test_the_import_sees_no_gpu(tmp_path: Path, framework: Framework, monkeypatc
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,3")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("HSA_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setenv("GPU_DEVICE_ORDINAL", "0")
     probe = (
         "import os\n"
         "seen = tuple(os.environ.get(name) for name in"
-        " ('ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES'))\n"
-        "if seen != ('', '', ''):\n"
+        " ('ROCR_VISIBLE_DEVICES', 'HSA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES',"
+        " 'GPU_DEVICE_ORDINAL'))\n"
+        "if seen != ('', '', '', '', ''):\n"
         "    from sglang.srt.b import gpu_visible\n"
     )
     assert _check(tmp_path, framework, {"srt/a.py": (OLD_A, probe)}, MERGE_OWN) is None
@@ -177,6 +181,34 @@ def test_the_import_gets_the_point_s_server_environment_with_no_gpu(tmp_path: Pa
     without = _point_with(tmp_path, {"HIP_VISIBLE_DEVICES": "3"})
     error = smoke.check(environment, (without,))
     assert error is not None and "ImportError: cannot import name 'knob_not_passed'" in error, error
+
+
+#: aiter's arch probe at import: without ``GPU_ARCHS`` it asks ``rocminfo``, which finds no GPU in the smoke.
+ARCH_PROBE = (
+    "import os\n"
+    "if not os.environ.get('GPU_ARCHS'):\n"
+    "    raise RuntimeError('No gfx arch found in rocminfo output')\n"
+    "from sglang.srt.b import y\n"
+)
+
+
+def test_a_framework_that_probes_the_arch_at_import_is_judged_on_the_session_card_s_arch(tmp_path: Path) -> None:
+    """The image's ``a`` probes the arch as aiter does (xDiT imports it): with the session card's arch both the patched
+    and the image's import get past the probe, so a name the stack removes is judged; without it neither does."""
+    framework = _framework(tmp_path / "framework", {**IMAGE_FILES, "srt/a.py": ARCH_PROBE})
+    environment, point = _environment(tmp_path, framework, REMOVES_Y), point_yaml(tmp_path, "smoke-point.yaml")
+    error = MergeSmoke(default_python=framework.python, gpu_archs="gfx942").check(environment, (point,))
+    assert error is not None and error.startswith("import sglang: ImportError: cannot import name 'y'"), error
+    assert MergeSmoke(default_python=framework.python).check(environment, (point,)) is None
+
+
+def test_the_point_s_own_gpu_archs_wins_over_the_session_card_s(tmp_path: Path, framework: Framework) -> None:
+    probe = "import os\nif os.environ.get('GPU_ARCHS') != 'gfx950':\n    from sglang.srt.b import arch_not_passed\n"
+    environment = _environment(tmp_path, framework, {"srt/a.py": (OLD_A, probe)}, MERGE_OWN)
+    smoke = MergeSmoke(default_python=framework.python, gpu_archs="gfx942")
+    assert smoke.check(environment, (_point_with(tmp_path, {"GPU_ARCHS": "gfx950"}),)) is None
+    error = smoke.check(environment, (_point_with(tmp_path, {}),))
+    assert error is not None and "cannot import name 'arch_not_passed'" in error, error
 
 
 def test_an_attribute_a_patch_removes_from_a_patched_module_is_judged(tmp_path: Path, framework: Framework) -> None:
@@ -261,6 +293,9 @@ def test_an_environment_without_patches_is_not_checked(tmp_path: Path) -> None:
 def test_the_operator_switch() -> None:
     assert merge_smoke_from({}) == MergeSmoke() and merge_smoke_from({MERGE_SMOKE_ENV: " On "}) == MergeSmoke()
     assert merge_smoke_from({MERGE_SMOKE_ENV: "off"}) is None
+    card = GpuCard("", "74a1", "gfx942", 304, 262144, None, None)
+    assert merge_smoke_from({}, card) == MergeSmoke(gpu_archs="gfx942")
+    assert merge_smoke_from({MERGE_SMOKE_ENV: "off"}, card) is None
     with pytest.raises(ValueError, match="expected 'on' or 'off'"):
         merge_smoke_from({MERGE_SMOKE_ENV: "no"})
 
@@ -406,3 +441,19 @@ def test_an_import_a_native_stack_s_package_may_answer_is_not_judged(tmp_path: P
     assert MergeSmoke(default_python=framework.python).check(with_native, (point,)) is None
     # Without the native stack the same import failure is the candidate's.
     assert MergeSmoke(default_python=framework.python).check(environment, (point,)) == REMOVED_Y_ERROR
+
+
+def test_a_stack_with_an_executable_root_is_smoked_without_it_and_its_import_failure_is_not_judged(
+    tmp_path: Path,
+) -> None:
+    """An executable root (a server the build makes, laid once its build is ready) has nothing to import: the smoke runs
+    on the other roots, and an import failure is not judged while the build is not laid."""
+    framework = _framework(tmp_path / "framework", IMAGE_FILES)
+    server = EnvRoot("llamacpp", "llamacpp", "llamacpp", "e" * 40, (), kind="executable")
+    good = _environment(tmp_path / "good", framework, MERGE_OWN)
+    broken = _environment(tmp_path / "broken", framework, REMOVES_Y, IMPORTS_Y)
+    point = point_yaml(tmp_path, "smoke-point.yaml")
+    smoke = MergeSmoke(default_python=framework.python)
+
+    assert smoke.check(replace(good, roots=(*good.roots, server)), (point,)) is None
+    assert smoke.check(replace(broken, roots=(*broken.roots, server)), (point,)) is None

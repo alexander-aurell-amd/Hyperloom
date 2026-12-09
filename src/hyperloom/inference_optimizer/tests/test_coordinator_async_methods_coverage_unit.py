@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Coverage for Coordinator async/stateful methods invoked directly against a real (mock-backed) Coordinator: SharedState promotion across task kinds, prompt composition per agent, advisory blocks, research-scout harvest, the orchestration checkpoint guard, strategy-change escalation, specialist autosubmit routing and warm-up, and per-task/per-variant fact journaling."""
+"""Coverage for Coordinator async/stateful methods invoked directly against a real (mock-backed) Coordinator: SharedState promotion across task kinds, prompt composition per agent, advisory blocks, research-scout harvest, the orchestration checkpoint guard, strategy-change escalation, specialist deliverable routing and warm-up, and per-task/per-variant fact journaling."""
 
 from __future__ import annotations
 
@@ -277,46 +277,41 @@ async def test_promote_profile_does_not_reuse_unready_merged_trace(coord: Coordi
 
 
 @pytest.mark.asyncio
-async def test_promote_roofline_succeeded_and_skipped_and_failed(coord: Coordinator) -> None:
+async def test_promote_roofline_clears_the_failure_streak(coord: Coordinator) -> None:
     coord.shared_state.baseline_tput = 800.0
-    await coord.writeback.promote_to_shared_state("roofline", {"status": "succeeded"})
-    await coord.writeback.promote_to_shared_state("roofline", {"status": "skipped"})
-    await coord.writeback.promote_to_shared_state(
-        "roofline",
-        {
-            "status": "failed",
-            "error_class": "boom",
-            "phase": "trace",
-        },
-    )
-    assert getattr(coord.shared_state, "roofline_failure_streak", 0) >= 1
+    coord.shared_state.roofline_failure_streak = 2
+    for status in ("succeeded", "recovered"):
+        await coord.writeback.promote_to_shared_state("roofline", {"status": status})
+        assert coord.shared_state.roofline_failure_streak == 0
 
 
 @pytest.mark.asyncio
 async def test_compose_prompt_tells_orchestration_its_session_dir(coord: Coordinator) -> None:
     """The orchestration system prompt's SESSION_DIR contract: artefact paths it emits are rooted here."""
-    prompt = await coord.conversation.compose_prompt("orchestration")
+    prompt = await coord.conversation.compose_prompt()
     assert f"SESSION_DIR={coord.session_dir}" in prompt.text.splitlines()
 
 
 @pytest.mark.asyncio
 async def test_compose_prompt_orchestration_with_time_budget(coord: Coordinator) -> None:
     """The per-tick Time budget block the orchestration system prompt promises, carrying ``remaining=``."""
-    coord._run_started_monotonic = time.monotonic() - 60.0
     coord._run_deadline = Deadline.after(600.0)
     coord.shared_state.max_minutes = 60
-    lines = (await coord.conversation.compose_prompt("orchestration")).text.splitlines()
+    # Twenty minutes charged by earlier legs and five by this one: the block reports the session's total.
+    coord.shared_state.elapsed_charged_sec = 1200.0
+    coord.shared_state.begin_leg(now_unix=time.time() - 300.0)
+    lines = (await coord.conversation.compose_prompt()).text.splitlines()
     assert "=== Time budget ===" in lines
-    assert "remaining=" in lines[lines.index("=== Time budget ===") + 1]
+    budget = lines[lines.index("=== Time budget ===") + 1]
+    assert budget.startswith("elapsed=25.0min  remaining=10.0min  budget=60min")
 
 
 @pytest.mark.asyncio
 async def test_compose_prompt_orchestration_deadline_imminent_warning(coord: Coordinator) -> None:
-    coord._run_started_monotonic = time.monotonic() - 60.0
     coord._run_deadline = Deadline.after(60.0)
     coord.shared_state.max_minutes = 60
     coord.shared_state.closing_phase = False
-    out = (await coord.conversation.compose_prompt("orchestration")).text
+    out = (await coord.conversation.compose_prompt()).text
     assert "< 5 min remaining" in out
 
 
@@ -329,13 +324,10 @@ _ORCHESTRATION_ADVISORIES = (
     ("=== Warm start (Recipe KB T0) ===", "shared_state", "to_warm_start_summary"),
     ("=== Current gaps ===", "shared_state", "to_gaps_summary"),
     (None, "conversation", "_specialist_findings_block"),
-    ("=== External target gap (advisory) ===", "conversation", "target_gap_advisory_block"),
-    ("=== Specialist proposal scores (advisory) ===", "shared_state", "to_proposal_scores_summary"),
     ("=== Priors-match (advisory ordering) ===", "conversation", "_priors_match_advisory_block"),
     ("=== Intervention mix (telemetry) ===", "shared_state", "to_intervention_mix_summary"),
     ("=== Bottleneck redirect (advisory) ===", "conversation", "_bottleneck_redirect_advisory_block"),
     ("=== Acceptance threshold (advisory) ===", "conversation", "_acceptance_threshold_advisory_block"),
-    ("=== Discarded escalation hint (advisory) ===", "conversation", "_discarded_escalate_hint_advisory_block"),
     ("=== Plateau advisory ===", "conversation", "plateau_advisory_block"),
 )
 
@@ -355,21 +347,12 @@ def _stub_advisories(coord: Coordinator, monkeypatch) -> list[str]:
 async def test_compose_prompt_keeps_the_orchestration_advisory_order(coord: Coordinator, monkeypatch) -> None:
     markers = _stub_advisories(coord, monkeypatch)
 
-    prompt = (await coord.conversation.compose_prompt("orchestration")).text
+    prompt = (await coord.conversation.compose_prompt()).text
 
     for (heading, _owner, _producer), marker in zip(_ORCHESTRATION_ADVISORIES, markers):
         assert (marker if heading is None else f"{heading}\n{marker}") in prompt
     positions = [prompt.index(marker) for marker in markers]
     assert positions == sorted(positions)
-
-
-@pytest.mark.asyncio
-async def test_compose_prompt_withholds_every_advisory_from_a_reviewer(coord: Coordinator, monkeypatch) -> None:
-    markers = _stub_advisories(coord, monkeypatch)
-
-    prompt = (await coord.conversation.compose_prompt("critic")).text
-
-    assert [marker for marker in markers if marker in prompt] == []
 
 
 @pytest.mark.asyncio
@@ -380,7 +363,7 @@ async def test_compose_prompt_drops_the_heading_of_an_advisory_that_produced_not
     _stub_advisories(coord, monkeypatch)
     monkeypatch.setattr(coord.conversation, "plateau_advisory_block", lambda: "")
 
-    prompt = (await coord.conversation.compose_prompt("orchestration")).text
+    prompt = (await coord.conversation.compose_prompt()).text
 
     assert "=== Plateau advisory ===" not in prompt
     # The trajectory digest is shown only on a plateau, so it goes with it.
@@ -398,7 +381,7 @@ async def test_compose_prompt_puts_the_trajectory_review_under_the_plateau_advis
     _stub_advisories(coord, monkeypatch)
     monkeypatch.setattr(trajectory_reviewer, "build_trajectory_digest", lambda *_a, **_k: "<trajectory>")
 
-    prompt = (await coord.conversation.compose_prompt("orchestration")).text
+    prompt = (await coord.conversation.compose_prompt()).text
 
     assert (
         "=== Plateau advisory ===\n<plateau_advisory_block>\n=== Trajectory review (advisory) ===\n<trajectory>"
@@ -448,66 +431,14 @@ async def test_trajectory_reviewer_task_is_seeded_without_a_digest_when_the_dige
     assert _error_messages(caplog) == ["Coordinator: trajectory review digest failed"]
 
 
-def test_primary_gap_lookup_failure_propagates(coord: Coordinator, monkeypatch) -> None:
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
-
-    monkeypatch.setattr(rh, "load_competitor_target", _unreadable("target unreadable"))
-    coord.shared_state.target_advisory_enabled = True
-
-    with pytest.raises(RuntimeError, match="target unreadable"):
-        coord.conversation._current_primary_gap()
-
-
-@pytest.mark.parametrize("failing", ["load_hints", "load_competitor_target"])
-def test_priors_match_advisory_failure_propagates(coord: Coordinator, monkeypatch, failing: str) -> None:
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
+def test_priors_match_advisory_failure_propagates(coord: Coordinator, monkeypatch) -> None:
+    from hyperloom.inference_optimizer.session import research_hints as rh
 
     monkeypatch.setattr(coord.conversation, "_recent_proposed_variants", lambda: [{"name": "v"}])
-    monkeypatch.setattr(rh, "load_hints", lambda _session_dir: {})
-    monkeypatch.setattr(rh, "load_competitor_target", lambda _session_dir: None)
-    monkeypatch.setattr(rh, failing, _unreadable("hints unreadable"))
-    coord.shared_state.target_advisory_enabled = True
+    monkeypatch.setattr(rh, "load_hints", _unreadable("hints unreadable"))
 
     with pytest.raises(RuntimeError, match="hints unreadable"):
         coord.conversation._priors_match_advisory_block()
-
-
-# -- advisory blocks -------------------------------------------------------
-def test_no_target_advisory_withholds_the_target_gap(coord: Coordinator, monkeypatch) -> None:
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
-
-    monkeypatch.setattr(rh, "load_competitor_target", lambda _sd: {"name": "comp"})
-    monkeypatch.setattr(rh, "gap_analysis", lambda *a, **k: {"primary_gap": "throughput"})
-    coord.shared_state.current_best = {"tput": 1000.0, "tpot_mean_ms": 5.0}
-    coord.shared_state.target_advisory_enabled = False
-    assert coord.conversation.target_gap_advisory_block() == ""
-    assert coord.conversation._current_primary_gap() is None
-
-
-# -- _harvest_specialist_findings -----------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_harvest_specialist_findings_does_not_persist_llm_competitor_target(coord: Coordinator) -> None:
-    """LLM-authored competitor numbers must never be persisted as a consumable competitor target."""
-    from hyperloom.inference_optimizer.session import session_paths
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints
-
-    await coord.specialist_dispatch._harvest_specialist_findings(
-        {
-            "new_findings": [{"what": "try mtp", "source": "https://pr/1"}],
-            "competitor_target": {
-                "gpu": "b200",
-                "model": "m",
-                "per_conc": [
-                    {"conc": 64, "tput_per_gpu": 999999.0, "source": "some blog"},
-                ],
-            },
-        }
-    )
-
-    assert not session_paths.competitor_target_json(coord.session_dir).exists()
-    assert research_hints.load_competitor_target(coord.session_dir) is None
 
 
 # -- _handle_escalate_strategy_change --------------------------------------
@@ -519,11 +450,16 @@ def _escalate(hint: str) -> Intent:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hint", ["bogus", "skip_to_close"])
+@pytest.mark.parametrize("hint", ["bogus", "skip_to_close", "skip_to_sweep"])
 async def test_escalate_hint_outside_the_vocab_is_denied(coord: Coordinator, hint: str) -> None:
+    """``skip_to_kernel`` is the model's one hint; ``skip_to_sweep`` is the Coordinator's own and not the model's to send."""
+    coord.shared_state.phase = "FRAMEWORK_AGENT"
     await coord.router._handle_escalate_strategy_change("orchestration", _escalate(hint))
     assert coord.shared_state.pending_escalate_hint == ""
-    assert coord.shared_state.policy_denial_history[-1]["rule"] == "escalate_hint_not_in_vocab"
+    denied = [
+        m.payload for m in coord.bus.inbox_context_sync("orchestration") if m.payload.get("kind") == "policy_denied"
+    ]
+    assert [row["rule"] for row in denied] == ["escalate_hint_not_in_vocab"]
 
 
 @pytest.mark.asyncio
@@ -548,7 +484,7 @@ async def test_escalate_skip_to_kernel_deferred(coord: Coordinator) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["PRELUDE", "ENABLEMENT", "KERNEL_AGENT", "SWEEP"])
+@pytest.mark.parametrize("phase", ["PRELUDE", "ENABLEMENT", "KERNEL_AGENT", "CYCLE_END"])
 async def test_escalate_skip_to_kernel_outside_framework_agent_is_refused_to_its_sender(
     coord: Coordinator, phase: str
 ) -> None:
@@ -569,9 +505,16 @@ async def test_escalate_skip_to_kernel_outside_framework_agent_is_refused_to_its
     assert denials[0]["hint"] == f"No hint advances {phase}: the Coordinator exits it on the gate its phase goal names."
 
 
-# -- maybe_autosubmit_specialist_patches ----------------------------------
+# -- integrate_specialist_deliverable -----------------------------------
+async def _integrate_task(coord: Coordinator, specialist_task_id: str):
+    """The integrate_patch task queued for one specialist's deliverable, if any."""
+    from hyperloom.orchestrator.loop.proposals import integrate_patch_key
+
+    return await coord.tasks.find_by_idempotency_key(integrate_patch_key(specialist_task_id))
+
+
 @pytest.mark.asyncio
-async def test_autosubmit_creates_proposal_for_real_file(coord: Coordinator) -> None:
+async def test_integrate_is_queued_for_real_file(coord: Coordinator) -> None:
     from hyperloom.orchestrator.state.task_registry import Task
     from hyperloom.inference_optimizer.session.session_paths import runs_dir
 
@@ -594,17 +537,16 @@ async def test_autosubmit_creates_proposal_for_real_file(coord: Coordinator) -> 
         },
         idempotency_key="k3",
     )
-    n_before = len(coord.state.pending_proposals)
-    await coord.phase_framework.maybe_autosubmit_specialist_patches(
+    await coord.phase_framework.integrate_specialist_deliverable(
         task=task,
         done_payload={
             "patches_written": ["kernel.py"],
             "proposal_set": [{"name": "fuse-moe"}],
         },
     )
-    assert len(coord.state.pending_proposals) == n_before + 1
-    pending = list(coord.state.pending_proposals.values())[-1]
-    params = pending.payload["params"]
+    queued = await _integrate_task(coord, sid)
+    assert (queued.kind, queued.state) == ("integrate_patch", "queued")
+    params = queued.params
     assert params["source_phase"] == "FRAMEWORK_AGENT"
     assert params["domain"] == "serving_specialist"
     assert params["provenance"] == "specialist:serving_specialist"
@@ -613,8 +555,8 @@ async def test_autosubmit_creates_proposal_for_real_file(coord: Coordinator) -> 
 
 
 @pytest.mark.asyncio
-async def test_autosubmit_creates_proposal_for_artifacts_only(coord: Coordinator) -> None:
-    """A specialist with NO source patch but a non-diff tuned artifact (``artifacts_written`` with a real file in its worktree) is a routable deliverable: autosubmit must create an integrate_patch proposal so the artifact-install channel runs."""
+async def test_integrate_is_queued_for_artifacts_only(coord: Coordinator) -> None:
+    """A specialist with NO source patch but a non-diff tuned artifact (``artifacts_written`` with a real file in its worktree) is a routable deliverable: an integrate_patch must be queued so the artifact-install channel runs."""
     from hyperloom.orchestrator.state.task_registry import Task
     from hyperloom.inference_optimizer.session.session_paths import runs_dir
 
@@ -623,8 +565,7 @@ async def test_autosubmit_creates_proposal_for_artifacts_only(coord: Coordinator
     art_dir.mkdir(parents=True, exist_ok=True)
     (art_dir / "tuned_fmoe.csv").write_text("cu_num,token\n304,16\n", encoding="utf-8")
     task = Task(task_id=sid, kind="specialist", state="running", params={}, idempotency_key="ka1")
-    n_before = len(coord.state.pending_proposals)
-    await coord.phase_framework.maybe_autosubmit_specialist_patches(
+    await coord.phase_framework.integrate_specialist_deliverable(
         task=task,
         done_payload={
             "patches_written": [],
@@ -638,12 +579,12 @@ async def test_autosubmit_creates_proposal_for_artifacts_only(coord: Coordinator
             ],
         },
     )
-    assert len(coord.state.pending_proposals) == n_before + 1
+    assert (await _integrate_task(coord, sid)).state == "queued"
 
 
 @pytest.mark.asyncio
-async def test_autosubmit_skipped_when_artifact_source_outside_sandbox(coord: Coordinator, tmp_path) -> None:
-    """An ``artifacts_written`` entry whose ``source`` is an ABSOLUTE path OUTSIDE the specialist sandbox must NOT be routable: integrate_patch would reject it as ``source_outside_workspace``, so autosubmit must not create a proposal for it."""
+async def test_integrate_skipped_when_artifact_source_outside_sandbox(coord: Coordinator, tmp_path) -> None:
+    """An ``artifacts_written`` entry whose ``source`` is an ABSOLUTE path OUTSIDE the specialist sandbox must NOT be routable: integrate_patch would reject it as ``source_outside_workspace``, so none is queued for it."""
     from hyperloom.orchestrator.state.task_registry import Task
 
     outside = tmp_path / "outside.csv"
@@ -655,8 +596,7 @@ async def test_autosubmit_skipped_when_artifact_source_outside_sandbox(coord: Co
         params={},
         idempotency_key="ka2",
     )
-    n_before = len(coord.state.pending_proposals)
-    await coord.phase_framework.maybe_autosubmit_specialist_patches(
+    await coord.phase_framework.integrate_specialist_deliverable(
         task=task,
         done_payload={
             "patches_written": [],
@@ -670,14 +610,14 @@ async def test_autosubmit_skipped_when_artifact_source_outside_sandbox(coord: Co
             ],
         },
     )
-    assert len(coord.state.pending_proposals) == n_before
+    assert await _integrate_task(coord, task.task_id) is None
 
 
 @pytest.mark.asyncio
-async def test_autosubmit_skipped_when_artifact_source_relative_escapes_sandbox(
+async def test_integrate_skipped_when_artifact_source_relative_escapes_sandbox(
     coord: Coordinator,
 ) -> None:
-    """A RELATIVE artifact ``source`` that escapes the specialist sandbox via ``..`` must NOT be routable, even though it resolves to a real file: integrate_patch rejects it as ``source_outside_workspace``, so autosubmit must not route it."""
+    """A RELATIVE artifact ``source`` that escapes the specialist sandbox via ``..`` must NOT be routable, even though it resolves to a real file: integrate_patch rejects it as ``source_outside_workspace``, so none is queued for it."""
     import os
 
     from hyperloom.orchestrator.state.task_registry import Task
@@ -690,8 +630,7 @@ async def test_autosubmit_skipped_when_artifact_source_relative_escapes_sandbox(
     outside.write_text("x", encoding="utf-8")
     rel_escape = os.path.relpath(outside, worktree)
     task = Task(task_id=sid, kind="specialist", state="running", params={}, idempotency_key="ka3")
-    n_before = len(coord.state.pending_proposals)
-    await coord.phase_framework.maybe_autosubmit_specialist_patches(
+    await coord.phase_framework.integrate_specialist_deliverable(
         task=task,
         done_payload={
             "patches_written": [],
@@ -699,11 +638,11 @@ async def test_autosubmit_skipped_when_artifact_source_relative_escapes_sandbox(
             "artifacts_written": [{"source": rel_escape, "target": "configs/model_configs/x.csv", "kind": "k"}],
         },
     )
-    assert len(coord.state.pending_proposals) == n_before
+    assert await _integrate_task(coord, sid) is None
 
 
 @pytest.mark.asyncio
-async def test_autosubmit_routes_relative_source_in_workspace_parent(coord: Coordinator) -> None:
+async def test_integrate_routes_relative_source_in_workspace_parent(coord: Coordinator) -> None:
     """A relative artifact ``source`` that climbs out of ``worktree`` via ``..`` but lands INSIDE the workspace is still contained, so it MUST remain routable: the sandbox check must not reject a legitimate ``../file`` source that resolves within an allowed base."""
     from hyperloom.orchestrator.state.task_registry import Task
     from hyperloom.inference_optimizer.session.session_paths import runs_dir
@@ -713,8 +652,7 @@ async def test_autosubmit_routes_relative_source_in_workspace_parent(coord: Coor
     (spec_root / "worktree").mkdir(parents=True, exist_ok=True)
     (spec_root / "tuned.csv").write_text("cu_num\n304\n", encoding="utf-8")
     task = Task(task_id=sid, kind="specialist", state="running", params={}, idempotency_key="ka4")
-    n_before = len(coord.state.pending_proposals)
-    await coord.phase_framework.maybe_autosubmit_specialist_patches(
+    await coord.phase_framework.integrate_specialist_deliverable(
         task=task,
         done_payload={
             "patches_written": [],
@@ -722,7 +660,7 @@ async def test_autosubmit_routes_relative_source_in_workspace_parent(coord: Coor
             "artifacts_written": [{"source": "../tuned.csv", "target": "configs/model_configs/x.csv", "kind": "k"}],
         },
     )
-    assert len(coord.state.pending_proposals) == n_before + 1
+    assert (await _integrate_task(coord, sid)).state == "queued"
 
 
 # -- _record_fact_per_task -------------------------------------------------
@@ -811,7 +749,7 @@ def test_is_promotable_result_unchanged_for_reverted_integrate_patch(coord: Coor
 async def test_compose_prompt_renders_the_gap_to_the_gain_objective(coord: Coordinator) -> None:
     coord._current_objective = TargetGainObjective(target_gain_pct=20.0)
     coord.shared_state.cumulative_gain_validated = 5.0
-    text = (await coord.conversation.compose_prompt("orchestration")).text
+    text = (await coord.conversation.compose_prompt()).text
     assert "target_gap_pct=15.00" in text
 
 
@@ -819,54 +757,8 @@ async def test_compose_prompt_renders_the_gap_to_the_gain_objective(coord: Coord
 async def test_compose_prompt_time_only_objective_leaves_no_gap(coord: Coordinator) -> None:
     coord._current_objective = TimeOnlyObjective()
     coord.shared_state.cumulative_gain_validated = 5.0
-    text = (await coord.conversation.compose_prompt("orchestration")).text
+    text = (await coord.conversation.compose_prompt()).text
     assert "target_gap_pct=0.00" in text
-
-
-# -- advisory blocks enabled paths -----------------------------------------
-def test_target_gap_advisory_enabled(coord: Coordinator, monkeypatch) -> None:
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
-
-    monkeypatch.setattr(rh, "load_competitor_target", lambda _sd: {"name": "comp"})
-    monkeypatch.setattr(rh, "gap_analysis", lambda *a, **k: {"primary_gap": "throughput"})
-    monkeypatch.setattr(rh, "full_gap_summary", lambda g: "GAP-SUMMARY")
-    coord.shared_state.target_advisory_enabled = True
-    coord.shared_state.current_best = {"tput": 1000.0, "tpot_mean_ms": 5.0}
-    coord.shared_state.tp = 1
-    coord.shared_state.conc = 64
-    assert coord.conversation.target_gap_advisory_block() == "GAP-SUMMARY"
-    assert coord.conversation._current_primary_gap() == "throughput"
-
-
-def test_agentx_advisory_and_primary_gap_share_accepted_state(coord: Coordinator, monkeypatch) -> None:
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
-
-    target = {
-        "benchmark_mode": "agentx",
-        "throughput_basis": "total_token_throughput_per_gpu",
-        "per_conc": [
-            {"conc": 4, "tput_per_gpu": 800.0, "e2e_norm_intvty_p90": 20.0, "benchmark_id": "2", "source": "api"}
-        ],
-    }
-    monkeypatch.setattr(rh, "load_competitor_target", lambda _sd: target)
-    state = coord.shared_state
-    state.benchmark_mode = "agentx"
-    state.current_best = {"total_throughput": 800.0, "e2e_norm_intvty_p90": 5.0}
-    state.tp = 2
-    state.conc = 4
-    text = coord.conversation.target_gap_advisory_block()
-    assert "total throughput/GPU gap vs target: +50.0%" in text
-    assert "E2E normalized interactivity P90 gap vs target: +75.0%" in text
-    assert coord.conversation._current_primary_gap() == "latency"
-
-
-def test_target_gap_advisory_no_target(coord: Coordinator, monkeypatch) -> None:
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
-
-    monkeypatch.setattr(rh, "load_competitor_target", lambda _sd: None)
-    coord.shared_state.target_advisory_enabled = True
-    assert coord.conversation.target_gap_advisory_block() == ""
-    assert coord.conversation._current_primary_gap() is None
 
 
 # -- promote_warm_replay --------------------------------------------------
@@ -904,46 +796,23 @@ def _result(state="failed", result=None, error=None):
 
 
 @pytest.mark.asyncio
-async def test_auto_retry_disabled_by_env(coord: Coordinator, monkeypatch) -> None:
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_SPECIALIST_AUTO_RETRY", "0")
+async def test_auto_retry_disabled_by_a_zero_cap(coord: Coordinator, monkeypatch) -> None:
+    monkeypatch.setattr("hyperloom.orchestrator.specialists.dispatch.SPECIALIST_AUTO_RETRY_MAX", 0)
     assert await coord.specialist_dispatch.maybe_auto_retry_specialist(_spec_task(), _result()) is False
 
 
 @pytest.mark.asyncio
-async def test_auto_retry_not_eligible(coord: Coordinator, monkeypatch) -> None:
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_SPECIALIST_AUTO_RETRY", "1")
+async def test_auto_retry_not_eligible(coord: Coordinator) -> None:
     res = _result(result={"runner_status": "empty_synthesised"}, error="no_output")
     assert await coord.specialist_dispatch.maybe_auto_retry_specialist(_spec_task(), res) is False
 
 
 @pytest.mark.asyncio
 async def test_auto_retry_caps_attempts(coord: Coordinator, monkeypatch) -> None:
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_SPECIALIST_AUTO_RETRY", "1")
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_SPECIALIST_AUTO_RETRY_MAX", "1")
+    monkeypatch.setattr("hyperloom.orchestrator.specialists.dispatch.SPECIALIST_AUTO_RETRY_MAX", 1)
     res = _result(result={"runner_status": "stale"}, error="timeout")
     task = _spec_task(_auto_retry_attempt=1)
     assert await coord.specialist_dispatch.maybe_auto_retry_specialist(task, res) is False
-
-
-# -- fan_out_specialist_wave (invalid entries) ---------------------------
-@pytest.mark.asyncio
-async def test_fan_out_wave_rejects_invalid_entries(coord: Coordinator, monkeypatch) -> None:
-    called = []
-    monkeypatch.setattr(
-        coord.router,
-        "handle_delegate",
-        lambda *a, **k: called.append(a),
-    )
-    intent = Intent(type=IntentType.DELEGATE, payload={"idempotency_key": "w", "action_name": "specialist"})
-    from hyperloom.orchestrator.policy.denial import PolicyDenied
-
-    with pytest.raises(PolicyDenied):
-        await coord.specialist_dispatch.fan_out_specialist_wave(
-            "orchestration",
-            intent,
-            {"tasks": ["not-a-dict", {}, {"task_description": "   "}]},
-        )
-    assert called == []
 
 
 # -- warm_specialist_params -----------------------------------------------
@@ -1110,26 +979,6 @@ async def test_unpromotable_baseline_failures_stop_the_run_at_the_third(coord: C
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["", "ENABLEMENT"], ids=["outside_enablement", "in_enablement"])
-async def test_unpromotable_baseline_infeasible_ray_cluster_stops_on_the_first(coord: Coordinator, phase: str) -> None:
-    """A Ray cluster that cannot place the round fails the same way every time, and no patch changes that."""
-    from hyperloom.orchestrator.actions.executors._ray_serving import RAY_INFEASIBLE_MARKER
-
-    coord.shared_state.phase = phase
-    result = {
-        "status": "failed",
-        "error_class": "subprocess_nonzero",
-        "error": f"ray_ensure_error: {RAY_INFEASIBLE_MARKER}: existing Ray head has no serving_slot resource",
-    }
-
-    await coord.writeback.handle_unpromotable_result(_baseline_task("bl-ray-1"), result)
-
-    assert coord.shared_state.stop_reason == "baseline_failed"
-    # Not handed to the enablement lane as something to author a patch against.
-    assert not (coord.shared_state.enablement.launch_log or "").strip()
-
-
-@pytest.mark.asyncio
 async def test_unpromotable_baseline_failures_in_enablement_do_not_stop_the_run(coord: Coordinator) -> None:
     """An ordinary boot failure is enablement's input; while the lane owns the retries, three do not stop the run."""
     from hyperloom.orchestrator.phases.machine_state import PHASE_ENABLEMENT
@@ -1157,3 +1006,53 @@ async def test_unpromotable_baseline_failures_in_prelude_with_enablement_admitte
         await coord.writeback.handle_unpromotable_result(_baseline_task(f"bl-pre-{i}"), result)
     assert coord.shared_state.baseline_failure_streak == 3
     assert coord.shared_state.stop_reason != "baseline_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session", "caller", "expected"),
+    [(True, False, True), (True, None, True), (False, True, None), (False, None, None)],
+)
+async def test_the_session_not_the_caller_decides_no_source_changes(
+    coord: Coordinator, session: bool, caller: bool | None, expected: bool | None
+) -> None:
+    """A delegate cannot opt a specialist out of the session's policy, nor into one the session does not hold."""
+    coord.shared_state.no_source_changes = session
+    params: dict = {"domain": "serving_specialist"}
+    if caller is not None:
+        params["no_source_changes"] = caller
+
+    await coord.specialist_dispatch.warm_specialist_params(params)
+
+    assert params.get("no_source_changes") is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_source_changes", [True, False])
+async def test_a_delegated_patch_specialist_is_admitted_at_its_research_price_under_no_source_changes(
+    coord: Coordinator, tmp_path, no_source_changes: bool
+) -> None:
+    """With 35 minutes left a 60-minute patch dispatch is refused, but under the flag it runs as 10-minute research."""
+    state = coord.shared_state
+    state.phase = "FRAMEWORK_AGENT"
+    state.baseline_tput = 1000.0
+    state.no_source_changes = no_source_changes
+    source_root = tmp_path / "framework"
+    (source_root / ".git").mkdir(parents=True)
+    state.framework_repo_path = str(source_root)
+    state.upsert_gap({"canonical_id": "gap.serving", "domain_hint": "serving_specialist", "severity": "high"})
+    state.max_minutes = 60
+    state.elapsed_minutes = lambda **_kw: 25.0  # type: ignore[method-assign]
+    intent = Intent(
+        type=IntentType.DELEGATE,
+        payload={
+            "action_name": "specialist",
+            "params": {"domain": "serving_specialist", "gap_canonical_id": "gap.serving"},
+            "idempotency_key": "spec-budget",
+        },
+    )
+
+    await coord.router.handle_delegate("orchestration", intent)
+
+    queued = [t for t in await coord.tasks.queued() if t.kind == "specialist"]
+    assert len(queued) == (1 if no_source_changes else 0)

@@ -9,9 +9,10 @@ import json
 from pathlib import Path
 import pytest
 
-from hyperloom.common.ports import DEV_SANDBOX_PORTS, RAY_WORKER_PORTS
-from hyperloom.orchestrator.actions.executors._grid_base import VariantResult
+from hyperloom.common.ports import DEV_SANDBOX_PORTS
+from hyperloom.orchestrator.actions.executors.grid._grid_base import VariantResult
 from hyperloom.orchestrator.specialists import rebench as sr
+from hyperloom_common.visible_devices import GPU_MASK_ENV_NAMES
 
 
 def _variant_result(**overrides) -> VariantResult:
@@ -35,15 +36,17 @@ def test_resolve_port_auto_and_explicit() -> None:
     ephemeral_start = int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text(encoding="utf-8").split()[0])
     for auto in (None, 0):
         port = sr._resolve_port(auto)
-        assert port < ephemeral_start and port not in DEV_SANDBOX_PORTS and port not in RAY_WORKER_PORTS
+        assert port < ephemeral_start and port not in DEV_SANDBOX_PORTS
     assert sr._resolve_port(12345) == 12345
     assert sr._resolve_port(8888) == 8888
 
 
 def test_current_leased_cards_precedence(monkeypatch) -> None:
-    for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+    for var in GPU_MASK_ENV_NAMES:
         monkeypatch.delenv(var, raising=False)
     assert sr._current_leased_cards() == ""
+    monkeypatch.setenv("GPU_DEVICE_ORDINAL", "3")
+    assert sr._current_leased_cards() == "3"
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "4,5")
     assert sr._current_leased_cards() == "4,5"
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "6,7")

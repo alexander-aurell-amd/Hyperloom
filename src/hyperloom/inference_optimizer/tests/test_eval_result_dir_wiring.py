@@ -61,12 +61,6 @@ def _make_ctx(params: dict) -> SimpleNamespace:
     return SimpleNamespace(task=task, extra={})
 
 
-@pytest.fixture(autouse=True)
-def _isolate_leak_root(tmp_path_factory, monkeypatch):
-    sandbox = tmp_path_factory.mktemp("isolated_leak_root")
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_LEAK_ROOTS", str(sandbox))
-
-
 def _write_results_score(path: Path, score: float) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -92,21 +86,6 @@ def test_parse_eval_results_ignores_discarded_warmup_round(tmp_path):
     out = parse_eval_results(slot, framework="vllm")
     assert out.get("accuracy") == pytest.approx(0.90)
     assert "warmup_round" not in (out.get("source_file") or "")
-
-
-def test_parse_eval_results_ignores_discarded_mn_warmup_round(tmp_path):
-    slot = tmp_path / "baseline"
-    _write_results_score(
-        slot / "eval_processed" / "Qwen__model" / "results_2026-07-15T10-00-00.000000.json",
-        0.90,
-    )
-    _write_results_score(
-        slot / "mn_warmup" / "eval_output" / "Qwen__model" / "results_2026-07-15T09-00-00.000000.json",
-        0.50,
-    )
-    out = parse_eval_results(slot, framework="vllm")
-    assert out.get("accuracy") == pytest.approx(0.90)
-    assert "mn_warmup" not in (out.get("source_file") or "")
 
 
 def test_parse_eval_results_keeps_results_when_root_is_warmup_slot(tmp_path):

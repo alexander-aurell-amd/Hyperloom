@@ -19,6 +19,7 @@ import pytest
 
 from hyperloom.contracts.measurement import BuildPayment, FailureClass, Purpose, TestKind, TestRequest, Validity
 from hyperloom.contracts.recipe import ComponentPatches, Recipe, RecipeDelta
+from hyperloom.measure import farm as farm_module
 from hyperloom.measure import signing
 from hyperloom.measure.compile import EnvironmentCompiler, LocalBlobStore, PatchApplyError, UnsupportedComponentError
 from hyperloom.measure.jit.native.needs import BuildNotReady, BuildRef, RuntimeSourcesConflict
@@ -30,7 +31,7 @@ from hyperloom.measure.jit.native.config import (
     trust_from_file,
 )
 from hyperloom.measure.jit.native.key import BuildInputs
-from hyperloom.measure.jit.native.laying import NamedBuild, SheetBuilds, manifest_sha256
+from hyperloom.measure.jit.native.laying import SheetBuilds, manifest_sha256
 from hyperloom.measure.jit.native.store import BuildInfraError, BuildStore
 from hyperloom.measure.jit.native.trust import Signer, Trust, TrustedKey
 from hyperloom.measure.points import AcceptedMeasurement
@@ -56,10 +57,11 @@ from hyperloom_multibranch.toolbox.native_builds import (
 )
 from hyperloom_multibranch.toolbox.pending_builds import BuildEnd, BuildHooks, PendingBuilds
 from hyperloom_multibranch.toolbox.planner import HostedPlanner
-from hyperloom_multibranch.toolbox.store_builds import BuildSite, StoreBuildDriver
+from hyperloom_multibranch.toolbox.store_builds import StoreBuildDriver
 from hyperloom_multibranch.toolbox.tests import native_support as fake
+from hyperloom_multibranch.toolbox.tests import vllm_support as vllm
 from hyperloom_multibranch.toolbox.tests.helpers import FakeRepo, build, req
-from hyperloom_multibranch.toolbox.tests import test_short_prompts_option as options_tests
+from hyperloom_multibranch.toolbox.tests import option_builders as options_tests
 
 BUILDER = "sha256:" + "c" * 64
 #: The compile's own process, for the stand-in: a deployment isolates it (``local_isolation``).
@@ -112,8 +114,7 @@ class Rig:
         site = NativeSite(machine, {kit.COMPONENT: recipe}, self.tmp / "sources", self.image.site)
         self.planner = NativePlanner(site, self.blobs, {kit.COMPONENT: kit.LAYOUT})
         runner = IsolatedBuilds(self.planner, self.blobs, self._isolation, {kit.COMPONENT: kit.FACTORY})
-        build_site = BuildSite(IMAGE, BUILDER, "gfx942", {kit.COMPONENT: recipe})
-        self.driver = StoreBuildDriver(self.store, Signer(self._key), build_site, compiled_needs, runner)
+        self.driver = StoreBuildDriver(self.store, Signer(self._key), {kit.COMPONENT: recipe}, compiled_needs, runner)
         self.compiler = EnvironmentCompiler(
             self.blobs, IMAGE, lambda layout: self.image.package(), {kit.COMPONENT: kit.LAYOUT}, self.planner
         )
@@ -156,29 +157,82 @@ def rig(tmp_path: Path) -> Rig:
     return Rig(tmp_path)
 
 
+@dataclass(frozen=True)
+class Kit:
+    """A component the native-build tests run over, and what its own layout makes each of them say."""
+
+    module: ModuleType
+    edited_cu: str
+    #: The name ``PY_FILE`` has in the installed package.
+    py_name: str
+    #: The text of the ``#error`` a broken ``.cu`` raises, and where the compiler places it (the ``.cu``, its ``.hip``).
+    error: str
+    error_at: str
+    #: How the rule pack's layout refuses a ``.cu`` edit when no native plan is configured.
+    layout_refusal: str
+    #: The build-definition files of the component, by test id.
+    build_definition: tuple[tuple[str, str], ...]
+
+
+FAKE_KIT = Kit(
+    fake,
+    EDITED_CU,
+    "ops.py",
+    "native broken",
+    "src/act.cu:2:2 (src/act.hip:4:2)",
+    r"'native/src/act.cu' is a native or binary file \(\*\.cu\)",
+    (("cmakelists", "native/CMakeLists.txt"), ("setup", "native/setup.py"), ("cmake-dir", "native/cmake/flags.txt")),
+)
+VLLM_KIT = Kit(
+    vllm,
+    "__global__ void reshape_and_cache() { /* faster */ }\n",
+    "envs.py",
+    "vllm broken",
+    "csrc/cache_kernels.cu:2:2 (csrc/cache_kernels.hip:4:2)",
+    r"'csrc/cache_kernels.cu' is a native or binary file \(csrc/\*\.cu\) of vllm",
+    (
+        ("cmakelists", "CMakeLists.txt"),
+        ("setup", "setup.py"),
+        ("cmake-file", "cmake/utils.cmake"),
+        ("cmake-dir", "cmake/hipify.py"),
+    ),
+)
+#: The stand-in ``fakepkg`` and vLLM over the rule pack's own layout of it.
+KITS = [pytest.param(FAKE_KIT, id="fakepkg"), pytest.param(VLLM_KIT, id="vllm")]
+
+
 def farm_of(rig: Rig, accepted: AcceptedMeasurement):
-    """The sheet's environment as a runner reads it, and the farm it lays."""
+    """The sheet's environment as a runner reads it, and the farm it lays over the image (whose interpreter has the
+    version its package records)."""
     environment = Environment.parse(accepted.environment.to_document(), "environment")
-    named = {b.root_id: NamedBuild(b.root_id, b.key, b.manifest_sha256) for b in environment.builds}
-    farm = build_farm(
-        built_roots(environment.roots, SheetBuilds(rig.store, named, IMAGE)),
-        rig.tmp / "farm",
-        python=rig.image.python,
-        read_blob=lambda address: rig.blobs.get(address.removeprefix("sha256:")),
-    )
+    named = {b.root_id: b for b in environment.builds}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(farm_module, "installed_version", fake.installed_version)
+        farm = build_farm(
+            built_roots(environment.roots, SheetBuilds(rig.store, named, IMAGE)),
+            rig.tmp / "farm",
+            python=rig.image.python,
+            read_blob=lambda address: rig.blobs.get(address.removeprefix("sha256:")),
+        )
     return environment, farm
 
 
-async def test_a_cu_edit_waits_for_its_build_and_is_laid_in_the_farm_and_imported_from_it(rig: Rig) -> None:
+@pytest.mark.parametrize("kit", KITS)
+async def test_a_cu_edit_waits_for_its_build_and_is_laid_in_the_farm_and_imported_from_it(
+    tmp_path: Path, kit: Kit
+) -> None:
+    rig, m = Rig(tmp_path, kit=kit.module), kit.module
     stack = rig.recipe(
         rig.patch(
-            {fake.ACT_CU: EDITED_CU, fake.PY_FILE: "SCALE = 2\n"},
-            {fake.ACT_CU: fake.BASE_CU, fake.PY_FILE: fake.BASE_PY},
+            {m.ACT_CU: kit.edited_cu, m.PY_FILE: "SCALE = 2\n"},
+            {m.ACT_CU: m.BASE_CU, m.PY_FILE: m.BASE_PY},
         )
     )
     compiled = rig.compiler.compile(stack, RecipeDelta())
     (root,) = compiled.roots
-    assert (root.kind, [e.path for e in root.entries]) == ("runtime", ["ops.py"]), "only the package's own files"
+    assert (root.id, root.kind, [e.path for e in root.entries]) == (m.COMPONENT, "runtime", [kit.py_name]), (
+        "only the package's own files"
+    )
     with pytest.raises(BuildNotReady):
         compiled.to_document()  # no sheet names a build before it is ready
 
@@ -190,27 +244,29 @@ async def test_a_cu_edit_waits_for_its_build_and_is_laid_in_the_farm_and_importe
     environment, farm = farm_of(rig, accepted)
     record = rig.store.read(compiled.builds[0].inputs)
     assert [(b.key, b.manifest_sha256) for b in environment.builds] == [(record.key, manifest_sha256(record))]
-    output = farm.site / fake.COMPONENT / fake.extension().name
-    assert output.read_bytes() == fake.compiled(EDITED_CU) and not output.is_symlink(), "copied, not linked"
-    assert (farm.site / fake.COMPONENT / "ops.py").read_text() == "SCALE = 2\n"
+    extension = fake.extension().name
+    assert [o.path for o in record.outputs] == [f"{m.COMPONENT}/{extension}"], "harvested beside the package"
+    output = farm.site / m.COMPONENT / extension
+    assert output.read_bytes() == fake.compiled(kit.edited_cu) and not output.is_symlink(), "copied, not linked"
+    assert (farm.site / m.COMPONENT / kit.py_name).read_text() == "SCALE = 2\n"
     envs: dict = {}
     prepend_pythonpath(envs, farm.site)
     verify_farm(farm, envs, python=rig.image.python, cwd=rig.tmp)
-    assert [m.name for m in farm.native] == [fake.module_name()]
+    assert [module.name for module in farm.native] == [m.module_name()]
 
 
-async def test_a_broken_cu_is_the_candidates_compile_error_naming_the_cu_line(rig: Rig) -> None:
-    compiled = rig.compiler.compile(
-        rig.recipe(rig.patch({fake.ACT_CU: "int a;\n#error native broken\n"})), RecipeDelta()
-    )
+@pytest.mark.parametrize("kit", KITS)
+async def test_a_broken_cu_is_the_candidates_compile_error_naming_the_cu_line(tmp_path: Path, kit: Kit) -> None:
+    rig, m = Rig(tmp_path, kit=kit.module), kit.module
+    compiled = rig.compiler.compile(rig.recipe(rig.patch({m.ACT_CU: f"int a;\n#error {kit.error}\n"})), RecipeDelta())
 
     hooks = Hooks()
     await rig.wait(AcceptedMeasurement(compiled, ()), hooks)
 
     ((request_id, end),) = hooks.ended
     assert request_id == "r1" and end.failure_class is FailureClass.CANDIDATE
-    assert end.reason.startswith(f"compile_error: {fake.COMPONENT} ")
-    assert "src/act.cu:2:2 (src/act.hip:4:2): error: native broken" in end.reason
+    assert end.reason.startswith(f"compile_error: {m.COMPONENT} ")
+    assert f"{kit.error_at}: error: {kit.error}" in end.reason
 
 
 async def test_a_host_that_cannot_isolate_the_compile_builds_nothing_and_fails_as_the_machine(tmp_path: Path) -> None:
@@ -225,31 +281,41 @@ async def test_a_host_that_cannot_isolate_the_compile_builds_nothing_and_fails_a
     assert not any((tmp_path / "store").glob("builds/*/*/manifest.json"))
 
 
-def test_without_a_native_plan_a_cu_edit_is_refused_as_before(rig: Rig) -> None:
-    compiler = EnvironmentCompiler(rig.blobs, IMAGE, lambda layout: rig.image.package(), {fake.COMPONENT: fake.LAYOUT})
+@pytest.mark.parametrize("kit", KITS)
+def test_without_a_native_plan_a_cu_edit_is_refused_by_the_rule_packs_layout(tmp_path: Path, kit: Kit) -> None:
+    rig, m = Rig(tmp_path, kit=kit.module), kit.module
+    compiler = EnvironmentCompiler(rig.blobs, IMAGE, lambda layout: rig.image.package(), {m.COMPONENT: m.LAYOUT})
 
-    with pytest.raises(PatchApplyError, match=r"'native/src/act.cu' is a native or binary file \(\*\.cu\)"):
-        compiler.compile(rig.recipe(rig.patch({fake.ACT_CU: EDITED_CU})), RecipeDelta())
+    with pytest.raises(PatchApplyError, match=kit.layout_refusal):
+        compiler.compile(rig.recipe(rig.patch({m.ACT_CU: kit.edited_cu})), RecipeDelta())
 
 
-def test_a_python_only_stack_stays_a_package_root_with_no_build(rig: Rig) -> None:
-    stack = rig.recipe(rig.patch({fake.PY_FILE: "SCALE = 2\n"}, {fake.PY_FILE: fake.BASE_PY}))
+@pytest.mark.parametrize("kit", KITS)
+def test_a_python_only_stack_stays_a_package_root_with_no_build(tmp_path: Path, kit: Kit) -> None:
+    rig, m = Rig(tmp_path, kit=kit.module), kit.module
+    stack = rig.recipe(rig.patch({m.PY_FILE: "SCALE = 2\n"}, {m.PY_FILE: m.BASE_PY}))
 
     compiled = rig.compiler.compile(stack, RecipeDelta())
 
-    assert [r.kind for r in compiled.roots] == ["package"] and compiled.builds == ()
-    assert "builds" not in compiled.to_document()
+    assert [(r.kind, [e.path for e in r.entries]) for r in compiled.roots] == [("package", [kit.py_name])]
+    assert compiled.builds == () and "builds" not in compiled.to_document()
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["native/CMakeLists.txt", "native/setup.py", "native/cmake/flags.txt"],
-    ids=["cmakelists", "setup", "cmake-dir"],
+    ("kit", "path"),
+    [
+        pytest.param(kit, path, id=f"{kit.module.COMPONENT}-{name}")
+        for kit in (FAKE_KIT, VLLM_KIT)
+        for name, path in kit.build_definition
+    ],
 )
-def test_a_change_to_the_build_definition_is_refused_at_submission_naming_the_path(rig: Rig, path: str) -> None:
-    patch = rig.patch({fake.ACT_CU: EDITED_CU, path: "changed\n"}, {fake.ACT_CU: fake.BASE_CU, path: "original\n"})
+def test_a_change_to_the_build_definition_is_refused_at_submission_naming_the_path(
+    tmp_path: Path, kit: Kit, path: str
+) -> None:
+    rig, m = Rig(tmp_path, kit=kit.module), kit.module
+    patch = rig.patch({m.ACT_CU: kit.edited_cu, path: "changed\n"}, {m.ACT_CU: m.BASE_CU, path: "original\n"})
 
-    with pytest.raises(PatchApplyError, match=f"{path!r} is .*build definition"):
+    with pytest.raises(PatchApplyError, match=f"{path!r} is .*build definition.* of {m.COMPONENT}"):
         rig.compiler.compile(rig.recipe(patch), RecipeDelta())
 
 
@@ -344,15 +410,15 @@ async def test_the_farm_refuses_a_build_the_sheet_does_not_name_exactly(rig: Rig
     environment = Environment.parse(accepted.environment.to_document(), "environment")
     (ref,) = environment.builds
 
-    def lay(named: NamedBuild, image: str = IMAGE):
+    def lay(named: BuildRef, image: str = IMAGE):
         return built_roots(environment.roots, SheetBuilds(rig.store, {named.root_id: named}, image))
 
     with pytest.raises(FarmError, match="has the manifest"):
-        lay(NamedBuild(ref.root_id, ref.key, "0" * 64))
+        lay(BuildRef(ref.root_id, ref.key, "0" * 64))
     with pytest.raises(FarmError, match="was built for"):
-        lay(NamedBuild(ref.root_id, ref.key, ref.manifest_sha256), "sha256:" + "e" * 64)
+        lay(BuildRef(ref.root_id, ref.key, ref.manifest_sha256), "sha256:" + "e" * 64)
     with pytest.raises(FarmError, match="is not in the store"):
-        lay(NamedBuild(ref.root_id, "f" * 64, ref.manifest_sha256))
+        lay(BuildRef(ref.root_id, "f" * 64, ref.manifest_sha256))
     with pytest.raises(FarmError, match="needs the native build store"):
         built_roots(environment.roots, None)
     with pytest.raises(FarmError, match="needs its build"):
@@ -386,7 +452,8 @@ async def test_the_build_runners_child_is_given_none_of_this_processs_variables(
 
     seen = rig.store.read(compiled.builds[0].inputs).toolchain["variables"].split()
     assert "HYPERLOOM_BUILD_SIGNING_KEY" not in seen and "HTTPS_PROXY" not in seen
-    assert set(seen) <= {"PATH", "HOME", "TMPDIR", "LC_ALL", "LC_CTYPE"}
+    # The image's library search path is the one variable of this process the child is given, where it is set.
+    assert set(seen) <= {"PATH", "HOME", "TMPDIR", "LC_ALL", "LC_CTYPE", "LD_LIBRARY_PATH"}
 
 
 def _staged_from(tmp_path: Path, write) -> Path:
@@ -418,7 +485,7 @@ def test_what_the_child_staged_is_read_as_untrusted_data(tmp_path: Path) -> None
 def ready_host(monkeypatch: pytest.MonkeyPatch) -> list[PreflightSite]:
     """The host checks pass here (test_build_preflight has them); what they were asked about is recorded."""
     asked: list[PreflightSite] = []
-    monkeypatch.setattr(native_builds_module, "build_preflight", asked.append)
+    monkeypatch.setattr(native_builds_module, "build_preflight", lambda site: asked.append(site) or [])
     return asked
 
 
@@ -457,11 +524,13 @@ def test_a_configured_store_gives_the_driver_the_plan_and_the_runners_the_store(
         BUILD_STORE_ENV: environ[BUILD_STORE_ENV],
         BUILD_TRUST_ENV: environ[BUILD_TRUST_ENV],
     }
-    assert native.plan.site.machine.image_digest == IMAGE and native.plan.site.machine.builder_image_digest == IMAGE
-    assert set(native.plan.site.recipes) == {"sgl_kernel", "vllm"}, "every recipe, vLLM's included"
+    site = native.session.planner.site
+    assert site.machine.image_digest == IMAGE and site.machine.builder_image_digest == IMAGE
+    assert set(site.recipes) == {"sgl_kernel", "vllm", "llamacpp"}, "every recipe"
     planner = HostedPlanner(EnvironmentCompiler(LocalBlobStore(tmp_path / "blobs"), IMAGE), None, tmp_path)  # type: ignore[arg-type]
-    compiler = planner.with_native(native.plan, native.modules)._compiler.compiler
-    assert compiler.native is native.plan and isinstance(compiler.modules, AiterModules), "aiter's modules build on CPU"
+    compiler = planner.with_native(native.session.planner, native.session.modules)._compiler.compiler
+    assert compiler.native is native.session.planner, "acceptance plans with the session's planner"
+    assert isinstance(compiler.modules, AiterModules), "aiter's modules build on CPU"
 
 
 def test_a_configured_store_checks_the_host_with_what_it_was_given_and_refuses_with_its_answer(

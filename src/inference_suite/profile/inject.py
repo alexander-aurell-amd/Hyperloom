@@ -8,37 +8,41 @@ sends. vLLM takes the dir and the window as ``--profiler-config.*`` flags, and A
 no steps, so its window is the time between ``/start_profile`` and ``/stop_profile``. The layer composes last, so the
 dir it names beats any placeholder an earlier layer carries.
 
-TraceLens-patched servers write their CUDA-graph capture sidecars into ``capture_traces`` and
-``graph_capture_profile`` below the trace dir; :func:`settle_traces` lifts them beside ``torch_trace``, so a reader
-tells a step trace from a sidecar by its directory.
+SGLang (``--enable-profile-cuda-graph``) writes its CUDA-graph capture traces into ``graph_capture_profile`` below the
+trace dir and ATOM (``--mark-trace``) into ``rank_<N>/capture_traces``; :func:`settle_traces` lifts a capture directory
+found directly below ``torch_trace`` beside it, so a reader tells a step trace from a capture by its directory.
 
 Every framework captures only between ``/start_profile`` and ``/stop_profile``; each load's window sends them through
-:func:`server_request` and records what it did as ``profile/capture.json`` (:class:`WindowCapture`).
+:func:`server_request` and records what it did as ``profile/capture.json`` (:class:`WindowCapture`). A newer SGLang
+refuses both with 403 unless its server holds an admin key, so a profile round sends the key its server holds
+(:func:`admin_key`) with both requests: the one its ``--admin-api-key`` names, else a fresh one the round gives it,
+which lives only in the server's environment and the window, never in ``launch.json``. An older SGLang ignores the
+variable and the header.
+
+A ``/start_profile`` the server answers with an error status ends the round at once (``profile_refused``): the
+window would capture nothing, however long the load ran on. One the server does not answer is only recorded, and the
+round's server watch decides what became of the server.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import secrets
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from inference_suite.argv import argv_flag_occurrences, canonical_flag_name, last_alias_value
 from inference_suite.contracts.config import LaunchDelta, ProfileConfig, SuiteConfig
 from inference_suite.contracts.launch import LaunchError
-from inference_suite.contracts.layout import CAPTURE_TRACE_DIRS, RunLayout
-from inference_suite.frameworks import Framework
+from inference_suite.contracts.layout import CAPTURE_TRACE_DIRS, RunLayout, answered_with_status
+from inference_suite.contracts.report import FailedStep
+from inference_suite.frameworks import Framework, ServerProfiler, framework_facts
+from inference_suite.runtime.watch import Stop
 
-SGLANG_PROFILER_DIR_ENV = "SGLANG_TORCH_PROFILER_DIR"
-ATOM_PROFILER_DIR_FLAG = "--torch-profiler-dir"
-#: How long ATOM's server waits for its engine to write the trace before ``/stop_profile`` fails (300 s by default);
-#: set to the round's own wait, so a capture the round would still wait for is not cut short by the server.
-ATOM_PROFILER_TIMEOUT_ENV = "ATOM_PROFILER_TIMEOUT"
-VLLM_PROFILER_CONFIG = "--profiler-config."
-#: The ``/start_profile`` body keys that bound SGLang's capture window, in engine forward steps.
-SGLANG_WINDOW_KEYS = ("start_step", "num_steps")
 START_PROFILE_PATH = "/start_profile"
 STOP_PROFILE_PATH = "/stop_profile"
 #: ``/stop_profile`` answers once the trace is written, and a large capture serializes for minutes.
@@ -49,11 +53,17 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 SERVER_REQUEST_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
 
 
-def _vllm_args(profile: ProfileConfig, trace_dir: str) -> tuple[str, ...]:
+def _profiler(framework: Framework) -> ServerProfiler | None:
+    """The profiler of ``framework``'s server; ``None`` as well for a plain string spelling a framework, which is not
+    the member here although it hashes and compares as one."""
+    return framework_facts(framework).profiler if isinstance(framework, Framework) else None
+
+
+def _config_args(prefix: str, profile: ProfileConfig, trace_dir: str) -> tuple[str, ...]:
     settings: list[tuple[str, object]] = [("profiler", "torch"), ("torch_profiler_dir", trace_dir)]
     if profile.delay_iters is not None:
         settings += [("delay_iterations", profile.delay_iters), ("max_iterations", profile.max_iters)]
-    return tuple(token for name, value in settings for token in (VLLM_PROFILER_CONFIG + name, str(value)))
+    return tuple(token for name, value in settings for token in (prefix + name, str(value)))
 
 
 def profiler_layer(config: SuiteConfig, framework: Framework) -> LaunchDelta | None:
@@ -65,33 +75,62 @@ def profiler_layer(config: SuiteConfig, framework: Framework) -> LaunchDelta | N
     if not config.profile.enabled:
         return None
     trace_dir = str(RunLayout(Path(config.paths.run_dir)).profile_torch_trace)
-    if framework is Framework.SGLANG:
-        return LaunchDelta(env_set={SGLANG_PROFILER_DIR_ENV: trace_dir})
-    if framework is Framework.VLLM:
-        return LaunchDelta(args_add=_vllm_args(config.profile, trace_dir))
-    if framework is Framework.ATOM:
-        return LaunchDelta(
-            args_add=(ATOM_PROFILER_DIR_FLAG, trace_dir),
-            env_set={ATOM_PROFILER_TIMEOUT_ENV: f"{_CONTROL_TIMEOUT_SEC:g}"},
-        )
-    raise LaunchError(f"{framework.value} runs no server to profile")
+    profiler = _profiler(framework)
+    if profiler is None:
+        raise LaunchError(f"{framework.value} runs no server to profile")
+    args = (profiler.dir_flag, trace_dir) if profiler.dir_flag is not None else ()
+    if profiler.config_flag is not None:
+        args = (*args, *_config_args(profiler.config_flag, config.profile, trace_dir))
+    env = ((profiler.dir_env, trace_dir), (profiler.timeout_env, f"{_CONTROL_TIMEOUT_SEC:g}"))
+    return LaunchDelta(args_add=args, env_set={name: value for name, value in env if name is not None})
 
 
 def start_body(profile: ProfileConfig, framework: Framework) -> dict[str, object]:
-    """The ``/start_profile`` body the client sends: SGLang's carries the step window, the others take it as given."""
+    """The ``/start_profile`` body the client sends: the step window when the server bounds it by the body's keys,
+    else the body as given."""
     body = dict(profile.start_body or {})
-    if framework is Framework.SGLANG and profile.delay_iters is not None:
-        body.update(zip(SGLANG_WINDOW_KEYS, (profile.delay_iters, profile.max_iters)))
+    profiler = _profiler(framework)
+    if profiler is not None and profiler.window_keys is not None and profile.delay_iters is not None:
+        body.update(zip(profiler.window_keys, (profile.delay_iters, profile.max_iters)))
     return body
 
 
-def server_request(url: str, body: Mapping[str, object] | None) -> bytes:
-    """POST ``body`` as JSON to ``url`` (GET when ``body`` is ``None``) and return the answer; raises one of
-    :data:`SERVER_REQUEST_ERRORS` when the server refuses the request or does not answer."""
+def admin_key(framework: Framework, argv: Sequence[str], env: Mapping[str, str]) -> str | None:
+    """The admin key of a profile round's server launched with ``argv`` and ``env``: the one its key flag names, else
+    a fresh one; ``None`` for a server that takes none: one whose profiler takes no key, or one with the listener on
+    that bypasses it, whose profiler then stays refused."""
+    profiler = _profiler(framework)
+    gate = None if profiler is None else profiler.admin_key
+    if gate is None:
+        return None
+    occurrences = argv_flag_occurrences(argv)
+    given = last_alias_value(occurrences, frozenset({canonical_flag_name(gate.flag)}))
+    if given is not None:
+        return given
+    listener = canonical_flag_name(gate.listener_flag)
+    if gate.listener_env in env or any(name == listener for name, _ in occurrences):
+        return None
+    return secrets.token_urlsafe(32)
+
+
+def server_request(url: str, body: Mapping[str, object] | None, key: str | None = None) -> bytes:
+    """POST ``body`` as JSON to ``url`` (GET when ``body`` is ``None``), with ``key`` as its bearer token when given,
+    and return the answer; raises one of :data:`SERVER_REQUEST_ERRORS` when the server refuses the request or does not
+    answer."""
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if key is not None:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(url, data=data, headers=headers)
     with _OPENER.open(request, timeout=_CONTROL_TIMEOUT_SEC) as response:
         return response.read()
+
+
+def start_refusal(error: str) -> Stop | None:
+    """The stop a ``/start_profile`` that failed, recorded as ``error``, makes: ``profile_refused`` when the server
+    answered it with an error status (:func:`~inference_suite.contracts.layout.answered_with_status`), none when the
+    server did not answer."""
+    return Stop(FailedStep.PROFILE_REFUSED, error) if answered_with_status(error) else None
 
 
 @dataclass(frozen=True)
@@ -99,13 +138,11 @@ class WindowCapture:
     """What a window did, as ``profile/capture.json`` records it; every instant is Unix seconds.
 
     ``profiling_start_unix`` is the AgentX replay's first profiling request (``None`` for a fixed load), and ``error``
-    the control request the server refused, which leaves no trace rather than failing the round.
+    the control request the server refused or did not answer.
     """
 
     profiling_start_unix: float | None
-    window_open_unix: float | None
     window_close_unix: float | None
-    running_requests_in_window: int | None
     error: str | None
 
     def to_document(self) -> dict[str, object]:
@@ -141,13 +178,14 @@ def settle_traces(layout: RunLayout) -> tuple[str, ...]:
 
 __all__ = [
     "SERVER_REQUEST_ERRORS",
-    "SGLANG_PROFILER_DIR_ENV",
     "START_PROFILE_PATH",
     "STOP_PROFILE_PATH",
     "WindowCapture",
+    "admin_key",
     "make_trace_dirs",
     "profiler_layer",
     "server_request",
     "settle_traces",
     "start_body",
+    "start_refusal",
 ]

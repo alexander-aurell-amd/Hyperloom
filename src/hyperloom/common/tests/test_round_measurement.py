@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""``round_measurement``: each kind of round report maps to one measurement under the keys an archived v1 benchmark report's measurement has."""
+"""``round_measurement``: each kind of round report maps to one measurement."""
 
 from __future__ import annotations
 
@@ -9,10 +9,7 @@ import pytest
 
 from hyperloom.common.gain_math import AGENTX_ERROR_RATE_THRESHOLD_PCT
 from hyperloom.common.round_measurement import AGENTX_CONTEXT_OVERFLOW_SKIPPED, LATENCY_SOURCE, round_measurement
-from hyperloom.orchestrator.actions.executors.benchmark_result import (
-    extract_benchmark_measurement,
-    is_valid_measurement,
-)
+from hyperloom.orchestrator.actions.executors.benchmark_result import is_valid_measurement
 from inference_suite.contracts import (
     FIXED_METRIC_KEYS,
     AgentxResult,
@@ -49,11 +46,6 @@ def test_a_completed_fixed_round_is_a_valid_measurement_with_every_fixed_key() -
     assert (measurement["tp"], measurement["conc"]) == (launch.base.topology.tp, 64)
     assert measurement["ttft_e2el_source"] == measurement["tpot_source"] == LATENCY_SOURCE
     assert measurement["failed_step"] is None
-
-
-def test_the_measurement_carries_every_key_a_v1_benchmark_report_measurement_carries() -> None:
-    v1 = extract_benchmark_measurement({"success": True, "throughput": {"output_throughput": 1.0}})
-    assert set(v1) - {"gpu_power_avg_w", "gpu_power_by_gpu_w"} <= set(round_measurement(_fixed(), None))
 
 
 @pytest.mark.parametrize(
@@ -117,6 +109,7 @@ def _agentx_result(counts: dict[str, int] | None = None, **overrides: object) ->
         e2e_norm_intvty={"p50": 30.0, "p90": None},
         stopped_by_threshold=False,
         fast_mode=False,
+        dataset_cache_hit=False,
     )
     fields.update(overrides)
     return AgentxResult(**fields)
@@ -205,12 +198,6 @@ def test_an_agentx_round_that_skipped_requests_as_a_context_overflow_says_how_ma
     assert measurement["valid_measurement"] is False
 
 
-def test_an_agentx_round_reported_before_overflow_was_counted_is_judged_as_it_was() -> None:
-    measurement = round_measurement(_agentx(_agentx_result(_counts(context_overflow=None))), None)
-    assert measurement["valid_measurement"] is True
-    assert measurement["nonfatal_warnings"] == []
-
-
 def test_an_error_rate_at_the_threshold_is_still_valid() -> None:
     at_threshold = _agentx_result(_counts(error_dropped=10, successful=90, dropped_total=24, records_total=114))
     measurement = round_measurement(_agentx(at_threshold), None)
@@ -219,7 +206,7 @@ def test_an_error_rate_at_the_threshold_is_still_valid() -> None:
 
 
 def test_a_profiled_agentx_round_is_diagnostic_only_and_succeeds() -> None:
-    profiled = _agentx(profile=ProfileResult(trace_dirs=("profile/torch_trace",), has_step_traces=False))
+    profiled = _agentx(profile=ProfileResult(trace_dirs=("profile/torch_trace",)))
     measurement = round_measurement(profiled, None)
     assert measurement["diagnostic_only"] is True
     assert measurement["valid_measurement"] is False
@@ -244,9 +231,7 @@ def test_a_scriptable_round_maps_its_script_result_and_carries_its_quality_gate(
         "throughput_unit": "img/s",
         "quality_gate": quality,
     }
-    report = _fixed(
-        workload_kind=WorkloadKind.SCRIPTABLE, fixed=None, scriptable=ScriptableResult("client/r.json", result)
-    )
+    report = _fixed(workload_kind=WorkloadKind.SCRIPTABLE, fixed=None, scriptable=ScriptableResult(result))
     measurement = round_measurement(report, None)
     assert (measurement["output_throughput"], measurement["completed_requests"]) == (0.5, 4)
     assert (measurement["latency_s"], measurement["throughput_unit"]) == (2.0, "img/s")
@@ -290,7 +275,6 @@ def _mlperf(**result: object):
     section = MlperfResult(
         "client/mlperf_artifacts/run/result_summary.json",
         None,
-        "client/inferencex_result.json",
         {**_MLPERF_RESULT, **result},
     )
     return _report(workload_kind=WorkloadKind.MLPERF, fixed=None, profile=None, eval=None, mlperf=section)

@@ -415,7 +415,7 @@ async def test_an_agent_whose_source_changes_cannot_land_has_the_reason_in_its_s
         return await make_ready(source, spec, *args)
 
     monkeypatch.setattr(autonomous_session, "make_ready", recorded)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: WHEEL)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: WHEEL)
     monkeypatch.setattr(worktree_module, "installed_upstream", lambda package: upstream if package == WHEEL else None)
     rig = await _rig(tmp_path, start=start)
 
@@ -440,9 +440,9 @@ WITHOUT_VLLM = Recipe(ROOT.base_image_digest, ROOT.launch)
 
 def _from_a_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
     """vLLM installed from a wheel whose upstream commit nothing resolves."""
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: WHEEL)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: WHEEL)
     monkeypatch.setattr(worktree_module, "installed_upstream", lambda _package: None)
-    monkeypatch.setattr(autonomous_session, "installed_component_upstream", lambda _component: None)
+    monkeypatch.setattr(autonomous_session, "component_upstream", lambda _component: None)
 
 
 def _told(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1676,6 +1676,20 @@ async def test_an_agent_in_component_mode_stopped_by_mb_records_its_sigterm_exit
     assert (await rig.notices())[-1] == f"{NOTICE} the agent stopped: sigterm"
 
 
+async def test_killing_a_process_whose_group_is_gone_before_its_returncode_is_set_returns(tmp_path: Path) -> None:
+    gone = subprocess.Popen(["true"], start_new_session=True)
+    gone.wait()
+    waited: list[bool] = []
+
+    async def wait() -> int:
+        waited.append(True)
+        return 0
+
+    await LocalProcess(SimpleNamespace(pid=gone.pid, returncode=None, wait=wait), tmp_path / "log").kill()
+
+    assert waited == [True]
+
+
 async def test_a_stop_whose_kill_times_out_is_noted_and_the_lease_still_goes_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2230,7 +2244,7 @@ async def test_a_retraction_of_a_keep_that_landed_is_imported_with_both_checks_a
     assert attachment.id == RETRACTION_ID
     landed = (await rig.toolbox_blackboard.record(first.request_id or "")).commit_id
     assert json.loads(rig.toolbox.attachments[attachment.sha256]) == {**FINDING, "retracted_commit": landed}
-    assert (retraction.consistency_check, retraction.long_context_check) == (True, True)
+    assert retraction.long_context_check is True
     assert first.attachments == ()
     named = "the agent's iteration 7 (its keep 1), found invalid by iter7-agentx-283-selection-invalid"
     assert f"{NOTICE} keep 2 retracts {named}: r2 is not held to the speed gate" in await rig.notices()
@@ -2242,7 +2256,7 @@ async def test_a_retraction_that_does_more_than_undo_its_keep_is_held_to_the_spe
 
     _, retraction = await _landed_in_turn(rig, tmp_path, landed=1)
 
-    assert (retraction.attachments, retraction.consistency_check) == ((), None)
+    assert (retraction.attachments, retraction.long_context_check) == ((), None)
     held = "r2 is held to the speed gate: it also changes --max-num-seqs"
     assert any(note.endswith(held) for note in await rig.notices())
 
@@ -2295,7 +2309,7 @@ async def test_a_retraction_whose_import_measured_nothing_goes_once_more_as_the_
     assert rig.patch(again) == rig.patch(retraction) and again.parent_commit == retraction.parent_commit
     assert [attachment.id for attachment in again.attachments] == [RETRACTION_ID]
     assert again.attachments == retraction.attachments
-    assert (again.consistency_check, again.long_context_check) == (True, True)
+    assert again.long_context_check is True
     assert any(note.endswith("r3 is not held to the speed gate") for note in await rig.notices())
 
 
@@ -2316,7 +2330,7 @@ async def test_a_snapshot_that_retracts_nothing_is_imported_as_before(tmp_path: 
 
     request = await _imported(rig)
 
-    assert (request.attachments, request.consistency_check, request.long_context_check) == ((), None, None)
+    assert (request.attachments, request.long_context_check) == ((), None)
     assert rig.toolbox.attachments == {}
 
 

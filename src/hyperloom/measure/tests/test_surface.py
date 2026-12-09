@@ -119,11 +119,63 @@ def test_other_script_name_is_a_surface_change(config):
         check_surface(other, extract_surface(config))
 
 
+def test_the_prompt_dataset_is_part_of_the_surface_only_when_a_point_sends_one(config):
+    random_prompts = extract_surface(config)
+    on_a_dataset = changed(config, DATASET_PATH="/data/prompts.jsonl")
+
+    assert "envs.DATASET_PATH" not in random_prompts.fields
+    assert extract_surface(on_a_dataset).sha256 != random_prompts.sha256
+    for point, canonical in ((config, extract_surface(on_a_dataset)), (on_a_dataset, random_prompts)):
+        with pytest.raises(SurfaceViolation, match=r"envs\.DATASET_PATH"):
+            check_surface(point, canonical)
+    check_surface(on_a_dataset, extract_surface(on_a_dataset))
+
+
+def _xdit(model_dir: Path, **envs) -> dict:
+    point = {"framework": "xdit", "model": str(model_dir), "envs": {"TP": 8, "XDIT_NUM_STEPS": 28, **envs}}
+    return {"benchmark": point}
+
+
+def test_a_serving_points_surface_holds_no_scriptable_workload_field(config):
+    assert not [name for name in extract_surface(config).fields if "XDIT" in name or name.startswith("options.")]
+
+
+@pytest.mark.parametrize(
+    ("envs", "field"),
+    [
+        ({"XDIT_NUM_STEPS": 20}, "envs.XDIT_NUM_STEPS"),
+        ({"XDIT_HEIGHT": 512}, "envs.XDIT_HEIGHT"),
+        ({"XDIT_NUM_ITERATIONS": 2}, "envs.XDIT_NUM_ITERATIONS"),
+        ({"EXTRA_XDIT_ARGS": "--num_inference_steps 20"}, "options.--num_inference_steps"),
+        ({"EXTRA_XDIT_ARGS": "--num-inference-steps=20"}, "options.--num_inference_steps"),
+        ({"EXTRA_XDIT_ARGS": "--use_torch_compile --height 512"}, "options.--height"),
+        ({"EXTRA_XDIT_ARGS": "--warmup_c 1"}, "options.--warmup_calls"),
+        ({"EXTRA_XDIT_ARGS": "'x --height 512 y'"}, "options.--height"),
+    ],
+)
+def test_a_scriptable_point_that_changes_what_its_script_makes_or_times_changes_the_surface(model_dir, envs, field):
+    with pytest.raises(SurfaceViolation, match=rf"{field}: canonical"):
+        check_surface(_xdit(model_dir, **envs), extract_surface(_xdit(model_dir)))
+
+
+def test_a_scriptable_point_may_change_how_its_script_runs(model_dir):
+    canonical = extract_surface(_xdit(model_dir))
+    check_surface(
+        _xdit(model_dir, XDIT_ATTENTION_BACKEND="aiter", EXTRA_XDIT_ARGS="--use_torch_compile --warmup_steps 1"),
+        canonical,
+    )
+
+
+def test_a_scriptable_workload_value_spelled_as_text_is_the_same_number(model_dir):
+    canonical = extract_surface(_xdit(model_dir, XDIT_GUIDANCE_SCALE=4.0, EXTRA_XDIT_ARGS="--guidance_scale 4"))
+    check_surface(_xdit(model_dir, XDIT_GUIDANCE_SCALE="4.0", EXTRA_XDIT_ARGS="--guidance_scale=4.00"), canonical)
+
+
 def test_model_hashes_cover_configuration_and_tokenizer_but_not_weights(model_dir):
     assert set(hash_model_files(model_dir)) == {"config.json", "tokenizer.json"}
 
 
-@pytest.mark.parametrize("name", [*SURFACE_ENV_KEYS, *POINT_ENV_KEYS, *REQUEST_ENV_KEYS])
+@pytest.mark.parametrize("name", [*SURFACE_ENV_KEYS, *POINT_ENV_KEYS, *REQUEST_ENV_KEYS, "DATASET_PATH"])
 def test_launch_environment_may_not_set_guarded_variables(name):
     with pytest.raises(SurfaceViolation, match=name.lower()):
         check_launch_envs(["HSA_X", name.lower()])  # the check is case-insensitive and reports the name as given

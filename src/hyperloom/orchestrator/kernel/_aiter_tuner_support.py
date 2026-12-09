@@ -6,12 +6,9 @@
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
-from hyperloom_common.env import env_bool
-from hyperloom_common.gpu_identity import is_gfx_arch
 
 log = logging.getLogger(__name__)
 
@@ -49,26 +46,16 @@ def _align_forge_shapes_for_aiter(
     """
     if forge_framework not in _AITER_CSV_TUNER_FRAMEWORKS:
         return shapes_json, None
-    if not env_bool("HYPERLOOM_GEMM_ALIGN_SHAPES", True):
-        return shapes_json, None
 
     from .gemm_shape_coverage import align_shapes_to_aiter_keys, load_shapes_json, write_shapes_json
 
     observed = load_shapes_json(shapes_json)
     if not observed:
         return shapes_json, None
-    try:
-        max_shapes = int(os.environ.get("HYPERLOOM_GEMM_ALIGN_MAX_SHAPES") or 64)
-    except (TypeError, ValueError):
-        max_shapes = 64
-    max_shapes = max(1, max_shapes)
+    max_shapes = 64
     if budget_sec > 0:
-        try:
-            per_shape = int(os.environ.get("HYPERLOOM_GEMM_TUNE_SEC_PER_SHAPE") or _AITER_TUNE_SEC_PER_SHAPE)
-        except (TypeError, ValueError):
-            per_shape = _AITER_TUNE_SEC_PER_SHAPE
         # Reserve a third of the window for JIT builds and the report step.
-        affordable = int(budget_sec * 0.66 * max(1, mp) // max(1, per_shape))
+        affordable = int(budget_sec * 0.66 * max(1, mp) // _AITER_TUNE_SEC_PER_SHAPE)
         max_shapes = min(max_shapes, max(len(observed), affordable))
     aligned, report = align_shapes_to_aiter_keys(observed, max_shapes=max_shapes)
     if not aligned or report.get("unchanged"):
@@ -135,7 +122,7 @@ def _aiter_fused_moe_dispatch_keys(server_log: str) -> list[dict[str, Any]]:
     return moe_dispatch_keys(parse_log_file(server_log))
 
 
-def _aiter_ck_moe_tuner_supports(server_log: str, gpu_type: str) -> bool:
+def _aiter_ck_moe_tuner_supports(server_log: str, gfx: str) -> bool:
     """Return whether aiter's CK MoE tuner can tune anything the server dispatched.
 
     The tuner builds its kernel candidates from the activation/weight dtype pair
@@ -154,7 +141,7 @@ def _aiter_ck_moe_tuner_supports(server_log: str, gpu_type: str) -> bool:
     keys = _aiter_fused_moe_dispatch_keys(server_log)
     if not keys:
         # Only gfx1201 needs a dtype receipt before this AITER tuner can be admitted.
-        return not is_gfx_arch(gpu_type, "gfx1201")
+        return gfx != "gfx1201"
     return any(_aiter_moe_dtype_pair_supported(key["q_dtype_a"], key["q_dtype_w"]) for key in keys)
 
 

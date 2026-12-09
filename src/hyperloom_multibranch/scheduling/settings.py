@@ -19,8 +19,8 @@ from hyperloom_multibranch.rulegate.agentx import AgentXObjective
 from hyperloom_multibranch.scheduling.reference import ReferenceSource
 from hyperloom_multibranch.scheduling.roster import RosterCaps
 
-#: FINAL's sweep concs as multiples of an InferenceX workload's conc; the primary operating point is one of them.
-SWEEP_FACTORS = (0.5, 1.0, 2.0)
+#: FINAL's sweep concs as multiples of an InferenceX workload's conc; the primary operating point is not one of them.
+SWEEP_FACTORS = (0.5, 2.0)
 #: How long the dossier pass that maps two or more component agents' directions may run, unless the run says otherwise.
 #: A component agent starts its first iteration only with an hour and its 3 min margin left (its estimate with none
 #: measured), and ends the pass as soon as the map is set.
@@ -34,12 +34,18 @@ SHARE_MINUTES = 63.0
 AGENT_PORT = 31100
 #: The axis an AgentX session is graded on unless the run names another.
 DEFAULT_AGENTX_OBJECTIVE = AgentXObjective.P50_INTERACTIVITY
+#: The longest boot budget a run may give its tests' servers: six hours, past any checkpoint load a test would wait for.
+#: The round raises the serving framework's own ready timeout above the budget (``inference_suite.compose``), so the
+#: whole range buys the boot time it promises.
+MAX_BOOT_BUDGET_SEC = 6 * 3600
+#: The conc sweep's tests in flight by default: a concurrency's baseline and optimized point side by side.
+DEFAULT_CONC_SWEEP_PARALLEL = 2
 
 
 def sweep_concs(conc: int) -> tuple[int, ...]:
-    """The concs FINAL sweeps around ``conc``, ascending."""
+    """The concs FINAL sweeps around ``conc``, ascending, ``conc`` itself left to the reproduction."""
 
-    return tuple(sorted({max(round(conc * factor), 1) for factor in SWEEP_FACTORS}))
+    return tuple(sorted({max(round(conc * factor), 1) for factor in SWEEP_FACTORS} - {conc}))
 
 
 class KernelOptimizer(str, Enum):
@@ -61,10 +67,25 @@ class PlaybookMode(str, Enum):
 
 @dataclass(frozen=True)
 class InferenceXShape:
-    """The synthetic requests an InferenceX workload sends: input and output sequence lengths."""
+    """The requests an InferenceX workload sends: random prompts of ``isl`` tokens answered to ``osl``, or, when
+    ``dataset`` names one, the prompts of that ``DATASET_PATH`` file, as given when the session started, answered to at
+    most ``osl``. ``max_model_len`` is the context its servers are given and its accuracy evaluation runs in, settled
+    when the session started as ``hyperloom optimize`` settles it
+    (:func:`~hyperloom.inference_optimizer.cli.launch_shape.resolve_run_max_model_len`); ``None`` in a manifest an
+    earlier build wrote, whose servers took the benchmark configuration's."""
 
     isl: int
     osl: int
+    dataset: str = ""
+    max_model_len: int | None = None
+
+
+@dataclass(frozen=True)
+class ScriptableShape:
+    """What a scriptable workload's script (xDiT's) is asked for beside the model directory: ``model_name``, the name
+    the framework's own registry knows the model by (``XDIT_MODEL_NAME``)."""
+
+    model_name: str
 
 
 @dataclass(frozen=True)
@@ -72,9 +93,12 @@ class Workload:
     """The fixed workload, spelled as the single-lineage command line spells it, and the kernel optimizer its recipes
     are scoped to. ``inferencex`` is the request shape of an InferenceX workload and ``None`` for an AgentX trace
     replay, whose shape the trace fixes; ``conc`` is the primary operating point of either. ``ep`` is the
-    expert-parallel size either is served at.
+    expert-parallel size either is served at. ``scriptable`` is what a scriptable workload's script is asked for.
     ``agentx_duration_sec`` is an AgentX workload's trace window, ``None`` for the measuring harness's default.
     ``agentx_objective`` is the axis an AgentX workload is graded on; an InferenceX one is graded on output throughput.
+    ``boot_budget_sec`` is at least how long the server of a test may take to be ready, which may also lengthen how
+    long an attempt of the test may run (:func:`~hyperloom_multibranch.scheduling.local_peers.attempt_timeout_sec`); it
+    never shortens either; ``None`` for the defaults of both.
 
     ``gpu_type`` is named, not detected: the toolbox writes it into every measurement spec, built before PRELUDE runs.
     """
@@ -90,6 +114,12 @@ class Workload:
     ep: int = DEFAULT_EP
     agentx_duration_sec: int | None = None
     agentx_objective: AgentXObjective = DEFAULT_AGENTX_OBJECTIVE
+    boot_budget_sec: int | None = None
+    scriptable: ScriptableShape | None = None
+
+    def __post_init__(self) -> None:
+        if self.inferencex is not None and self.scriptable is not None:
+            raise ValueError("a workload is an InferenceX one or a scriptable one, not both")
 
     @property
     def model_basename(self) -> str:
@@ -97,15 +127,20 @@ class Workload:
 
     @property
     def kind(self) -> WorkloadKind:
+        if self.scriptable is not None:
+            return WorkloadKind.SCRIPTABLE
         return WorkloadKind.AGENTX if self.inferencex is None else WorkloadKind.INFERENCEX
 
     @property
-    def metric(self) -> str:
-        """The metric the session's values are read in: the frontier policy, final selection, the dashboard and the
-        final recipe's metric. AgentX is graded on its objective's metric, the key its rule gate's baseline is written
-        under."""
+    def agentx(self) -> bool:
+        return self.kind is WorkloadKind.AGENTX
 
-        return self.agentx_objective.metric if self.inferencex is None else GRADED_OUTPUT
+    @property
+    def metric(self) -> str:
+        """The metric the session's values are read in: the frontier policy, final selection and the final recipe's
+        metric. AgentX is graded on its objective's metric, the key its rule gate's baseline is written under."""
+
+        return self.agentx_objective.metric if self.agentx else GRADED_OUTPUT
 
     @property
     def profiles_moved_head_on_merge(self) -> bool:
@@ -113,14 +148,14 @@ class Workload:
         An AgentX profile replays the trace window, as long as a test, on one of the integration branch's slots, where
         it would hold up the merge tests offered on the moved head."""
 
-        return self.inferencex is not None
+        return not self.agentx
 
     @property
     def integration_k(self) -> int:
         """The K the integration branch opens at: 2 for InferenceX, whose merge tests and profiles are short; 1 for
         AgentX, whose merge test holds one of a few large slots for its whole trace window."""
 
-        return 1 if self.inferencex is None else 2
+        return 1 if self.agentx else 2
 
     @property
     def bundles_merges(self) -> bool:
@@ -128,14 +163,14 @@ class Workload:
         by one. An AgentX merge test holds one of a few large slots for its whole trace window, so one test per commit
         is the integration branch's bottleneck; an InferenceX one is short, and attributes its gain to one commit."""
 
-        return self.inferencex is None
+        return self.agentx
 
     @property
-    def final_concs(self) -> tuple[int, ...]:
-        """The concs FINAL measures a candidate at: the sweep around ``conc`` for InferenceX, and ``conc`` alone for
-        AgentX, which defines no other operating point."""
+    def final_sweep_concs(self) -> tuple[int, ...]:
+        """The concs FINAL sweeps a candidate at beside ``conc``, which its reproduction measures: the sweep around
+        ``conc`` for InferenceX, none for AgentX, which defines no other operating point."""
 
-        return (self.conc,) if self.inferencex is None else sweep_concs(self.conc)
+        return sweep_concs(self.conc) if self.kind is WorkloadKind.INFERENCEX else ()
 
 
 @dataclass(frozen=True)
@@ -170,10 +205,10 @@ class RunSettings:
     which scheduling playbook the session plays. ``inferencex_commit`` is the commit a fresh session's base launch reads
     InferenceX at (``""`` for the head of its ``main``). ``agentx_early_stop`` is how the AgentX checkpoint treats an
     explore that trails its parent (``toolbox.agentx_checkpoint``): recorded only by default; the manifest keeps it,
-    so a resumed session judges as it began. ``make_before_break`` has a hosted session keep a finished test's
-    sandbox until the next test's runs, so that the cluster does not give its node to another job between two tests,
-    where the grant fits at least three tests at once; it runs one test fewer at once there. Off, every test the grant
-    fits runs at once and each sandbox is closed when its test ends. A session measured on this machine ignores it."""
+    so a resumed session judges as it began. ``conc_sweep`` runs the concurrency sweep of the closed session after CLOSE
+    (:class:`~hyperloom_multibranch.scheduling.final.ConcSweep`); ``conc_sweep_concs`` are the operator's points, in
+    place of the base's InferenceX arm's; ``conc_sweep_parallel`` is how many of the sweep's tests run at once, within
+    ``caps.max_parallel_tests``."""
 
     workload: Workload
     max_hours: float
@@ -198,7 +233,9 @@ class RunSettings:
     review_gate: bool = True
     inferencex_commit: str = ""
     agentx_early_stop: EarlyStopMode = EarlyStopMode.SHADOW
-    make_before_break: bool = True
+    conc_sweep: bool = False
+    conc_sweep_concs: tuple[int, ...] = ()
+    conc_sweep_parallel: int = DEFAULT_CONC_SWEEP_PARALLEL
 
 
 def session_early_stop(environ: Mapping[str, str]) -> EarlyStopMode:
@@ -210,13 +247,16 @@ def session_early_stop(environ: Mapping[str, str]) -> EarlyStopMode:
 __all__ = [
     "AGENT_PORT",
     "DEFAULT_AGENTX_OBJECTIVE",
+    "DEFAULT_CONC_SWEEP_PARALLEL",
     "DOSSIER_MINUTES",
+    "MAX_BOOT_BUDGET_SEC",
     "SHARE_MINUTES",
     "SWEEP_FACTORS",
     "InferenceXShape",
     "KernelOptimizer",
     "PlaybookMode",
     "RunSettings",
+    "ScriptableShape",
     "Workload",
     "sweep_concs",
     "session_early_stop",

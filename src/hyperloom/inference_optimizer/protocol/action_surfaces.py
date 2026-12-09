@@ -58,10 +58,15 @@ COORDINATOR_OWNED_KERNEL_REQUEST_KINDS: frozenset[str] = frozenset(
 )
 
 
+# Request kinds an agent may send the kernel agent: every kind the tables above name, less the Coordinator's own lanes.
+AGENT_REQUESTABLE_KERNEL_REQUEST_KINDS: frozenset[str] = (
+    frozenset(REQUEST_KIND_TO_OWNED_ACTION) - COORDINATOR_OWNED_KERNEL_REQUEST_KINDS
+)
+
+
 # Coordinator-managed actions that agents should not directly propose.
 COORDINATOR_INTERNAL_ACTIONS: frozenset[str] = frozenset(
     {
-        "conc_sweep",
         "roofline",
         "profile",
         "replay_warm_recipe",
@@ -75,7 +80,6 @@ COORDINATOR_INTERNAL_ACTIONS: frozenset[str] = frozenset(
 
 # Actions rendered in the Orchestration prompt for full kernel-enabled runs.
 FULL_ENABLED_ACTIONS: tuple[str, ...] = (
-    "target_analysis",
     "baseline",
     "roofline",
     "explore",
@@ -89,7 +93,6 @@ FULL_ENABLED_ACTIONS: tuple[str, ...] = (
 
 # Prompt-visible actions for --no-kernel runs.
 NO_KERNEL_AGENT_ENABLED_ACTIONS: tuple[str, ...] = (
-    "target_analysis",
     "baseline",
     "explore",
     "specialist",
@@ -105,7 +108,6 @@ class ActionMetadata:
     name: str
     family: str
     pipeline_phase: str
-    verdict_class: str
     expected_gain_pct: tuple[float, float]
     accuracy_risk: float
     crash_risk: float
@@ -113,9 +115,6 @@ class ActionMetadata:
     lease_ttl_sec: int
     description: str
     requires_lanes: tuple[str, ...] = ()
-    #: For an action that runs until its grant runs out: how many of the session's measured benchmark rounds the least
-    #: useful run needs. Once a round is measured, the action is admitted on those rather than its catalogue runtime.
-    admission_rounds: int = 0
 
 
 ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
@@ -124,7 +123,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="baseline",
             family="prep",
             pipeline_phase="measure",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.0,
             crash_risk=0.05,
@@ -133,31 +131,10 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             requires_lanes=("server_lifecycle", "benchmark_lane"),
             description="Launch a fresh server with NO accepted modifications, benchmark it, and set baseline_tput.",
         ),
-        "conc_sweep": ActionMetadata(
-            name="conc_sweep",
-            family="shallow",
-            pipeline_phase="explore",
-            verdict_class="exploration",
-            expected_gain_pct=(0.0, 0.0),
-            accuracy_risk=0.0,
-            crash_risk=0.05,
-            typical_runtime_min=30.0,
-            lease_ttl_sec=9000,
-            requires_lanes=("server_lifecycle", "benchmark_lane"),
-            # One pair: the anchor rung on each arm.
-            admission_rounds=2,
-            description=(
-                "Post-sweep concurrency comparison: benchmark baseline vs current_best across a CONC ladder. "
-                "On by default, off under AgentX; force with --enable-conc-sweep / --no-enable-conc-sweep; "
-                "bounded by --conc-sweep-total-budget-sec "
-                "(default 2.5h)."
-            ),
-        ),
         "explore": ActionMetadata(
             name="explore",
             family="shallow",
             pipeline_phase="explore",
-            verdict_class="exploration",
             expected_gain_pct=(2.0, 12.0),
             accuracy_risk=0.0,
             crash_risk=0.1,
@@ -173,7 +150,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="gemm_tuning",
             family="deep_kernel",
             pipeline_phase="deep",
-            verdict_class="exploration",
             expected_gain_pct=(5.0, 20.0),
             accuracy_risk=0.1,
             crash_risk=0.1,
@@ -190,7 +166,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="integrate",
             family="deep_kernel",
             pipeline_phase="deep",
-            verdict_class="promotion",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.15,
             crash_risk=0.15,
@@ -205,7 +180,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="integrate_patch",
             family="shallow",
             pipeline_phase="explore",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 12.0),
             accuracy_risk=0.1,
             crash_risk=0.15,
@@ -224,7 +198,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="kernel_agent",
             family="deep_kernel",
             pipeline_phase="deep",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 30.0),
             accuracy_risk=0.05,
             crash_risk=0.05,
@@ -241,7 +214,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="profile",
             family="analysis",
             pipeline_phase="analysis",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.0,
             crash_risk=0.05,
@@ -249,7 +221,7 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             lease_ttl_sec=2700,
             requires_lanes=("profile_lane",),
             description=(
-                "Coordinator-internal: lightweight roofline alternative — torch_profiler trace only, no analysis.md. "
+                "Coordinator-internal: lightweight roofline alternative — torch_profiler trace only, no trace digest. "
                 "Enqueued when ``--no-enable-roofline``; LLM-proposed delegate is denied."
             ),
         ),
@@ -257,7 +229,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="replay_warm_recipe",
             family="prep",
             pipeline_phase="measure",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 25.0),
             accuracy_risk=0.0,
             crash_risk=0.05,
@@ -273,7 +244,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="report",
             family="shallow",
             pipeline_phase="finalize",
-            verdict_class="archival",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.0,
             crash_risk=0.0,
@@ -289,7 +259,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="roofline",
             family="analysis",
             pipeline_phase="analysis",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.0,
             crash_risk=0.05,
@@ -297,7 +266,7 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             lease_ttl_sec=2700,
             requires_lanes=("profile_lane",),
             description=(
-                "Composite action: runs profile + trace_analyze atomically to produce a fresh TraceLens analysis.md "
+                "Composite action: runs profile + trace_analyze atomically to produce a fresh trace digest "
                 "snapshot. Required prerequisite for explore."
             ),
         ),
@@ -305,7 +274,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="session_breakdown",
             family="shallow",
             pipeline_phase="finalize",
-            verdict_class="archival",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.0,
             crash_risk=0.0,
@@ -320,7 +288,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
             name="specialist",
             family="creative",
             pipeline_phase="explore",
-            verdict_class="exploration",
             expected_gain_pct=(0.0, 0.0),
             accuracy_risk=0.0,
             crash_risk=0.0,
@@ -332,22 +299,6 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
                 "worktree patches, emits one specialist_done intent."
             ),
         ),
-        "target_analysis": ActionMetadata(
-            name="target_analysis",
-            family="prep",
-            pipeline_phase="prep",
-            verdict_class="archival",
-            expected_gain_pct=(0.0, 0.0),
-            accuracy_risk=0.0,
-            crash_risk=0.0,
-            typical_runtime_min=0.1,
-            lease_ttl_sec=60,
-            description=(
-                "Runs first in PRELUDE, before baseline; always writes target_analysis/target_baseline.json. With "
-                "--compare-against-gpu set, fetches InferenceX reference; otherwise writes a "
-                "'no_target_gpu_configured' marker. Advisory only."
-            ),
-        ),
     }
 )
 
@@ -355,6 +306,7 @@ ACTION_CATALOGUE: Mapping[str, ActionMetadata] = MappingProxyType(
 __all__ = [
     "ACTION_CATALOGUE",
     "ActionMetadata",
+    "AGENT_REQUESTABLE_KERNEL_REQUEST_KINDS",
     "COORDINATOR_INTERNAL_ACTIONS",
     "FULL_ENABLED_ACTIONS",
     "KERNEL_ACTION_REQUEST_KINDS",

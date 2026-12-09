@@ -4,7 +4,7 @@
 import json
 
 from hyperloom_multibranch.contracts.llm_prices import TokenCounts
-from hyperloom_multibranch.specialist.llm_usage import UNNAMED, launch_cost, launch_usage
+from hyperloom_multibranch.specialist.llm_usage import launch_cost, launch_usage
 
 OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-5-5"
 
@@ -48,19 +48,6 @@ def test_a_split_cache_write_is_billed_by_its_lifetime(tmp_path):
     path = _log(tmp_path, _message("m1", OPUS, cache_creation_input_tokens=400, cache_creation=split))
 
     assert launch_usage(path).tokens == {OPUS: TokenCounts(cache_write=300, cache_write_1h=100)}
-
-
-def test_codex_turns_add_up_with_their_cached_input_split_off(tmp_path):
-    path = _log(
-        tmp_path,
-        {"type": "thread.started", "thread_id": "thread-1"},
-        {"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50}},
-        {"type": "turn.completed", "usage": {"input_tokens": 200, "cached_input_tokens": 0, "output_tokens": 5}},
-    )
-
-    used = launch_usage(path)
-
-    assert (used.session_id, used.tokens) == ("thread-1", {UNNAMED: TokenCounts(400, 55, 800)})
 
 
 def test_a_message_the_cli_made_up_itself_is_no_model_call(tmp_path):
@@ -130,6 +117,35 @@ def test_finished_queries_count_by_the_running_per_model_totals_of_their_last_re
     )
 
     assert launch_usage(path).tokens == {OPUS: TokenCounts(102, 805, 7, 3), HAIKU: TokenCounts(9500, 50)}
+
+
+def test_a_resumed_log_counts_its_own_queries_not_the_totals_its_conversation_carried_in(tmp_path):
+    split = {"ephemeral_5m_input_tokens": 30, "ephemeral_1h_input_tokens": 70}
+
+    def result(opus_in, opus_out, **usage):
+        return {
+            "type": "result",
+            "usage": usage,
+            "modelUsage": {
+                OPUS: {"inputTokens": opus_in, "outputTokens": opus_out, "cacheCreationInputTokens": 2100},
+                HAIKU: {"inputTokens": 9000, "outputTokens": 50},
+            },
+        }
+
+    path = _log(
+        tmp_path,
+        _message("m1", OPUS, input_tokens=10, output_tokens=1),
+        result(1010, 520, input_tokens=10, output_tokens=20, cache_creation_input_tokens=100, cache_creation=split),
+        _message("m2", OPUS, input_tokens=1, output_tokens=1),
+        result(1011, 522, input_tokens=1, output_tokens=2),
+        _message("m3", OPUS, input_tokens=4, output_tokens=30),
+    )
+    killed = tmp_path / "killed"
+    killed.mkdir()
+    killed_in_its_first_query = _log(killed, _message("m1", OPUS, input_tokens=7, output_tokens=3))
+
+    assert launch_usage(path, resumed=True).tokens == {OPUS: TokenCounts(15, 52, cache_write=100)}
+    assert launch_usage(killed_in_its_first_query, resumed=True).tokens == {OPUS: TokenCounts(7, 3)}
 
 
 def test_messages_without_ids_are_read_from_the_result_rows_since_their_repeats_cannot_be_told_apart(tmp_path):

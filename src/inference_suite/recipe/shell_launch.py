@@ -19,14 +19,14 @@ from pathlib import Path
 
 from hyperloom_common.credential_names import is_credential_flag
 from inference_suite.argv import is_flag
+from inference_suite.frameworks import ServerCommand, framework_facts, framework_named
 
 #: Flags the runner sets for every round, so a script's own values are taken out.
-_RUNNER_OWNED_FLAGS = frozenset({"--port", "--host", "--served-model-name", "--result-dir", "--result-filename"})
+_RUNNER_OWNED_FLAGS = frozenset(
+    {"--port", "--host", "--served-model-name", "--alias", "--result-dir", "--result-filename"}
+)
 _RUNNER_OWNED_PREFIXES = ("--result-", "--served-model")
-_MODEL_FLAGS = frozenset({"--model", "--model-path"})
-#: ``python3 -m <module>`` entrypoints, by module prefix, and the frameworks whose CLI runs ``<framework> serve``.
-_ENTRY_MODULES = {"sglang": "sglang.launch_server", "atom": "atom.entrypoints"}
-_SERVE_CLIS = frozenset({"vllm", "sglang"})
+_MODEL_FLAGS = frozenset({"--model", "--model-path", "-m"})
 _EXPORT = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 # ``${FOO:-1}`` / ``${FOO-1}``, capturing the name and the default.
 _SELF_DEFAULT = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):?-(.*)\}$")
@@ -55,17 +55,33 @@ class ShellLaunch:
     unresolved_env: tuple[str, ...] = ()
 
 
-def _entrypoint_end(tokens: Sequence[str], framework: str) -> int | None:
-    """The index just past ``framework``'s serving entrypoint when ``tokens`` run it, else None.
+def _server_command(framework: str) -> ServerCommand | None:
+    """How ``framework``'s server starts, ``None`` when it runs none or is unknown."""
+    named = framework_named(framework)
+    return None if named is None else framework_facts(named).server_command
 
-    Matched on words, so a comment, or an ``echo`` whose quoted text names the entrypoint, runs no server.
+
+def _native_server(command: ServerCommand | None) -> str | None:
+    """The program name of a native server, ``None`` when it runs as a module or there is none."""
+    return command.entrypoint[0] if command is not None and command.native else None
+
+
+def _entrypoint_end(tokens: Sequence[str], command: ServerCommand | None) -> int | None:
+    """The index just past the serving entrypoint of ``command`` when ``tokens`` run it, else None.
+
+    Matched on words, so a comment, or an ``echo`` whose quoted text names the entrypoint, runs no server. A native
+    server is matched on its program name.
     """
-    module = _ENTRY_MODULES.get(framework)
+    module = None if command is None else command.script_module
+    cli = None if command is None else command.serve_cli
+    native = _native_server(command)
     for i, token in enumerate(tokens[:-1]):
+        if native is not None and Path(token).name == native:
+            return i + 1
         following = tokens[i + 1]
         if token == "-m" and module is not None and following.startswith(module):
             return i + 2
-        if framework in _SERVE_CLIS and Path(token).name == framework and following == "serve":
+        if cli is not None and Path(token).name == cli and following == "serve":
             return i + 2
     return None
 
@@ -79,14 +95,16 @@ def parse_shell_launch(text: str, *, framework: str) -> ShellLaunch:
     """
     env, unresolved_env = _exports(text)
     launch: list[str] | None = None
+    command = _server_command(framework)
+    named = _native_server(command) or framework
     for line in _logical_lines(text):
-        if framework not in line:
+        if named not in line:
             continue
         try:
             tokens = shlex.split(line, comments=True)
         except ValueError as error:
             raise ShellLaunchError(f"a line naming {framework} does not parse as shell words: {error}") from error
-        end = _entrypoint_end(tokens, framework)
+        end = _entrypoint_end(tokens, command)
         if end is None:
             continue
         if launch is not None:

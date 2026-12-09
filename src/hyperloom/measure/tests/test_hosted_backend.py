@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import threading
 import time
@@ -14,12 +15,13 @@ from pathlib import Path
 
 import pytest
 
-from hyperloom.contracts.measurement import AccuracyValue
-from hyperloom.measure import signing
+from hyperloom.contracts.measurement import AccuracyValue, AttachmentRef
+from hyperloom.measure import hosted_copy, signing
 from hyperloom.measure.bundle import RejectReason, ResultRejected
-from hyperloom.measure.failures import SANDBOX_ACQUIRE_TIMEOUT
+from hyperloom.measure.failures import RESULT_DOWNLOAD_INCOMPLETE, SANDBOX_ACQUIRE_TIMEOUT
 from hyperloom.measure.hosted import STOPPED_RETURNCODE, HostedMeasurementBackend, HostedStartError
 from hyperloom.measure.hosted_log import STATE_FINISHED, STATE_SENT, STATE_SUBMITTED
+from hyperloom.measure.hosted_logs import INDEX_FILE, PREFIX
 from hyperloom.measure.manifest import encode_manifest
 from hyperloom.measure.returncodes import (
     HOSTED_INFRA_FAILURE_RC,
@@ -27,19 +29,22 @@ from hyperloom.measure.returncodes import (
     HOSTED_RUNNER_UNAVAILABLE_RC,
     HOSTED_SPEC_REJECTED_RC,
 )
+from hyperloom.measure.sandboxes import DEFAULT_TIMEOUT_SLACK_SEC
 from hyperloom.measure.spec import MeasurementSpec
 from hyperloom.measure.tests.bundle_factory import DEFAULT_FILES, manifest_document, spec_document
-from hyperloom.measure.tests.fake_runner import REPORT_PATH
+from hyperloom.measure.tests.fake_runner import REPORT_PATH, ROUND_DIR, ROUND_LINK, ROUND_TREE
 from hyperloom.measure.tests.hosted_fixtures import (
     HOSTNAME,
+    Crash,
     Rig,
     make_call,
     make_rig,
     point_yaml,
+    rigs,
     runner_template,
 )
 from hyperloom.sandbox.e2b import E2BSandboxProvider
-from hyperloom.sandbox.socket import IDEMPOTENCY_KEY, SandboxCreateFailed, SandboxGone
+from hyperloom.sandbox.socket import IDEMPOTENCY_KEY, SandboxCreateFailed, SandboxGone, SandboxUnavailable
 from hyperloom.sandbox.tests.test_sandbox_e2b import (
     FAST,
     GATEWAY_CUTS,
@@ -56,22 +61,31 @@ REPORT_DIR = REPORT_PATH.split("/")[0]
 
 @pytest.fixture
 def rig(tmp_path: Path):
-    made: list[Rig] = []
+    yield from rigs(tmp_path)
 
-    def build(**kwargs) -> Rig:
-        built = make_rig(tmp_path, **kwargs)
-        made.append(built)
-        return built
 
-    yield build
-    for built in made:
-        built.backend.close()
-        built.provider.close()
+@pytest.fixture(autouse=True)
+def waits(monkeypatch) -> list[float]:
+    """The re-copy backoff waits, recorded instead of slept."""
+    slept: list[float] = []
+    monkeypatch.setattr(hosted_copy, "_sleep", slept.append)
+    return slept
+
+
+@pytest.fixture
+def r(rig) -> Rig:
+    """The rig with its defaults, for the cases that need nothing else."""
+    return rig()
 
 
 def _run(rig_: Rig, tmp: Path, task: str = "req-1", **fake):
     call = make_call(tmp, task, point=point_yaml(tmp, f"{task}.yaml", **fake))
     return call, rig_.backend.run_test(call)
+
+
+def _landed(output_dir: Path) -> list[str]:
+    """What is in an attempt's output directory besides the runner logs a failed attempt keeps (``hosted-*``)."""
+    return sorted(x.name for x in output_dir.iterdir() if not x.name.startswith(PREFIX)) if output_dir.exists() else []
 
 
 def _spec_of(rig_: Rig, request_id: str, attempt: int = 1) -> MeasurementSpec:
@@ -81,8 +95,7 @@ def _spec_of(rig_: Rig, request_id: str, attempt: int = 1) -> MeasurementSpec:
 # -- the accepted path ---------------------------------------------------------------------------------------------
 
 
-def test_a_signed_result_is_verified_archived_and_landed(rig, tmp_path) -> None:
-    r = rig()
+def test_a_signed_result_is_verified_archived_and_landed(tmp_path, r) -> None:
     call, outcome = _run(r, tmp_path, fake_throughput=4321.5, fake_completed=77)
     assert outcome.returncode == 0
     assert outcome.failure_class is None and outcome.failure_reason is None
@@ -100,16 +113,14 @@ def test_a_signed_result_is_verified_archived_and_landed(rig, tmp_path) -> None:
     assert r.provider.find({}, role="measurement") == [], "the sandbox is closed after the result is read"
 
 
-def test_the_journal_records_the_sandbox_before_the_sheet_and_the_end_after(rig, tmp_path) -> None:
-    r = rig()
+def test_the_journal_records_the_sandbox_before_the_sheet_and_the_end_after(tmp_path, r) -> None:
     _run(r, tmp_path)
     states = [(x.state, x.attempt) for x in r.backend.journal.records()]
     assert states == [(STATE_SUBMITTED, 1), (STATE_SENT, 1), (STATE_FINISHED, 1)]
     assert r.backend.journal.records()[0].sandbox_id.startswith("lsb-")
 
 
-def test_the_journal_line_of_a_landing_says_how_long_each_of_its_steps_took(rig, tmp_path, monkeypatch) -> None:
-    r = rig()
+def test_the_journal_line_of_a_landing_says_how_long_each_of_its_steps_took(tmp_path, monkeypatch, r) -> None:
     put = r.archive.put_bundle
 
     def slow_put(*args):
@@ -124,30 +135,26 @@ def test_the_journal_line_of_a_landing_says_how_long_each_of_its_steps_took(rig,
     assert landing["archived"] >= 0.3 > max(landing[step] for step in landing if step != "archived")
 
 
-def test_rounds_come_from_the_runners_rounds_file_when_it_lists_one(rig, tmp_path) -> None:
-    r = rig()
+def test_rounds_come_from_the_runners_rounds_file_when_it_lists_one(tmp_path, r) -> None:
     _, outcome = _run(r, tmp_path, fake_rounds="true")
     assert [(x.point, x.phase, x.returncode) for x in outcome.rounds] == [(0, "measure", 0)]
     assert outcome.rounds[0].output_dir.name == REPORT_DIR
 
 
-def test_without_a_rounds_file_a_report_in_the_warmup_directory_is_not_a_measuring_round(rig, tmp_path) -> None:
-    r = rig()
+def test_without_a_rounds_file_a_report_in_the_warmup_directory_is_not_a_measuring_round(tmp_path, r) -> None:
     _, outcome = _run(r, tmp_path, fake_warmup="true")
     assert [(x.phase, x.output_dir.name) for x in outcome.rounds] == [("measure", REPORT_DIR)]
     assert "warmup_round" not in outcome.rounds[0].output_dir.parts
 
 
-def test_the_runner_reports_progress_and_on_output_is_called(rig, tmp_path) -> None:
-    r = rig()
+def test_the_runner_reports_progress_and_on_output_is_called(tmp_path, r) -> None:
     heard: list[int] = []
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_delay=0.3), on_output=lambda: heard.append(1))
     assert r.backend.run_test(call).returncode == 0
     assert heard, "the runner's progress file reached the silence detector"
 
 
-def test_a_running_tests_live_output_is_what_its_runner_reports_and_ends_with_the_test(rig, tmp_path) -> None:
-    r = rig()
+def test_a_running_tests_live_output_is_what_its_runner_reports_and_ends_with_the_test(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang", fake_log_line="decode batch 8"))
     assert r.backend.live_output("req-1") is None, "a test that is not running has none"
     result: list = []
@@ -167,8 +174,7 @@ def test_a_running_tests_live_output_is_what_its_runner_reports_and_ends_with_th
     assert r.backend.live_output("req-1") is None, "what a test said is not kept after it ended"
 
 
-def test_a_runner_that_reports_no_log_leaves_the_live_output_empty(rig, tmp_path) -> None:
-    r = rig()
+def test_a_runner_that_reports_no_log_leaves_the_live_output_empty(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang"))
     heard: list[int] = []
     call = replace(call, on_output=lambda: heard.append(1))
@@ -186,53 +192,23 @@ def test_a_runner_that_reports_no_log_leaves_the_live_output_empty(rig, tmp_path
         worker.join(30)
 
 
-def test_events_announce_start_and_finish(rig, tmp_path) -> None:
-    r = rig()
-    seen: list[tuple[str, dict]] = []
-
-    class Sink:
-        def emit(self, type, data):
-            seen.append((type, dict(data)))
-
-    backend = r.another_backend()
-    backend._events = Sink()
-    backend.run_test(make_call(tmp_path))
-    kinds = [kind for kind, _ in seen]
-    assert kinds == ["hyperloom.measurement_started", "hyperloom.measurement_finished"]
-    assert seen[1][1]["accepted"] is True and seen[0][1]["request_id"] == "req-1"
-
-
-def test_a_result_dir_outside_the_output_dir_is_copied_back_to_its_place(rig, tmp_path) -> None:
-    r = rig()
-    external = tmp_path / "elsewhere" / "results"
-    call = make_call(tmp_path, result_dir=str(external))
-    spec_name = "result_dir_results"
-    outcome = r.backend.run_test(call)
-    assert outcome.returncode == 0
-    assert _spec_of(r, "req-1").outputs.result_dir == spec_name
-    assert not external.exists(), "the fake runner wrote no files below the result dir, so nothing to copy"
-
-
 # -- failures the runner reports ----------------------------------------------------------------------------------
 
 
-def test_a_failed_test_keeps_the_runners_classification(rig, tmp_path) -> None:
-    r = rig()
+def test_a_failed_test_keeps_the_runners_classification(tmp_path, r) -> None:
     _, outcome = _run(r, tmp_path, fake_mode="fail_test")
     assert outcome.returncode == 1
     assert (outcome.failure_class.value, outcome.failure_reason) == ("candidate", "import_error")
     assert r.backend.journal.latest("req-1").extra["verified"] is True, "a failing test is still a verified result"
 
 
-def test_an_unclear_failure_is_passed_on_as_unclear(rig, tmp_path) -> None:
-    r = rig()
+def test_an_unclear_failure_is_passed_on_as_unclear(tmp_path, r) -> None:
     _, outcome = _run(r, tmp_path, fake_mode="fail_unknown")
     assert outcome.returncode == 1
     assert (outcome.failure_class.value, outcome.failure_reason) == ("unclear", "no_known_signature")
 
 
-def test_a_runner_that_reports_a_timeout_raises_after_the_files_landed(rig, tmp_path) -> None:
-    r = rig()
+def test_a_runner_that_reports_a_timeout_raises_after_the_files_landed(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="timed_out"))
     with pytest.raises(subprocess.TimeoutExpired):
         r.backend.run_test(call)
@@ -240,8 +216,7 @@ def test_a_runner_that_reports_a_timeout_raises_after_the_files_landed(rig, tmp_
     assert r.backend.journal.latest("req-1").state == STATE_FINISHED
 
 
-def test_a_rejected_sheet_is_not_a_candidate_failure(rig, tmp_path) -> None:
-    r = rig()
+def test_a_rejected_sheet_is_not_a_candidate_failure(tmp_path, r) -> None:
     call, outcome = _run(r, tmp_path, fake_mode="spec_rejected")
     assert outcome.returncode == HOSTED_SPEC_REJECTED_RC
     assert outcome.failure_class is None
@@ -250,8 +225,7 @@ def test_a_rejected_sheet_is_not_a_candidate_failure(rig, tmp_path) -> None:
     assert (call.output_dir / "hosted-server.log").read_bytes() == b"partial log\n", "the runner's log is kept"
 
 
-def test_a_node_fault_is_an_infrastructure_failure(rig, tmp_path) -> None:
-    r = rig()
+def test_a_node_fault_is_an_infrastructure_failure(tmp_path, r) -> None:
     _, outcome = _run(r, tmp_path, fake_mode="node_fault")
     assert outcome.returncode == HOSTED_INFRA_FAILURE_RC
     assert (outcome.failure_class.value, outcome.failure_reason) == ("infra", "node_fault")
@@ -271,13 +245,12 @@ def test_a_node_fault_is_an_infrastructure_failure(rig, tmp_path) -> None:
         ("other_spec", "spec_fingerprint_mismatch"),
     ],
 )
-def test_a_result_that_does_not_verify_is_rejected_and_lands_nowhere(rig, tmp_path, mode, reject) -> None:
-    r = rig()
+def test_a_result_that_does_not_verify_is_rejected_and_lands_nowhere(tmp_path, mode, reject, r) -> None:
     call, outcome = _run(r, tmp_path, fake_mode=mode)
     assert outcome.returncode == HOSTED_RESULT_REJECTED_RC
     assert outcome.failure_class is None and outcome.failure_reason == "result_rejected"
     assert f"({reject})" in outcome.stderr, outcome.stderr
-    assert not call.output_dir.exists() or not any(call.output_dir.iterdir()), "nothing was written to the output dir"
+    assert _landed(call.output_dir) == [], "no result file was written to the output dir"
     assert not (tmp_path / "archive").exists() or not any((tmp_path / "archive").iterdir()), "nothing was archived"
     record = r.backend.journal.latest("req-1")
     assert record.extra["verdict"] == "result_rejected" and record.extra["reject"] == reject
@@ -285,34 +258,218 @@ def test_a_result_that_does_not_verify_is_rejected_and_lands_nowhere(rig, tmp_pa
     assert r.provider.find({}, role="measurement") == []
 
 
-def test_a_failed_round_under_an_outcome_that_says_success_is_rejected_before_anything_is_kept(rig, tmp_path) -> None:
-    r = rig()
+def test_a_failed_round_under_an_outcome_that_says_success_is_rejected_before_anything_is_kept(tmp_path, r) -> None:
     call, outcome = _run(r, tmp_path, fake_accuracy=0.95, fake_accuracy_returncode=1)
     assert outcome.returncode == HOSTED_RESULT_REJECTED_RC
     assert "(manifest_invalid)" in outcome.stderr, outcome.stderr
-    assert not call.output_dir.exists() or not any(call.output_dir.iterdir()), "nothing was written to the output dir"
+    assert _landed(call.output_dir) == [], "no result file was written to the output dir"
     assert not (tmp_path / "archive").exists() or not any((tmp_path / "archive").iterdir()), "nothing was archived"
 
 
-def test_nothing_is_downloaded_from_a_manifest_whose_signature_fails(rig, tmp_path) -> None:
-    r = rig()
+def test_nothing_is_downloaded_from_a_manifest_whose_signature_fails(tmp_path, r) -> None:
     copied: list[str] = []
     real_create = r.provider.create
 
     def spying_create(*args, **kwargs):
         sandbox = real_create(*args, **kwargs)
         original = sandbox.copy_out
-        sandbox.copy_out = lambda path, dest: (copied.append(path), original(path, dest))[1]
+
+        def copy_out(path: str, dest: Path) -> int:
+            if not _saved_log(dest):
+                copied.append(path)
+            return original(path, dest)
+
+        sandbox.copy_out = copy_out
         return sandbox
 
     r.provider.create = spying_create
     _, outcome = _run(r, tmp_path, fake_mode="wrong_key")
     assert outcome.returncode == HOSTED_RESULT_REJECTED_RC
-    assert copied == [], "the file list of an unsigned manifest is never used to fetch files"
+    assert copied == [], "the file list of an unsigned manifest is never used to fetch files (only its logs are kept)"
 
 
-def test_a_file_the_manifest_does_not_list_is_never_fetched_or_landed(rig, tmp_path) -> None:
-    r = rig()
+def _saved_log(dest: Path) -> bool:
+    """Whether a copy is one of the runner logs a failed attempt keeps, not a file of the result being read."""
+    return any(part.startswith(PREFIX) for part in dest.parts)
+
+
+def _copying(rig_: Rig, short_copies: int) -> list[tuple[str, int]]:
+    """Make the sandboxes the rig creates copy the report short its first ``short_copies`` times, the way a transfer
+    that ends early without an error does; every copy is listed as (path, bytes received)."""
+    copied: list[tuple[str, int]] = []
+    real_create = rig_.provider.create
+
+    def create(*args, **kwargs):
+        sandbox = real_create(*args, **kwargs)
+        original = sandbox.copy_out
+
+        def copy_out(path: str, dest: Path) -> int:
+            received = original(path, dest)
+            if _saved_log(dest):
+                return received
+            if path.endswith(REPORT_PATH) and sum(p == path for p, _ in copied) < short_copies:
+                received -= 3
+                dest.write_bytes(dest.read_bytes()[:received])
+            copied.append((path, received))
+            return received
+
+        sandbox.copy_out = copy_out
+        return sandbox
+
+    rig_.provider.create = create
+    return copied
+
+
+def _report_copies(copied: list[tuple[str, int]]) -> list[int]:
+    return [received for path, received in copied if path.endswith(REPORT_PATH)]
+
+
+def test_a_file_whose_copy_comes_back_short_is_copied_again_and_the_result_lands(tmp_path, caplog, r, waits) -> None:
+    copied = _copying(r, short_copies=1)
+    with caplog.at_level(logging.WARNING, logger="hyperloom.measure.hosted_copy"):
+        call, outcome = _run(r, tmp_path, fake_throughput=4321.5)
+    assert outcome.returncode == 0, outcome.stderr
+    short, whole = _report_copies(copied)
+    assert short == whole - 3
+    assert json.loads((call.output_dir / REPORT_PATH).read_text())["fixed"]["output_throughput"] == 4321.5
+    said = [x.getMessage() for x in caplog.records if REPORT_PATH in x.getMessage()]
+    assert len(said) == 1 and said[0].startswith(
+        f"{REPORT_PATH}: copy 1 received {short} bytes, the manifest lists {whole}"
+    )
+    assert said[0].endswith("(it came back short); copying it again in 2 s")
+    assert waits == [hosted_copy.BACKOFF_FIRST_SEC]
+    assert r.backend.journal.latest("req-1").extra["verified"] is True
+
+
+def test_a_file_whose_every_copy_comes_back_short_is_an_incomplete_download_with_its_logs_kept(tmp_path, r) -> None:
+    copies = hosted_copy.RECOPIES + 1
+    copied = _copying(r, short_copies=copies)
+    call, outcome = _run(r, tmp_path)
+    assert outcome.returncode == HOSTED_INFRA_FAILURE_RC, outcome.stderr
+    assert (outcome.failure_class.value, outcome.failure_reason) == ("infra", RESULT_DOWNLOAD_INCOMPLETE)
+    received = _report_copies(copied)
+    assert len(received) == copies and len(set(received)) == 1, "the first copy and every re-copy, then it gives up"
+    detail = f"{REPORT_PATH}: {received[0]} bytes received, the manifest lists {received[0] + 3} ({copies} copies in"
+    assert outcome.stderr.startswith(f"{RESULT_DOWNLOAD_INCOMPLETE}: {detail}"), outcome.stderr
+    assert outcome.stderr.endswith("the last: it came back short)"), outcome.stderr
+    assert outcome.sandbox.node_name is None, "no node is named, so none is held to blame"
+    record = r.backend.journal.latest("req-1")
+    assert record.extra["verdict"] == RESULT_DOWNLOAD_INCOMPLETE and outcome.stderr.endswith(record.extra["detail"])
+    assert "verified" not in record.extra, "verification never ran on an incomplete download"
+    assert _landed(call.output_dir) == [], "nothing of the result lands"
+    assert not (tmp_path / "archive").exists() or not any((tmp_path / "archive").iterdir()), "nothing was archived"
+    assert (call.output_dir / "hosted-server.log").read_bytes() == b"server up\nserver down\n", "the logs are kept"
+    assert (call.output_dir / INDEX_FILE).is_file()
+    assert r.provider.find({}, role="measurement") == []
+
+
+def test_a_whole_copy_that_does_not_hash_to_the_manifest_stays_a_final_refusal(tmp_path, r) -> None:
+    copied: list[str] = []
+    real_create = r.provider.create
+
+    def create(*args, **kwargs):
+        sandbox = real_create(*args, **kwargs)
+        original = sandbox.copy_out
+
+        def copy_out(path: str, dest: Path) -> int:
+            received = original(path, dest)
+            if path.endswith(REPORT_PATH) and not _saved_log(dest):
+                copied.append(path)
+                data = dest.read_bytes()
+                dest.write_bytes(bytes([data[0] ^ 1]) + data[1:])  # the listed size, other bytes
+            return received
+
+        sandbox.copy_out = copy_out
+        return sandbox
+
+    r.provider.create = create
+    call, outcome = _run(r, tmp_path)
+    assert outcome.returncode == HOSTED_RESULT_REJECTED_RC
+    assert outcome.failure_class is None and outcome.failure_reason == "result_rejected"
+    assert "(file_hash_mismatch)" in outcome.stderr, outcome.stderr
+    assert len(copied) == 1, "a copy of the listed size is not copied again"
+    assert r.backend.journal.latest("req-1").extra["reject"] == "file_hash_mismatch"
+    assert _landed(call.output_dir) == []
+
+
+def test_a_refusal_stays_a_refusal_when_the_logs_cannot_be_saved(tmp_path, r) -> None:
+    real_create = r.provider.create
+
+    def create(*args, **kwargs):
+        sandbox = real_create(*args, **kwargs)
+
+        def gone(path: str):
+            raise SandboxGone("the sandbox ended")
+
+        sandbox.list_entries = gone
+        return sandbox
+
+    r.provider.create = create
+    _, outcome = _run(r, tmp_path, fake_mode="tamper")
+    assert outcome.returncode == HOSTED_RESULT_REJECTED_RC
+    assert "(file_hash_mismatch)" in outcome.stderr, outcome.stderr
+    assert r.backend.journal.latest("req-1").extra["reject"] == "file_hash_mismatch"
+
+
+def test_a_file_whose_copy_comes_back_whole_is_copied_once(tmp_path, r) -> None:
+    copied = _copying(r, short_copies=0)
+    _, outcome = _run(r, tmp_path)
+    assert outcome.returncode == 0, outcome.stderr
+    paths = [path for path, _ in copied]
+    assert len(_report_copies(copied)) == 1
+    assert len(paths) == len(set(paths)), "no file is copied twice"
+
+
+LIFETIME, COPY = "lifetime", "copy"
+
+
+def _spying_lifetime(rig_: Rig, refuse: bool = False) -> list[tuple[str, object]]:
+    """Make the sandboxes the rig creates list their lifetime extensions and result copies, in order; ``refuse``: every
+    extension raises, the way a control plane that cannot be reached does."""
+    events: list[tuple[str, object]] = []
+    real_create = rig_.provider.create
+
+    def create(*args, **kwargs):
+        sandbox = real_create(*args, **kwargs)
+        copy_out, set_timeout = sandbox.copy_out, sandbox.set_timeout
+
+        def spying_copy_out(path: str, dest: Path) -> int:
+            if not _saved_log(dest):
+                events.append((COPY, path))
+            return copy_out(path, dest)
+
+        def spying_set_timeout(timeout_sec: int) -> None:
+            events.append((LIFETIME, timeout_sec))
+            if refuse:
+                raise SandboxUnavailable("the control plane did not answer")
+            set_timeout(timeout_sec)
+
+        sandbox.copy_out, sandbox.set_timeout = spying_copy_out, spying_set_timeout
+        return sandbox
+
+    rig_.provider.create = create
+    return events
+
+
+def test_the_sandbox_lifetime_covers_the_download_before_any_file_is_copied(tmp_path, r) -> None:
+    events = _spying_lifetime(r)
+    call, outcome = _run(r, tmp_path)
+    assert outcome.returncode == 0, outcome.stderr
+    assert events[0][0] == LIFETIME and [kind for kind, _ in events[1:]] == [COPY] * (len(events) - 1)
+    assert events[0][1] >= hosted_copy.DOWNLOAD_BUDGET_SEC + DEFAULT_TIMEOUT_SLACK_SEC
+    assert events[0][1] >= call.timeout_sec, "a sandbox that may still have its test's time left is not shortened"
+
+
+def test_a_lifetime_that_cannot_be_extended_does_not_stop_the_download(tmp_path, caplog, r) -> None:
+    events = _spying_lifetime(r, refuse=True)
+    with caplog.at_level(logging.WARNING, logger="hyperloom.measure.hosted"):
+        _, outcome = _run(r, tmp_path)
+    assert outcome.returncode == 0, outcome.stderr
+    assert events[0][0] == LIFETIME and len(events) > 1
+    assert any("lifetime was not extended" in x.getMessage() for x in caplog.records)
+
+
+def test_a_file_the_manifest_does_not_list_is_never_fetched_or_landed(tmp_path, r) -> None:
     call, outcome = _run(r, tmp_path, fake_mode="extra_file")
     assert outcome.returncode == 0
     assert not (call.output_dir / "extra.txt").exists()
@@ -332,9 +489,8 @@ def test_listed_sizes_adding_up_to_more_digits_than_str_converts_are_too_large_n
     assert raised.value.reason is RejectReason.TOO_LARGE
 
 
-def test_a_signed_manifest_for_other_sheet_bytes_is_rejected(rig, tmp_path, monkeypatch) -> None:
+def test_a_signed_manifest_for_other_sheet_bytes_is_rejected(tmp_path, monkeypatch, r) -> None:
     """The fingerprint matches (the version salt is not part of the content), but the sheet bytes differ."""
-    r = rig()
     import hyperloom.measure.hosted as hosted
 
     monkeypatch.setattr(hosted, "spec_sha256", lambda raw: "0" * 64)
@@ -343,15 +499,7 @@ def test_a_signed_manifest_for_other_sheet_bytes_is_rejected(rig, tmp_path, monk
     assert "(spec_hash_mismatch)" in outcome.stderr
 
 
-def test_a_pinned_runner_version_that_the_runner_does_not_have_is_rejected(rig, tmp_path) -> None:
-    r = rig(runner_version="pinned-9")
-    _, outcome = _run(r, tmp_path)
-    assert outcome.returncode == HOSTED_RESULT_REJECTED_RC
-    assert "(spec_fingerprint_mismatch)" in outcome.stderr
-
-
-def test_a_missing_manifest_is_a_read_failure_not_an_accepted_result(rig, tmp_path) -> None:
-    r = rig()
+def test_a_missing_manifest_is_a_read_failure_not_an_accepted_result(tmp_path, r) -> None:
     call, outcome = _run(r, tmp_path, fake_mode="no_manifest")
     assert outcome.returncode == HOSTED_INFRA_FAILURE_RC
     assert (outcome.failure_class.value, outcome.failure_reason) == ("infra", "result_read_failed")
@@ -381,16 +529,10 @@ def test_no_signing_key_means_no_measurement(rig, tmp_path) -> None:
     assert r.provider.find({}, role="measurement") == [], "and the sandbox was closed"
 
 
-def test_allow_unsigned_is_refused(rig, tmp_path) -> None:
-    with pytest.raises(ValueError, match="allow_unsigned is not supported"):
-        make_rig(tmp_path, allow_unsigned=True)
-
-
 # -- what stops a test --------------------------------------------------------------------------------------------
 
 
-def test_a_test_that_runs_past_its_timeout_raises_and_closes_the_sandbox(rig, tmp_path) -> None:
-    r = rig()
+def test_a_test_that_runs_past_its_timeout_raises_and_closes_the_sandbox(tmp_path, r) -> None:
     call = make_call(tmp_path, timeout_sec=1, point=point_yaml(tmp_path, fake_mode="hang"))
     with pytest.raises(subprocess.TimeoutExpired):
         r.backend.run_test(call)
@@ -398,18 +540,44 @@ def test_a_test_that_runs_past_its_timeout_raises_and_closes_the_sandbox(rig, tm
     assert r.backend.journal.latest("req-1").extra["verdict"] == "timeout"
 
 
-def test_a_stopping_run_closes_the_sandbox_and_returns_the_stop_code(rig, tmp_path) -> None:
-    flag = threading.Event()
-    r = rig(should_stop=flag.is_set)
-    call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang"))
-    threading.Timer(0.5, flag.set).start()
-    outcome = r.backend.run_test(call)
-    assert outcome.returncode == STOPPED_RETURNCODE and outcome.failure_class is None
-    assert r.provider.find({}, role="measurement") == []
+#: How far the test's clock jumps once the runner has written its round tree: past the call's 60 s cap.
+_PAST_THE_CAP_SEC = 120.0
 
 
-def test_a_sandbox_that_vanishes_is_a_lost_runner(rig, tmp_path) -> None:
-    r = rig()
+def test_a_test_the_host_ends_keeps_its_rounds_nested_logs_and_the_last_progress_it_read(rig, tmp_path) -> None:
+    backends: list[HostedMeasurementBackend] = []
+
+    def clock() -> float:
+        """The host's cap fires only once the application has read the runner's ``running`` phase, which the runner
+        writes after its round tree: the cap never races the runner's start on a slow host."""
+        seen = backends[0]._seen.get("req-1") if backends else None
+        running = seen is not None and seen[1].get("phase") == "running"
+        return time.time() + (_PAST_THE_CAP_SEC if running else 0.0)
+
+    r = rig(clock=clock, pre_ready_silence_sec=10 * _PAST_THE_CAP_SEC)
+    backends.append(r.backend)
+    point = point_yaml(tmp_path, fake_mode="hang", fake_round_tree="true")
+    call = make_call(tmp_path, timeout_sec=60, point=point)
+    with pytest.raises(subprocess.TimeoutExpired):
+        r.backend.run_test(call)
+    saved = call.output_dir / f"hosted-{ROUND_DIR}"
+    for relative, data in ROUND_TREE.items():
+        kept = saved / relative
+        if relative.startswith("torch_trace/"):
+            assert not kept.exists(), "a profiler trace is not a log"
+        else:
+            assert kept.read_bytes() == data, relative
+    assert not (saved / ROUND_LINK).exists(), "a link out of the sandbox is never followed"
+    index = json.loads((call.output_dir / "hosted-saved-files.json").read_text())
+    assert {"path": f"{ROUND_DIR}/{ROUND_LINK}", "reason": "a link, not followed"} in index["skipped"]
+    seen = json.loads((call.output_dir / "hosted-progress.json").read_text())
+    progress = seen["progress"]
+    assert progress["phase"] == "running" and progress["server_ready"] is False
+    assert progress["last_line"] == "Finished streaming dequant fp8 wo_a" and progress["last_log_age_sec"] >= 0
+    assert seen["read_sec_ago"] >= 0
+
+
+def test_a_sandbox_that_vanishes_is_a_lost_runner(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang"))
     result: list = []
     worker = threading.Thread(target=lambda: result.append(r.backend.run_test(call)))
@@ -509,8 +677,7 @@ def test_a_runner_the_platform_never_ran_within_the_start_timeout_is_unavailable
     assert r.backend._pool.active == 0
 
 
-def test_a_card_count_without_a_runner_template_is_a_refused_sheet(rig, tmp_path) -> None:
-    r = rig()
+def test_a_card_count_without_a_runner_template_is_a_refused_sheet(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, tp=3))
     outcome = r.backend.run_test(call)
     assert outcome.returncode == HOSTED_SPEC_REJECTED_RC and outcome.failure_reason == "no_runner_template"
@@ -520,25 +687,20 @@ def test_a_card_count_without_a_runner_template_is_a_refused_sheet(rig, tmp_path
 # -- resume ---------------------------------------------------------------------------------------------------------
 
 
-class _Crash(BaseException):
-    """What a killed application process looks like to the code under test: it unwinds without cleaning up."""
-
-
 def _crash_mid_wait(rig_: Rig, call):
     backend = rig_.another_backend()
     backend._pool.release = lambda runner: None  # a dead process closes nothing
 
     def die(attempt):
-        raise _Crash
+        raise Crash
 
     backend._wait = die
-    with pytest.raises(_Crash):
+    with pytest.raises(Crash):
         backend.run_test(call)
     return backend
 
 
-def test_a_restarted_application_reattaches_instead_of_measuring_twice(rig, tmp_path) -> None:
-    r = rig()
+def test_a_restarted_application_reattaches_instead_of_measuring_twice(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_delay=0.5, fake_throughput=1234.0))
     _crash_mid_wait(r, call)
     submitted = r.backend.journal.latest("req-1")
@@ -555,28 +717,35 @@ def test_a_restarted_application_reattaches_instead_of_measuring_twice(rig, tmp_
     assert json.loads(report.read_text())["fixed"]["output_throughput"] == 1234.0
 
 
-@pytest.mark.parametrize("when", ["before it runs", "while it measures"])
-def test_a_restarted_application_that_withdraws_the_test_a_dead_one_left_ends_its_sandbox(rig, tmp_path, when) -> None:
+def test_a_restart_closes_the_runs_sandboxes_that_no_unfinished_attempt_names(tmp_path, r) -> None:
+    """A dead process left a sandbox it never journalled: the next start closes it, and leaves the one an unfinished
+    attempt (``sent``) names for its test to re-attach."""
+    call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang"))
+    _crash_mid_wait(r, call)
+    unfinished = r.backend.journal.latest("req-1").sandbox_id
+    stray = r.provider.create("runner-1", role="measurement", timeout_sec=600, metadata={"hyperloom.run-id": "run-1"})
+    assert r.another_backend().end_leftovers() == [stray.sandbox_id]
+    assert [info.sandbox_id for info in r.provider.find({}, role="measurement")] == [unfinished]
+
+
+def test_a_restarted_application_that_withdraws_the_test_a_dead_one_left_ends_its_sandbox(tmp_path, r) -> None:
     """A session taken up again after its process died withdraws the tests it left: the sandbox still measuring is
-    closed and gives its slot back, whether the withdrawal reaches the test before or after it re-attached."""
-    r = rig()
+    closed and gives its slot back when the withdrawal reaches the test after it re-attached (before it, in
+    ``test_hosted_withdraw``)."""
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang"))
     _crash_mid_wait(r, call)
     left = r.backend.journal.latest("req-1")
     assert left.sandbox_id in {info.sandbox_id for info in r.provider.find({}, role="measurement")}
     backend = r.another_backend()
     result: list = []
-    if when == "before it runs":
-        backend.withdraw("req-1")
     worker = threading.Thread(target=lambda: result.append(backend.run_test(call)))
     worker.start()
     try:
-        if when == "while it measures":
-            deadline = time.monotonic() + 20
-            while backend.pool.active == 0 and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert backend.pool.active == 1, "the restarted application re-attached to the sandbox"
-            backend.withdraw("req-1")
+        deadline = time.monotonic() + 20
+        while backend.pool.active == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert backend.pool.active == 1, "the restarted application re-attached to the sandbox"
+        backend.withdraw("req-1")
     finally:
         worker.join(30)
     assert not worker.is_alive() and result[0].returncode == STOPPED_RETURNCODE
@@ -584,9 +753,8 @@ def test_a_restarted_application_that_withdraws_the_test_a_dead_one_left_ends_it
     assert backend.pool.active == 0
 
 
-def test_a_restart_that_finds_no_slot_for_its_sandbox_ends_the_attempt_with_the_reason(rig, tmp_path) -> None:
+def test_a_restart_that_finds_no_slot_for_its_sandbox_ends_the_attempt_with_the_reason(tmp_path, r) -> None:
     """The re-attach waits for a slot no longer than the test's timeout; the sandbox it could not hold is closed."""
-    r = rig()
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_mode="hang"), timeout_sec=1)
     _crash_mid_wait(r, call)
     submitted = r.backend.journal.latest("req-1")
@@ -605,18 +773,17 @@ def test_a_restart_that_finds_no_slot_for_its_sandbox_ends_the_attempt_with_the_
     assert submitted.sandbox_id not in running and other.sandbox_id in running
 
 
-def test_a_restart_before_the_sheet_was_sent_sends_it_to_the_sandbox_that_waits(rig, tmp_path) -> None:
+def test_a_restart_before_the_sheet_was_sent_sends_it_to_the_sandbox_that_waits(tmp_path, r) -> None:
     """The application died after journalling the sandbox and before ``READY`` was written: nothing would ever start."""
-    r = rig()
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_throughput=777.0))
     dying = r.another_backend()
     dying._pool.release = lambda runner: None
 
     def die(handle, spec):
-        raise _Crash
+        raise Crash
 
     dying._upload_blobs = die
-    with pytest.raises(_Crash):
+    with pytest.raises(Crash):
         dying.run_test(call)
     assert r.backend.journal.latest("req-1").state == STATE_SUBMITTED
     created: list[str] = []
@@ -629,8 +796,7 @@ def test_a_restart_before_the_sheet_was_sent_sends_it_to_the_sandbox_that_waits(
     assert json.loads(report.read_text())["fixed"]["output_throughput"] == 777.0
 
 
-def test_a_restart_after_the_sandbox_is_gone_measures_again_as_the_next_attempt(rig, tmp_path) -> None:
-    r = rig()
+def test_a_restart_after_the_sandbox_is_gone_measures_again_as_the_next_attempt(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_delay=0.2))
     _crash_mid_wait(r, call)
     first = r.backend.journal.latest("req-1")
@@ -651,8 +817,7 @@ def test_a_restart_after_the_sandbox_is_gone_measures_again_as_the_next_attempt(
     assert r.backend.journal.latest("req-1").sandbox_id == resumed.sandbox.sandbox_id
 
 
-def test_a_second_call_for_a_finished_request_is_the_next_attempt(rig, tmp_path) -> None:
-    r = rig()
+def test_a_second_call_for_a_finished_request_is_the_next_attempt(tmp_path, r) -> None:
     _run(r, tmp_path, "again", fake_mode="node_fault")
     call = make_call(tmp_path, "again", point=point_yaml(tmp_path, "again2.yaml"))
     assert r.backend.run_test(call).returncode == 0
@@ -660,18 +825,17 @@ def test_a_second_call_for_a_finished_request_is_the_next_attempt(rig, tmp_path)
     assert keys == [1, 2], "the tool layer's infrastructure retry is a new sandbox with the next idempotency key"
 
 
-def test_a_resumed_landing_that_already_happened_is_not_a_conflict(rig, tmp_path) -> None:
-    r = rig()
+def test_a_resumed_landing_that_already_happened_is_not_a_conflict(tmp_path, r) -> None:
     call = make_call(tmp_path, point=point_yaml(tmp_path, fake_delay=0.3))
     crashed = r.another_backend()
     crashed._pool.release = lambda runner: None
     real_decided = crashed._decided
 
     def die_after_landing(*args):
-        raise _Crash
+        raise Crash
 
     crashed._decided = die_after_landing
-    with pytest.raises(_Crash):
+    with pytest.raises(Crash):
         crashed.run_test(call)
     assert (call.output_dir / "server.log").exists(), "the files landed before the crash"
     assert real_decided is not None
@@ -683,16 +847,18 @@ def test_a_resumed_landing_that_already_happened_is_not_a_conflict(rig, tmp_path
 
 
 def test_the_sheet_carries_only_whitelisted_variables_and_never_a_credential(rig, tmp_path) -> None:
-    environ = {"HF_TOKEN": "secret", "HYPERLOOM_AGENTX": "1", "PATH": "/x", "INFERENCE_OPTIMIZER_SERVER_ARGS": "--a"}
+    environ = {
+        "HF_TOKEN": "secret",
+        "HYPERLOOM_AGENTX": "1",
+        "PATH": "/x",
+        "INFERENCE_OPTIMIZER_SERVER_ARGS": "--a",
+        "INFERENCE_OPTIMIZER_EXTRA_ENV": '{"HF_TOKEN": "secret"}',
+    }
     r = rig(spec={"process_environ": environ, "platform_env": {"NCCL_IB_SL": "3", "MASTER_ADDR": "m", "HOME": "/h"}})
     call = make_call(tmp_path, env_overrides={"AITER_LOG_LEVEL": "WARNING"}, unset_envs=("FOO",))
     assert r.backend.run_test(call).returncode == 0
     spec = _spec_of(r, "req-1")
-    assert dict(spec.process_env) == {
-        "HYPERLOOM_AGENTX": "1",
-        "INFERENCE_OPTIMIZER_SERVER_ARGS": "--a",
-        "AITER_LOG_LEVEL": "WARNING",
-    }
+    assert dict(spec.process_env) == {"HYPERLOOM_AGENTX": "1", "AITER_LOG_LEVEL": "WARNING"}
     assert dict(spec.platform_env) == {"NCCL_IB_SL": "3"}
     assert spec.unset_envs == ("FOO",)
     assert "secret" not in r.backend.journal.load_spec("req-1", 1).decode()
@@ -711,52 +877,20 @@ def test_the_sheet_carries_the_pods_rccl_channel_count_but_not_its_interface_nam
 
 
 @pytest.mark.parametrize("name", ["HF_TOKEN", "GITHUBTOKEN", "HF_AUTH"])
-def test_an_env_override_the_old_flow_refuses_refuses_the_sheet(rig, tmp_path, name) -> None:
-    r = rig()
+def test_an_env_override_the_old_flow_refuses_refuses_the_sheet(tmp_path, name, r) -> None:
     outcome = r.backend.run_test(make_call(tmp_path, env_overrides={name: "x"}))
     assert outcome.returncode == HOSTED_SPEC_REJECTED_RC and outcome.failure_reason == "env_override_refused"
     assert r.backend.journal.records() == []
 
 
-def test_shared_storage_files_become_attachments_with_placeholders(rig, tmp_path) -> None:
-    shared = tmp_path / "shared"
-    (shared / "overlay").mkdir(parents=True)
-    (shared / "overlay" / "tuned.csv").write_text("m,n,k\n1,2,3\n")
-    (shared / "table.csv").write_text("a,b\n")
-    model = shared / "model"
-    model.mkdir()
-    r = rig(spec={"shared_roots": (shared,), "model_dir": model})
-    point = tmp_path / "p.yaml"
-    point.write_text(
-        "benchmark:\n  model: {model}\n  envs:\n    TP: '1'\n    RUN_EVAL: 'false'\n"
-        "    AITER_CONFIG_GEMM: {table}\n    PYTHONPATH: {overlay}:/usr/lib\n".format(
-            model=model, table=shared / "table.csv", overlay=shared / "overlay"
-        )
-    )
-    assert r.backend.run_test(make_call(tmp_path, point=point)).returncode == 0
-    spec = _spec_of(r, "req-1")
-    kinds = sorted(a.kind for a in spec.attachments)
-    assert kinds == ["dir", "file"]
-    by_kind = {a.kind: a for a in spec.attachments}
-    assert f"${{HL_ATTACH:{by_kind['file'].id}}}" in spec.config[0].yaml
-    assert f"${{HL_ATTACH:{by_kind['dir'].id}}}:/usr/lib" in spec.config[0].yaml
-    assert str(shared / "table.csv") not in spec.config[0].yaml and str(shared / "overlay") not in spec.config[0].yaml
-    assert f"model: {model}" in spec.config[0].yaml, "the model directory stays a path: it is mounted, not attached"
-    blob = by_kind["file"].blob.removeprefix("sha256:")
-    assert r.config.spec.blobs.get(blob) == b"a,b\n"
-    assert by_kind["file"].manifest_sha256 == blob
-
-
-def test_a_placeholder_nothing_provides_refuses_the_sheet(rig, tmp_path) -> None:
-    r = rig()
+def test_a_placeholder_nothing_provides_refuses_the_sheet(tmp_path, r) -> None:
     point = tmp_path / "p.yaml"
     point.write_text("benchmark:\n  envs:\n    TP: '1'\n    RUN_EVAL: 'false'\n    X: ${HL_ATTACH:k-missing}\n")
     outcome = r.backend.run_test(make_call(tmp_path, point=point))
     assert outcome.returncode == HOSTED_SPEC_REJECTED_RC and outcome.failure_reason == "placeholder_unknown"
 
 
-def test_a_sweep_arm_sends_every_point_in_order(rig, tmp_path) -> None:
-    r = rig()
+def test_a_sweep_arm_sends_every_point_in_order(tmp_path, r) -> None:
     points = []
     for level in (64, 32):
         path = tmp_path / f"conc{level}.yaml"
@@ -770,29 +904,20 @@ def test_a_sweep_arm_sends_every_point_in_order(rig, tmp_path) -> None:
     assert spec.procedure.prep == "conc_sweep"
 
 
-def test_points_that_differ_in_more_than_the_concurrency_refuse_the_sheet(rig, tmp_path) -> None:
-    r = rig()
+def test_points_that_differ_in_more_than_the_concurrency_refuse_the_sheet(tmp_path, r) -> None:
     points = (point_yaml(tmp_path, "a.yaml"), point_yaml(tmp_path, "b.yaml", marker="second"))
     outcome = r.backend.run_test(make_call(tmp_path, points=points, prep="conc_sweep"))
     assert outcome.returncode == HOSTED_SPEC_REJECTED_RC and outcome.failure_reason == "sheet_invalid"
     assert "differ in more than the concurrency" in outcome.stderr
 
 
-def test_a_call_without_a_point_is_refused(rig, tmp_path) -> None:
-    r = rig()
+def test_a_call_without_a_point_is_refused(tmp_path, r) -> None:
     outcome = r.backend.run_test(make_call(tmp_path, points=()))
     assert outcome.returncode == HOSTED_SPEC_REJECTED_RC and outcome.failure_reason == "no_points"
 
 
-def test_attachment_and_overlay_blobs_reach_the_sandbox_before_the_sheet(rig, tmp_path) -> None:
-    from hyperloom.measure.hosted_spec import SpecContext  # noqa: F401
-
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    (shared / "table.csv").write_text("a,b\n")
-    r = rig(spec={"shared_roots": (shared,)})
-    point = tmp_path / "p.yaml"
-    point.write_text(f"benchmark:\n  envs:\n    TP: '1'\n    RUN_EVAL: 'false'\n    CSV: {shared / 'table.csv'}\n")
+def test_attachment_and_overlay_blobs_reach_the_sandbox_before_the_sheet(tmp_path, r) -> None:
+    attachment = AttachmentRef("table", "file", r.config.spec.blobs.put(b"a,b\n"))
     writes: list[str] = []
     real_create = r.provider.create
 
@@ -803,21 +928,12 @@ def test_attachment_and_overlay_blobs_reach_the_sandbox_before_the_sheet(rig, tm
         return sandbox
 
     r.provider.create = spying_create
-    assert r.backend.run_test(make_call(tmp_path, point=point)).returncode == 0
-    attachment = _spec_of(r, "req-1").attachments[0]
-    sha = attachment.blob.removeprefix("sha256:")
+    assert r.backend.run_test(make_call(tmp_path, attachments=(attachment,))).returncode == 0
+    sha = _spec_of(r, "req-1").attachments[0].blob.removeprefix("sha256:")
     assert writes == [f"/in/blobs/{sha}", "/in/spec.json", "/in/READY"], "blobs, then the sheet, then the marker"
 
 
 # -- start checks ---------------------------------------------------------------------------------------------------
-
-
-def test_start_refuses_a_multi_node_activity_and_ray_execution(tmp_path, monkeypatch) -> None:
-    with pytest.raises(HostedStartError, match="single-node"):
-        make_rig(tmp_path, nodes=2)
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_RAY_EXEC", "1")
-    with pytest.raises(HostedStartError, match="RAY_EXEC"):
-        make_rig(tmp_path)
 
 
 def test_start_refuses_without_runner_templates(tmp_path) -> None:
@@ -835,8 +951,7 @@ def test_the_backend_is_not_usable_before_start(tmp_path) -> None:
     rig_.provider.close()
 
 
-def test_a_sandbox_gone_error_from_the_provider_surfaces_as_lost(rig, tmp_path) -> None:
-    r = rig()
+def test_a_sandbox_gone_error_from_the_provider_surfaces_as_lost(tmp_path, r) -> None:
     real = r.provider.create
 
     def create_then_end(*args, **kwargs):
@@ -850,29 +965,27 @@ def test_a_sandbox_gone_error_from_the_provider_surfaces_as_lost(rig, tmp_path) 
     assert isinstance(SandboxGone("x"), Exception)
 
 
-def test_the_scores_of_an_accuracy_round_reach_the_outcome_from_the_signed_rounds_file(rig, tmp_path) -> None:
-    r = rig()
-    _, outcome = _run(r, tmp_path, fake_accuracy="0.64")
+def test_the_scores_their_version_and_the_warnings_of_the_rounds_reach_the_outcome_from_the_signed_rounds_file(
+    tmp_path, r
+) -> None:
+    _, outcome = _run(
+        r,
+        tmp_path,
+        fake_accuracy="0.64",
+        fake_accuracy_version="lm_eval=0.4.13;gsm8k=3",
+        fake_warnings='["warmup_round_seed:1", "other", "warmup_round_seed:1"]',
+    )
     assert [x.phase for x in outcome.rounds] == ["measure", "accuracy"]
     assert outcome.rounds[0].accuracy == ()
-    assert outcome.rounds[1].accuracy == (AccuracyValue("gsm8k", "exact_match,flexible-extract", 0.64),)
-
-
-def test_the_version_of_a_score_reaches_the_outcome_from_the_signed_rounds_file(rig, tmp_path) -> None:
-    r = rig()
-    _, outcome = _run(r, tmp_path, fake_accuracy="0.64", fake_accuracy_version="lm_eval=0.4.13;gsm8k=3")
     assert outcome.rounds[1].accuracy == (
         AccuracyValue("gsm8k", "exact_match,flexible-extract", 0.64, "lm_eval=0.4.13;gsm8k=3"),
     )
+    assert [x.nonfatal_warnings for x in outcome.rounds] == [
+        ("warmup_round_seed:1", "other", "warmup_round_seed:1"),
+        (),
+    ]
 
 
-def test_an_accuracy_round_without_scores_reaches_the_outcome_without_scores(rig, tmp_path) -> None:
-    r = rig()
+def test_an_accuracy_round_without_scores_reaches_the_outcome_without_scores(tmp_path, r) -> None:
     _, outcome = _run(r, tmp_path, fake_accuracy="null")
     assert [(x.phase, x.accuracy) for x in outcome.rounds] == [("measure", ()), ("accuracy", ())]
-
-
-def test_the_warnings_of_a_round_reach_the_outcome_from_the_signed_rounds_file(rig, tmp_path) -> None:
-    r = rig()
-    _, outcome = _run(r, tmp_path, fake_warnings='["warmup_round_seed:1", "other", "warmup_round_seed:1"]')
-    assert [x.nonfatal_warnings for x in outcome.rounds] == [("warmup_round_seed:1", "other", "warmup_round_seed:1")]

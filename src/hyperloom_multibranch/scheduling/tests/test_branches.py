@@ -19,7 +19,6 @@ from hyperloom_multibranch.contracts.fork import AdmissionStatus, RepairRequest
 from hyperloom_multibranch.contracts.intent import Intent, IntentLayer
 from hyperloom_multibranch.contracts.judgement import AccuracyVerdict, Judgement, Verdict
 from hyperloom_multibranch.contracts.lifecycle import BranchTask
-from hyperloom_multibranch.specialist.directions import DIRECTIONS
 from hyperloom_multibranch.contracts.blackboard import INTEGRATION_BRANCH, Role, Writer
 from hyperloom_multibranch.contracts.blackboard.records import LineageEvent
 from hyperloom_multibranch.contracts.blackboard.vocab import BranchDriver, LineageKind
@@ -47,7 +46,6 @@ from hyperloom_multibranch.scheduling.tests.peer_fakes import (
     specialist_runtime,
     tagged,
 )
-from hyperloom_multibranch.specialist.directions import DIRECTIONS
 
 NOW = 1_700_000_000.0
 OPEN_BY = NOW + 3600.0
@@ -128,7 +126,9 @@ class Bench:
         blobs = LocalBlobStore(tmp_path / "blobs")
         self.repo = GitExperimentRepo(self.repo_path, blobs)
         self.toolbox = RecordingToolbox(
-            LocalBlackboard(tmp_path / "nb", Writer(Role.TOOLBOX, "toolbox"), clock=clock.now), repo=self.repo
+            LocalBlackboard(tmp_path / "nb", Writer(Role.TOOLBOX, "toolbox"), clock=clock.now),
+            repo=self.repo,
+            clock=clock.now,
         )
         self.sessions = RecordedSessions(self.toolbox, self.repo, self.blackboard, steps=steps)
         self.runtime = specialist_runtime(
@@ -175,7 +175,7 @@ async def _relaunched(sessions: RecordedSessions, branch: str) -> None:
 async def test_the_opening_batch_is_recorded_started_and_given_quota(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
 
-    opened = await bench.control.open_branches(2, 5, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    opened = await bench.control.open_branches(2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     await _runs_started()
 
     assert [entry.branch for entry in opened] == ["b01", "b02"]
@@ -195,14 +195,14 @@ async def test_a_batch_stops_at_the_first_slot_an_admission_took_and_spends_no_b
     assert isinstance(bench.runtime, CrowdingRuntime)
     bench.runtime.roster = bench.roster
 
-    opened = await bench.control.open_branches(3, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    opened = await bench.control.open_branches(3, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
 
     assert [entry.branch for entry in opened] == ["b01"]
     assert [entry.branch for entry in bench.roster.entries() if entry.origin is BranchOrigin.FORK] == ["b02", "b03"]
     await bench.control.stop_branch("b02", BranchStop(StopCause.JUDGE, "flat", NOW))
     assert [
         entry.branch
-        for entry in await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.REFILL, bench.root, OPEN_BY))
+        for entry in await bench.control.open_branches(1, BatchStart(BranchOrigin.REFILL, bench.root, OPEN_BY))
     ] == ["b04"]
     assert json.loads((tmp_path / "MB-roster.json").read_text())["issued_branch_ids"] == 4
 
@@ -215,13 +215,12 @@ async def test_a_batch_briefs_and_logs_the_judges_focus_as_written_and_names_its
     bench.control = BranchControl(bench.context(tmp_path), bench.runtime, bench.toolbox, bench.repo, briefs)
 
     start = BatchStart(BranchOrigin.REFILL, await bench.control.integration_head(), OPEN_BY)
-    await bench.control.open_branches(2, 1, start, (BranchFocus(ASKED, "aiter::add_rmsnorm_quant_kernel"),))
+    await bench.control.open_branches(2, start, (BranchFocus(ASKED, "aiter::add_rmsnorm_quant_kernel"),))
     await _runs_started()
 
     assert start.start_commit == bench.root
     assert {branch: briefs.for_branch(branch).focus for branch in ("b01", "b02")} == {"b01": ASKED, "b02": ""}
     assert bench.sessions.briefs == {"b01": "", "b02": ""}
-    assert bench.sessions.directions == {"b01": [""], "b02": [DIRECTIONS[0]]}
     opened = [json.loads(line) for line in (tmp_path / "MB-decisions.jsonl").read_text().splitlines()]
     assert [(row["branch"], row["detail"]["focus"]) for row in opened if row["kind"] == "open"] == [
         ("b01", ASKED),
@@ -231,7 +230,9 @@ async def test_a_batch_briefs_and_logs_the_judges_focus_as_written_and_names_its
     assert (view["b01"], view["b02"]) == ("aiter::add_rmsnorm_quant_kernel", "")
 
 
-async def test_user_branches_open_at_the_root_at_k_one_on_their_directions_up_to_the_free_slots(tmp_path: Path) -> None:
+async def test_user_branches_open_at_the_root_at_the_highest_k_on_their_directions_up_to_the_free_slots(
+    tmp_path: Path,
+) -> None:
     bench = await Bench(tmp_path).rooted()
     directions = ("Fuse the MoE gate.", "Tune attention.", "Try a bigger batch.", "One too many.")
 
@@ -239,7 +240,7 @@ async def test_user_branches_open_at_the_root_at_k_one_on_their_directions_up_to
     await _runs_started()
 
     assert [(entry.branch, entry.origin, entry.k) for entry in opened] == [
-        (branch, BranchOrigin.USER, 1) for branch in ("b01", "b02", "b03")
+        (branch, BranchOrigin.USER, 2) for branch in ("b01", "b02", "b03")
     ]
     assert bench.sessions.started == {"b01": bench.root, "b02": bench.root, "b03": bench.root}
     rows = [json.loads(line) for line in (tmp_path / "MB-decisions.jsonl").read_text().splitlines()]
@@ -251,7 +252,7 @@ async def test_user_branches_open_at_the_root_at_k_one_on_their_directions_up_to
     assert json.loads((tmp_path / "MB-roster.json").read_text())["issued_branch_ids"] == 3
 
 
-async def test_agent_branches_open_at_the_root_at_k_one_after_the_user_branches_each_on_its_agent(
+async def test_agent_branches_open_at_the_root_at_the_highest_k_after_the_user_branches_each_on_its_agent(
     tmp_path: Path,
 ) -> None:
     bench = await Bench(tmp_path).rooted()
@@ -260,7 +261,7 @@ async def test_agent_branches_open_at_the_root_at_k_one_after_the_user_branches_
     opened = await bench.control.open_agent_branches(("https://github.com/acme/agent@v1",), bench.root, OPEN_BY)
     await _runs_started()
 
-    assert [(entry.branch, entry.origin, entry.k) for entry in opened] == [("b02", BranchOrigin.AGENT, 1)]
+    assert [(entry.branch, entry.origin, entry.k) for entry in opened] == [("b02", BranchOrigin.AGENT, 2)]
     assert bench.sessions.agents == {"b02": "https://github.com/acme/agent@v1"}
     assert bench.sessions.deadlines["b02"] == OPEN_BY
     assert bench.sessions.started["b02"] == bench.root
@@ -295,7 +296,7 @@ async def test_the_blackboard_records_an_agent_branch_as_autonomous_and_a_user_b
     assert (drivers["b01"], drivers["b02"]) == (BranchDriver.SPECIALIST, BranchDriver.AUTONOMOUS)
 
 
-async def test_each_user_branchs_specialist_runs_on_its_own_direction_in_every_launch_and_a_judge_opened_one_on_a_built_in_one(
+async def test_each_user_branchs_specialist_runs_on_its_own_direction_in_every_launch_and_a_judge_opened_one_on_none(
     tmp_path: Path,
 ) -> None:
     crashed: list[str] = []
@@ -308,7 +309,7 @@ async def test_each_user_branchs_specialist_runs_on_its_own_direction_in_every_l
     bench = await Bench(tmp_path, steps={"b01": crash_once}).rooted()
 
     await bench.control.open_user_branches(("Fuse the MoE gate.", "Tune attention."), bench.root, OPEN_BY)
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     await asyncio.wait_for(_relaunched(bench.sessions, "b01"), 5)
 
     directions = dict(bench.sessions.directions)
@@ -316,8 +317,7 @@ async def test_each_user_branchs_specialist_runs_on_its_own_direction_in_every_l
     user_second = directions.pop("b02")
     assert user_first == ["Fuse the MoE gate.", "Fuse the MoE gate."]
     assert user_second == ["Tune attention."]
-    [built_in] = directions.pop("b03")
-    assert built_in in DIRECTIONS and not directions
+    assert directions == {"b03": [""]}
 
 
 def _repair_of(parent_commit: str) -> RepairRequest:
@@ -331,7 +331,7 @@ def _repair_of(parent_commit: str) -> RepairRequest:
 async def _admit_repair(bench: Bench) -> RepairRequest:
     """Open ``b01``, then admit and start ``b02`` as a repair of a candidate of ``b01`` measured on a fix of it."""
 
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     fix = await bench.repo.commit("b01", bench.root, BASELINE, "a fix")
     bench.roster.open("b02", origin=BranchOrigin.REPAIR, start_commit="", k=2, from_branch="b01")
     repair = _repair_of(fix)
@@ -367,7 +367,7 @@ async def test_an_admitted_repair_is_cut_at_its_candidates_parent_though_its_bra
     tmp_path: Path,
 ) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     measured = await bench.repo.commit("b01", bench.root, BASELINE, "a fix")
     bench.roster.open("b02", origin=BranchOrigin.REPAIR, start_commit="", k=2, from_branch="b01")
     await bench.repo.commit("b01", measured, BASELINE, "a later fix")
@@ -405,7 +405,7 @@ async def test_a_repair_branch_is_stopped_for_its_time_limit_two_hours_after_its
 
 async def test_a_fork_the_gate_landed_opens_at_its_fix(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     bench.roster.open("b02", origin=BranchOrigin.FORK, start_commit="", k=2, from_branch="b01")
     await bench.repo.create_branch("b02", bench.root)
     fix = await bench.repo.commit("b02", bench.root, BASELINE, "the fix")
@@ -442,7 +442,7 @@ async def test_a_fork_the_gate_did_not_land_is_stopped_as_not_started_frees_its_
 
 async def test_stopping_a_branch_voids_the_forks_and_repairs_it_queued(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(3, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(3, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     queued = await bench.desk.admit_repair(_repair_of(bench.root))
 
     await bench.control.stop_branch("b01", BranchStop(StopCause.JUDGE, "flat", NOW))
@@ -458,7 +458,7 @@ async def test_stopping_a_branch_voids_the_forks_and_repairs_it_queued(tmp_path:
 
 async def test_stopping_a_branch_hands_its_admitted_fork_or_repair_back_to_the_gate(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(2, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     admitted = await bench.desk.admit_repair(_repair_of(bench.root))
 
     await bench.control.stop_branch("b01", BranchStop(StopCause.JUDGE, "flat", NOW))
@@ -470,7 +470,7 @@ async def test_stopping_a_branch_hands_its_admitted_fork_or_repair_back_to_the_g
 
 async def test_a_branch_that_started_is_not_handed_back_to_the_gate_when_it_stops(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
 
     await bench.control.stop_branch("b01", BranchStop(StopCause.JUDGE, "flat", NOW))
 
@@ -479,7 +479,7 @@ async def test_a_branch_that_started_is_not_handed_back_to_the_gate_when_it_stop
 
 async def test_a_repair_whose_specialist_does_not_start_is_handed_back_to_the_gate(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     fix = await bench.repo.commit("b01", bench.root, BASELINE, "a fix")
     toolbox = DownToolbox(
         LocalBlackboard(tmp_path / "nb", Writer(Role.TOOLBOX, "toolbox"), clock=CLOCK.now), repo=bench.repo
@@ -497,7 +497,7 @@ async def test_a_repair_whose_specialist_does_not_start_is_handed_back_to_the_ga
 
 async def test_a_failing_specialist_stop_is_returned_and_still_withdraws_and_records_the_branch(tmp_path: Path) -> None:
     bench = await Bench(tmp_path, refusing=frozenset({"b01"})).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
 
     failures = await bench.control.stop_branch("b01", BranchStop(StopCause.JUDGE, "flat", NOW))
 
@@ -513,7 +513,7 @@ async def test_a_failing_specialist_stop_is_returned_and_still_withdraws_and_rec
 
 async def test_stopping_a_branch_withdraws_it_once_and_its_admitted_fork_never_starts(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     bench.roster.open("b02", origin=BranchOrigin.FORK, start_commit="", k=1, from_branch="b01")
     stop = BranchStop(StopCause.JUDGE, "flat", NOW)
 
@@ -555,7 +555,7 @@ async def test_a_judge_stop_leaves_the_branchs_tests_to_finish_under_its_k_and_r
     tmp_path: Path,
 ) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     tests = await _held_tests(bench, 3)
 
     await bench.control.stop_branch("b01", BranchStop(StopCause.JUDGE, "flat", NOW))
@@ -571,7 +571,7 @@ async def test_a_judge_stop_leaves_the_branchs_tests_to_finish_under_its_k_and_r
 
 async def test_a_session_end_stop_withdraws_the_branchs_tests(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     tests = await _held_tests(bench, 2)
 
     await bench.control.stop_branch("b01", BranchStop(StopCause.SESSION_END, "time_exhausted", NOW))
@@ -585,7 +585,7 @@ async def test_the_quota_gives_each_listed_branch_the_deadline_it_was_started_wi
     tmp_path: Path,
 ) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(2, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     assert dict(bench.toolbox.policies[-1].branch_deadline) == {"b01": OPEN_BY, "b02": OPEN_BY}
 
     await bench.control.stop_branch("b02", BranchStop(StopCause.JUDGE, "flat", NOW))
@@ -595,13 +595,15 @@ async def test_the_quota_gives_each_listed_branch_the_deadline_it_was_started_wi
 
 async def test_k_orders_skip_stopped_branches_and_clamp(tmp_path: Path) -> None:
     bench = await Bench(tmp_path).rooted()
-    await bench.control.open_branches(2, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     await _runs_started()
     await bench.control.stop_branch("b02", BranchStop(StopCause.JUDGE, "flat", NOW))
 
-    await bench.control.apply_k({"b01": 9, "b02": 2, INTEGRATION_BRANCH: 2})
+    await bench.control.apply_k({"b01": 1})
 
-    assert bench.sessions.running == {"b01"} and bench.sessions.k == {"b01": 2, "b02": 1}
+    await bench.control.apply_k({"b01": 9, "b02": 1, INTEGRATION_BRANCH: 2})
+
+    assert bench.sessions.running == {"b01"} and bench.sessions.k == {"b01": 2, "b02": 2}
     assert bench.toolbox.policies[-1].k_for(INTEGRATION_BRANCH) == 2
 
 
@@ -610,7 +612,7 @@ async def test_a_specialist_that_does_not_start_is_withdrawn_without_a_stop_and_
 ) -> None:
     bench = await Bench(tmp_path, runtime=BrokenRuntime).rooted()
 
-    opened = await bench.control.open_branches(2, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    opened = await bench.control.open_branches(2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     await bench.control.apply_k({"b02": 2})
     await _runs_started()
 
@@ -636,7 +638,7 @@ async def test_a_start_that_does_not_finish_in_time_is_withdrawn_and_the_others_
     monkeypatch.setattr(branches, "SPECIALIST_START_SECONDS", 0.2)
     bench = await Bench(tmp_path, runtime=HangingStartRuntime).rooted()
 
-    await bench.control.open_branches(2, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(2, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     await _runs_started()
 
     stop = bench.roster.entry("b01").stop
@@ -653,7 +655,7 @@ async def test_a_toolbox_failing_while_a_branch_opens_fails_that_branch_alone(tm
     toolbox.down = True
     bench.control = bench.controlling(toolbox, tmp_path)
 
-    opened = await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    opened = await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
 
     assert [entry.branch for entry in opened] == ["b01"]
     stop = bench.roster.entry("b01").stop
@@ -671,7 +673,7 @@ async def test_a_specialist_that_came_up_before_its_start_timed_out_is_stopped(
     monkeypatch.setattr(branches, "SPECIALIST_START_SECONDS", 0.2)
     bench = await Bench(tmp_path, runtime=StartedThenHangingRuntime).rooted()
 
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
 
     stop = bench.roster.entry("b01").stop
     assert stop is not None and stop.cause is StopCause.START_FAILED
@@ -682,7 +684,7 @@ async def test_a_specialist_that_came_up_before_its_start_timed_out_is_stopped(
 async def test_a_start_still_running_at_the_callers_deadline_is_withdrawn(tmp_path: Path) -> None:
     bench = await Bench(tmp_path, runtime=HangingStartRuntime).rooted()
 
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, NOW + 0.2))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, NOW + 0.2))
 
     stop = bench.roster.entry("b01").stop
     assert stop is not None and stop.cause is StopCause.START_FAILED and stop.reason.startswith("TimeoutError")
@@ -694,7 +696,7 @@ async def test_a_new_k_the_specialist_never_takes_is_a_failed_step_after_its_tim
 ) -> None:
     monkeypatch.setattr(branches, "SPECIALIST_CALL_SECONDS", 0.2)
     bench = await Bench(tmp_path, runtime=HangingSetKRuntime).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
 
     await bench.control.apply_k({"b01": 2})
 
@@ -707,7 +709,7 @@ async def test_a_new_k_the_specialist_never_takes_is_a_failed_step_after_its_tim
 
 async def test_a_specialist_stop_that_fails_is_asked_again_until_the_runtime_confirms_it(tmp_path: Path) -> None:
     bench = await Bench(tmp_path, refusing=frozenset({"b01"})).rooted()
-    await bench.control.open_branches(1, 1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
+    await bench.control.open_branches(1, BatchStart(BranchOrigin.FIRST_BATCH, bench.root, OPEN_BY))
     await bench.control.stop_branch("b01", BranchStop(StopCause.JUDGE, "flat", NOW))
 
     assert await bench.control.stop_unconfirmed_specialists() == ("b01",)

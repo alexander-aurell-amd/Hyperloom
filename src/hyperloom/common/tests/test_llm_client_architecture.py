@@ -26,7 +26,7 @@ _GUIDANCE = (
     "Sanctioned LLM paths:\n"
     "  * single-shot inference -> hyperloom_common.llm.llm_config: build the client with\n"
     "    get_openai_client() / get_async_openai_client() and issue the call with\n"
-    "    chat_completion() / astream_chat_completion_text().\n"
+    "    chat_completion() / achat_completion().\n"
     "  * agentic work -> an agent runtime: hyperloom.common.codex_session (Codex SDK)\n"
     "    or the Claude Agent SDK backends in hyperloom/orchestrator/roles/.\n"
     "Provider client construction lives in hyperloom_common/llm/llm_config.py and nowhere else."
@@ -61,7 +61,6 @@ _SCAN_ROOTS: tuple[str, ...] = (
     "scripts",
     "docs",
     "examples",
-    "OOB",  # optional component; not always present in a clone
 )
 
 # Directory names that never hold first-party sources: build output, caches, and third-party checkouts an operator may
@@ -81,7 +80,6 @@ _PRUNED_DIR_NAMES = frozenset(
         "venv",
         "_audit_artifacts",
         "_bypass_repo_scan_fixture",  # ephemeral kernel-resolver test fixture
-        "TraceLens-internal",
         "InferenceX",
     }
 )
@@ -415,9 +413,9 @@ def test_detects_hand_rolled_provider_http() -> None:
 def test_ignores_sanctioned_and_unrelated_code() -> None:
     # The sanctioned agent runtime is not a raw provider client.
     assert _codes("from claude_agent_sdk import query\n") == []
-    # llm_config's streaming helpers are the sanctioned single-shot call path.
+    # llm_config's helpers are the sanctioned single-shot call path.
     assert _codes("from common import llm_config\nllm_config.get_openai_client()\n") == []
-    assert _codes("text, _ = llm_config.astream_chat_completion_text(client, model='m')\n") == []
+    assert _codes("result = await llm_config.achat_completion(client, model='m')\n") == []
     # Workload probes POST to the inference server under optimization.
     assert _codes("client.post(front + '/v1/completions', json=body)\n") == []
     # A route named in prose must not trip the endpoint rules.

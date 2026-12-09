@@ -315,7 +315,7 @@ class KernelStackPhase(CoordinatorCollaborator):
             kid = str(pending.get("kernel_id") or "")
             integration_id = str(pending.get("integration_id") or "")
             log.info(
-                "SWEEP entry: draining pending KEEP integrate for kernel_id=%s integration_id=%s (drained %d so far)",
+                "CYCLE_END entry: draining pending KEEP integrate for kernel_id=%s integration_id=%s (drained %d so far)",
                 kid,
                 integration_id,
                 drained,
@@ -337,7 +337,7 @@ class KernelStackPhase(CoordinatorCollaborator):
                         await self._coord.writeback.record_integrate_keep(result)
             except Exception as exc:  # isolation boundary: one pending KEEP integrate, marked rejected
                 log.exception(
-                    "SWEEP entry: integrate(%s) raised %r; marking rejected to prevent drain loop deadlock",
+                    "CYCLE_END entry: integrate(%s) raised %r; marking rejected to prevent drain loop deadlock",
                     kid,
                     exc,
                 )
@@ -346,7 +346,7 @@ class KernelStackPhase(CoordinatorCollaborator):
             drained += 1
         if drained >= max_drain:
             log.warning(
-                "SWEEP entry: drain cap (%d) reached; remaining pending KEEPs stay queued",
+                "CYCLE_END entry: drain cap (%d) reached; remaining pending KEEPs stay queued",
                 max_drain,
             )
 
@@ -434,17 +434,11 @@ class KernelStackPhase(CoordinatorCollaborator):
     async def recover_interrupted_stack_validation(self) -> bool:
         """Settle a stack attempt a crash or halt left behind; return whether there was one.
 
-        The record, an apply row and a ledger row's in-flight guard each mean an attempt started. A guard alone is
-        what v1.1.2 left when it crashed before its first apply checkpoint; with no apply row there is nothing to
-        revert, so recovery only releases the members.
+        The record and an apply row each mean an attempt started.
         """
         state = self.shared_state
         pending = state.pending_stack_validation_result
-        guarded = any(
-            isinstance(entry, dict) and entry.get("stack_validation_in_progress")
-            for entry in (state.kernel_integrate_attempts or {}).values()
-        )
-        if not (pending or state.pending_stack_validation_apply_results or guarded):
+        if not (pending or state.pending_stack_validation_apply_results):
             return False
         try:
             if pending and not isinstance(pending, dict):
@@ -494,7 +488,7 @@ class KernelStackPhase(CoordinatorCollaborator):
     def halt_stack_recovery(self, error: Exception) -> NoReturn:
         """Stop the session on stack state no resume can account for, keeping the evidence, then raise ``error``.
 
-        A raise alone does not end the run: the tick that sees it only counts it toward the crash limit, so SWEEP
+        A raise alone does not end the run: the tick that sees it only counts it toward the crash limit, so CYCLE_END
         could still benchmark the tree. The stop reason is what actually ends the run, and it is deliberately not an
         infrastructure one: a tree that no longer matches the ledger is a failed session, not an aborted one.
         """

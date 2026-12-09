@@ -32,6 +32,7 @@ from hyperloom_multibranch.toolbox.tests.helpers import Rig as ToolboxRig
 from hyperloom_multibranch.toolbox.tests.helpers import build, req
 from hyperloom_multibranch.toolbox.tests import test_branch_leases
 from hyperloom_multibranch.toolbox.tests.test_card_placement import FOREIGN, POLICY, _PointPerBranch, _settled, _until
+from hyperloom_common.weight_prefetch import WEIGHT_PREFETCH_ENV
 
 #: The real local toolbox of ``test_branch_leases``, which the local toolbox's tests take as a fixture.
 local = test_branch_leases.local
@@ -151,7 +152,8 @@ async def test_the_signed_result_says_the_cards_were_clean_or_that_nobody_could_
 
 
 async def test_a_result_kept_beside_a_process_says_so_in_its_facts_and_carries_a_warning(make: Make) -> None:
-    """Only a runner whose guard observes signs this state: one that enforces refuses the result instead."""
+    """A runner whose guard observes signs this state, and one that enforces for a holder it did not refuse; the warning
+    says what was signed, not which guard."""
     reason = "1 held the test's cards: pid 900 on card 0, first seen 2000-01-01T04:05:06Z during the test: python3 x.py"
     rig, tb, _ = await make(
         kept={"fake_card_occupancy": json.dumps({"state": "foreign", "reason": reason, "checks": 5})},
@@ -165,7 +167,9 @@ async def test_a_result_kept_beside_a_process_says_so_in_its_facts_and_carries_a
 
     assert kept.validity is Validity.SUCCEEDED and kept.sandbox is not None
     assert (kept.sandbox.card_occupancy, kept.sandbox.card_occupancy_reason) == ("foreign", reason)
-    assert kept.nonfatal_warnings == (f"foreign_process_on_card, kept because the card guard only observes: {reason}",)
+    assert kept.nonfatal_warnings == (
+        f"foreign_process_on_card, a process outside the test was seen on its cards and the result kept: {reason}",
+    )
     assert clean.nonfatal_warnings == ()
 
 
@@ -174,7 +178,9 @@ async def test_a_result_kept_beside_a_process_says_so_in_its_facts_and_carries_a
 
 def _runner_envs(tmp_path: Path, options: LocalOptions) -> dict[str, str]:
     session = LocalSession(tmp_path, "run-guard", range(2))
-    template = local_hosted._measured_template(session, local_hosted._runner_template(session, options), options, {})
+    template = local_hosted._measured_template(
+        session, local_hosted._runner_template(session, options, {}), options, {}
+    )
     with local_hosted._provider(session, (0, 1), template, options, None) as provider:
         return dict(provider._templates["runner-1"].envs)
 
@@ -199,6 +205,18 @@ def test_the_runners_are_given_the_guard_the_option_or_the_host_environment_name
     assert _runner_envs(tmp_path, LocalOptions(card_guard=option))["HYPERLOOM_CARD_GUARD"] == expected
 
 
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_the_runners_take_the_checkpoint_prefetch_switch_the_host_sets_and_stay_off_without_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv(WEIGHT_PREFETCH_ENV, raising=False)
+    else:
+        monkeypatch.setenv(WEIGHT_PREFETCH_ENV, value)
+
+    assert _runner_envs(tmp_path, LocalOptions()).get(WEIGHT_PREFETCH_ENV) == value
+
+
 def test_a_host_environment_that_names_no_guard_is_refused_when_the_toolbox_is_built(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -217,7 +235,9 @@ def test_the_pool_of_the_local_provider_follows_the_guard_and_enforces_when_none
     holders.holders = (INTRUDER,)
     options = LocalOptions(card_guard=guard, card_holders=holders)
     session = LocalSession(tmp_path, "run-pool", range(1))
-    template = local_hosted._measured_template(session, local_hosted._runner_template(session, options), options, {})
+    template = local_hosted._measured_template(
+        session, local_hosted._runner_template(session, options, {}), options, {}
+    )
     with local_hosted._provider(session, (0,), template, options, None) as provider:
         if refused:
             with pytest.raises(CardsHeld, match="card 0 by pid 4242"):

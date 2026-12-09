@@ -124,12 +124,16 @@ def test_a_process_that_dies_without_a_log_leaves_nothing_to_classify(tmp_path):
 
 
 def test_a_blocker_stack_peels_one_wall_per_round_and_then_serves(tmp_path):
-    scenario = LaunchScenario.from_dict({"blockers": ["argv_parse", "import", "engine_init"]})
-    rounds = ScriptedRounds(scenario=scenario, clock=VirtualClock())
+    rounds = _rounds(
+        LaunchAttempt(outcome=STAGE_FAILED, stage="argv_parse"),
+        LaunchAttempt(outcome=STAGE_FAILED, stage="import"),
+        LaunchAttempt(outcome=STAGE_FAILED, stage="engine_init"),
+        LaunchAttempt(outcome=READY),
+    )
 
     reached = [
         _verdict(rounds.run_round(_fixed_config(tmp_path / f"r{index}"))).stage_failed
-        for index in range(len(scenario.attempts))
+        for index in range(len(rounds.scenario.attempts))
     ]
 
     assert reached == [LadderStage.ARGV_PARSE, LadderStage.IMPORT, LadderStage.ENGINE_INIT, None]
@@ -155,7 +159,7 @@ def test_a_served_fixed_round_leaves_the_run_dir_a_real_round_leaves(tmp_path):
     assert report.run_status is RunStatus.COMPLETED
     assert report.fixed is not None and report.fixed.values["output_throughput"] == 1234.5
     assert report.codes.client == 0
-    assert report.launch_digest == launch.digest()
+    assert json.loads(layout.launch.read_text(encoding="utf-8")) == launch.to_document()
     assert layout.launch.exists() and layout.config.exists() and (layout.root / "extra.json").exists()
     assert report.server is not None and report.server.reused is False and report.server.log_range is None
     stamp = layout.read_ready_stamp()
@@ -177,7 +181,7 @@ def test_a_reuse_round_finds_its_server_ready_at_once_and_keeps_the_copied_log_r
 
 
 def test_an_external_round_runs_its_client_against_a_server_it_neither_boots_nor_logs(tmp_path):
-    """Multi-node: the server is someone else's, so the round keeps no server log and no ready stamp."""
+    """The server is someone else's, so the round keeps no server log and no ready stamp."""
     config = _fixed_config(tmp_path / "run", lifecycle=Lifecycle(LifecycleMode.EXTERNAL))
     result = _rounds(LaunchAttempt(outcome=READY, metrics=_METRICS)).run_round(config)
 
@@ -201,9 +205,8 @@ def test_a_scriptable_round_keeps_its_script_result_and_records_no_server_or_lau
 
     scriptable = result.report.scriptable
     assert scriptable is not None and scriptable.result == {"latency_s": 3.5}
-    assert (result.layout.root / scriptable.result_file) == result.layout.inferencex_result
-    assert result.layout.inferencex_result.exists()
-    assert result.report.server is None and result.report.launch_digest is None
+    assert json.loads(result.layout.inferencex_result.read_text(encoding="utf-8")) == scriptable.result
+    assert result.report.server is None
     assert not result.layout.launch.exists() and not result.layout.server_log.exists()
 
 
@@ -213,7 +216,7 @@ def test_an_unknown_flag_is_refused_before_a_launch_is_composed(tmp_path):
     )
 
     assert result.report.failed_step is FailedStep.FLAG_UNKNOWN
-    assert result.report.server is None and result.report.launch_digest is None
+    assert result.report.server is None
     assert not result.layout.launch.exists() and not result.layout.server_log.exists()
 
 
@@ -328,6 +331,20 @@ def test_a_round_the_double_does_not_script_is_refused_before_it_plays(tmp_path,
         rounds.run_round(_fixed_config(tmp_path / "run", **changes))
 
     assert not rounds.calls
+
+
+def test_the_virtual_clock_moves_only_when_something_charges_it():
+    clock = VirtualClock()
+    start_monotonic = clock.monotonic()
+    start_wall = clock.wall()
+
+    clock.advance(120.0)
+    clock.advance(-5.0)
+
+    # Both readings move by the same amount, so a watchdog arming on monotonic
+    # time and an artifact stamped with wall time agree about the same step.
+    assert clock.monotonic() - start_monotonic == pytest.approx(120.0)
+    assert clock.wall() - start_wall == pytest.approx(120.0)
 
 
 def test_the_double_takes_the_call_run_round_takes():

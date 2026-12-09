@@ -4,7 +4,7 @@ You are running the Hyperloom pre-release E2E test non-interactively. Run the
 12-hour demo to completion, then stop. Setup already ran successfully in this
 workspace.
 
-Invoke the `hyperloom-qwen3-14b-fp8-12h-forge` demo skill with **one** override
+Invoke the `hyperloom-qwen3-14b-fp8-12h-forge` demo skill with **two** overrides
 and otherwise its exact default flags, and follow its **ATOM** section (which
 runs the ATOM section of `hyperloom-qwen3-14b-fp8-12h` with
 `KERNEL_OPT_BACKEND_ORDER=forge` exported in the ATOM execution shell). This is
@@ -44,11 +44,14 @@ Do **not** set any other `FORGE_*` variable.
   own target, so the full phase sequence gets exercised. This shapes optimize
   prompts only; the poll gate judges PASS/FAIL from `stop_reason`, not gain,
   so 100 is not a performance goal to chase.
+- **OVERRIDE:** add `--no-enable-conc-sweep`. A release leg runs no post-session concurrency
+  sweep: the poll gate passes once CLOSE is recorded, before a sweep would end.
 - Keep every other required flag exactly as the skill defines them:
 
   ```
   --tp 1 --conc 64 --isl 1024 --osl 1024 --precision fp8 --max-hours 12
   --phase-budget-framework-pct 0.43 --phase-budget-kernel-pct 0.42
+  --no-enable-conc-sweep
   ```
 
   Do **not** pass `--no-framework-agent` or `--no-kernel`.
@@ -65,11 +68,8 @@ use it and continue without asking. Load LLM API keys/base URLs and
 
 - Do **not** modify any GPU-related environment variable or device visibility.
 - Do **not** choose GPUs via `rocm-smi`.
-- If `HYPERLOOM_RUN_MODE=docker`, run `optimize` **inside the container you
-  started in setup** via `docker exec -w "$REPO_ROOT" "$HYPERLOOM_CONTAINER_NAME"
-  …` (per the demo skill's docker mode). Do **not** start a new container and
-  do **not** change its device/isolation flags. Otherwise (baremetal) run
-  directly and do not run `docker`.
+- Run `optimize` directly (`HYPERLOOM_RUN_MODE=baremetal`); do **not** run
+  `docker`.
 - Do **not** modify `USER_DATA_PATH`.
 - Do **not** start a background watchdog or automatic resume loop. Launch the
   optimizer itself detached, preserve its logs and launch-info JSON, and let

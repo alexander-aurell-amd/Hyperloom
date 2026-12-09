@@ -10,7 +10,6 @@ cannot run the stand-in the ``standin`` fixture skips the test with the reason.
 from __future__ import annotations
 
 import contextlib
-import http.client
 import os
 import shutil
 import subprocess
@@ -21,7 +20,6 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import pytest
 
@@ -39,6 +37,7 @@ from hyperloom.sandbox.socket import (
 from hyperloom.sandbox.tests.e2b_standin import ENVD_ENV, StandIn, StandInTemplate, unavailable_reason
 from hyperloom.sandbox.tests.e2b_standin.envd_host import RunningSandbox, SandboxPlan
 from hyperloom.sandbox.tests.e2b_standin.service import ServiceError
+from hyperloom_common.tests.host_processes import pids_where
 
 FAST = RetryPolicy(budget_sec=5.0, first_delay_sec=0.02, max_delay_sec=0.1)
 
@@ -49,16 +48,7 @@ def _provider(standin: StandIn) -> E2BSandboxProvider:
 
 def _processes_matching(marker: str) -> list[int]:
     """PIDs whose command line contains ``marker`` (a read-only scan of /proc; nothing is signalled)."""
-    found = []
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit():
-            try:
-                cmdline = (entry / "cmdline").read_bytes()
-            except OSError:
-                continue
-            if marker.encode() in cmdline:
-                found.append(int(entry.name))
-    return found
+    return pids_where(lambda cmdline: marker.encode() in cmdline)
 
 
 def test_the_skip_reason_names_what_is_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -95,7 +85,11 @@ def test_sandboxes_are_isolated_from_each_other_and_from_this_machine(standin: S
     first.write_file(f"/work/{marker}", b"x")
     first.write_file(f"/tmp/{marker}", b"x")
     first.write_file(f"/dev/shm/{marker}", b"x")
-    assert second.list_dir("/work") == [] and second.list_dir("/tmp") == [] and second.list_dir("/dev/shm") == []
+    assert (
+        [e.name for e in second.list_entries("/work")] == []
+        and [e.name for e in second.list_entries("/tmp")] == []
+        and [e.name for e in second.list_entries("/dev/shm")] == []
+    )
     assert not any(Path(d, marker).exists() for d in ("/work", "/tmp", "/dev/shm"))
     assert first.run("ls /in /out /work").exit_code == 0
     first.kill()
@@ -104,7 +98,7 @@ def test_sandboxes_are_isolated_from_each_other_and_from_this_machine(standin: S
 
 def test_a_sandbox_shows_none_of_this_machines_etc_beyond_what_programs_need(standin: StandIn) -> None:
     sandbox = _provider(standin).create("dev", role="dev", timeout_sec=60, metadata={})
-    shown = set(sandbox.list_dir("/etc"))
+    shown = {e.name for e in sandbox.list_entries("/etc")}
     assert shown <= {
         "passwd",
         "group",
@@ -116,14 +110,14 @@ def test_a_sandbox_shows_none_of_this_machines_etc_beyond_what_programs_need(sta
         "ld.so.conf.d",
     }
     assert sandbox.run("test -e /etc/shadow -o -e /etc/ssh -o -e /root/.ssh").exit_code != 0
-    assert set(sandbox.list_dir("/dev")) <= {"null", "zero", "full", "random", "urandom", "tty", "shm"}
+    assert {e.name for e in sandbox.list_entries("/dev")} <= {"null", "zero", "full", "random", "urandom", "tty", "shm"}
     sandbox.kill()
 
 
 def test_the_templates_start_command_runs_inside_the_sandbox(standin: StandIn) -> None:
     sandbox = _provider(standin).create("sealed", role="measurement", timeout_sec=60, metadata={})
     deadline = time.monotonic() + 10
-    while "started" not in sandbox.list_dir("/out") and time.monotonic() < deadline:
+    while "started" not in [e.name for e in sandbox.list_entries("/out")] and time.monotonic() < deadline:
         time.sleep(0.05)
     assert sandbox.read_file("/out/started") == b"ready\n"
     sandbox.kill()
@@ -134,9 +128,9 @@ def test_keys_templates_and_sealed_environment_are_enforced(standin: StandIn) ->
     sandbox = provider.create("dev", role="dev", timeout_sec=60, metadata={"who": "dev"})
     assert provider.connect(sandbox.sandbox_id, role="dev").sandbox_id == sandbox.sandbox_id
     with pytest.raises(SandboxGone):
-        provider.connect(sandbox.sandbox_id, role="subrun")
-    assert provider.find({"who": "dev"}, role="subrun") == []
-    for template, role in (("sub", "dev"), ("dev", "measurement"), ("nope", "dev")):
+        provider.connect(sandbox.sandbox_id, role="measurement")
+    assert provider.find({"who": "dev"}, role="measurement") == []
+    for template, role in (("sealed", "dev"), ("dev", "measurement"), ("nope", "dev")):
         with pytest.raises(SandboxDenied):
             provider.create(template, role=role, timeout_sec=60, metadata={})
     with pytest.raises(SandboxDenied):
@@ -185,7 +179,7 @@ def test_a_sealed_template_takes_only_the_create_environment_it_lists_and_names_
             metadata={},
             options=CreateOptions(envs={"REPO": "https://source.invalid/repo.git", "SHA": "ab" * 20}),
         )
-        assert _wait_until(lambda: "seen" in made.list_dir("/out"), 10)
+        assert _wait_until(lambda: "seen" in [e.name for e in made.list_entries("/out")], 10)
         assert made.read_file("/out/seen").decode().split() == ["https://source.invalid/repo.git", "ab" * 20]
         for template, role, envs, refused in (
             ("listed", "measurement", {"REPO": "r", "SHA": "s", "TOKEN": "secret-value"}, "TOKEN"),
@@ -339,15 +333,6 @@ def test_killing_a_sandbox_ends_everything_in_it_even_a_detached_child(standin: 
     assert _wait_until(lambda: bool(_processes_matching(marker)), 5)
     sandbox.kill()
     assert _wait_until(lambda: not _processes_matching(marker), 5)
-
-
-def test_the_router_answers_for_a_sandbox_that_does_not_exist_like_e2b(standin: StandIn) -> None:
-    url = urlparse(standin.sandbox_url)
-    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
-    conn.request("GET", "/health", headers={"E2b-Sandbox-Id": "sbx-nope"})
-    response = conn.getresponse()
-    assert response.status == 502 and b"was not found" in response.read()
-    conn.close()
 
 
 def test_large_files_stream_through_the_router(standin: StandIn, tmp_path: Path) -> None:

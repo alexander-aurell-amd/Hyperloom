@@ -1,6 +1,6 @@
 .. meta::
   :description: Learn how Hyperloom autonomously optimizes large language model inference on AMD GPUs — from installation and components to API reference and case studies.
-  :keywords: Hyperloom, LLM inference, AMD GPU, optimization, agentic, ROCm, GEMM tuning, kernel optimization, throughput, TraceLens, InferenceSuite, GEAK, IntelliKit, documentation
+  :keywords: Hyperloom, LLM inference, AMD GPU, optimization, agentic, ROCm, GEMM tuning, kernel optimization, throughput, TraceLens, InferenceSuite, GEAK, documentation
 
 ***********************
 Hyperloom documentation
@@ -9,7 +9,7 @@ Hyperloom documentation
 ROCm Hyperloom is an autonomous agentic system designed to optimize end-to-end inference workloads
 on AMD GPUs. It uses advanced AI agents and profiling tools to analyze a workload, identify performance
 bottlenecks, implement targeted optimizations, and validate the performance and correctness of the
-optimizations -- all without requiring manual intervention.
+optimizations, without requiring manual intervention.
  
 The Hyperloom source code is hosted on GitHub at `https://github.com/AMD-AGI/Hyperloom <https://github.com/AMD-AGI/Hyperloom>`_.
 
@@ -19,7 +19,6 @@ The Hyperloom source code is hosted on GitHub at `https://github.com/AMD-AGI/Hyp
   .. grid-item-card:: Install
 
     * :doc:`Install on Docker or bare metal </install/install>`
-    * :doc:`Install on a Slurm cluster </install/slurm>`
 
   .. grid-item-card:: Components
 
@@ -33,6 +32,7 @@ The Hyperloom source code is hosted on GitHub at `https://github.com/AMD-AGI/Hyp
     * :doc:`Quantization with AMD Quark </how-to/quantization-quark>`
     * :doc:`Run hosted multi-branch on a new cluster </how-to/hosted-multibranch-new-cluster>`
     * :doc:`Review the agent map before the agent branches open </how-to/multibranch-review-gate>`
+    * :doc:`Run a session on a framework built from its checkout </how-to/framework-from-checkout>`
 
   .. grid-item-card:: Reference
 
@@ -47,8 +47,6 @@ The Hyperloom source code is hosted on GitHub at `https://github.com/AMD-AGI/Hyp
     * :doc:`Knowledge base integration </reference/integrate-kb>`
     * :doc:`Experience KB service </reference/experience-kb>`
     * :doc:`Operator scripts </reference/operator-scripts>`
-    * :doc:`Multi-node inference optimization </reference/multi-node>`
-    * :doc:`PrimaTune predictor </reference/primatune-predictor>`
     * :doc:`Troubleshooting </reference/troubleshooting>`
 
 To contribute to the documentation, see `Contributing to Hyperloom <https://github.com/AMD-AGI/Hyperloom/blob/main/CONTRIBUTING.md>`_.

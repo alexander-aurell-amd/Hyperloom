@@ -7,11 +7,9 @@ Returns ``(system_prompt, user_prompt)``: the system prompt carries the
 immutable contract (identity / output protocol / iron rules) so the
 backend can cache it across specialists; the user prompt carries per-task
 context (hardware / gap / KB / recipe / PR / source hint). Most sections
-render a ``(none)`` placeholder when empty; the execution-budget and
-PD-disaggregation sections are omitted entirely. Not pure: the PD section
-reads multi-node state (env + on-disk ``multi_node_state.json``) and the
-enablement section builds the enablement mandate, which probes framework
-source roots on disk.
+render a ``(none)`` placeholder when empty; the execution-budget section
+is omitted entirely. Not pure: the enablement section builds the
+enablement mandate, which probes framework source roots on disk.
 """
 
 from __future__ import annotations
@@ -23,6 +21,7 @@ from typing import Any
 from hyperloom_common.coerce import first_text
 from hyperloom.common.prompt_safety import defang_prompt_structure
 from hyperloom.inference_optimizer.framework_registry import python_package
+from .native_server_blocks import carries_timing_lines, native_server_blocks
 from .roofline_evidence_section import roofline_evidence_section
 from .proposal_schemas import (
     EXPLORE_VARIANT_CONTRACT,
@@ -33,13 +32,18 @@ from .proposal_schemas import (
 from .specialist_focus import _DOMAIN_FOCUS_TEMPLATES
 from .specialist_prompt_text import (
     IDENTITY_MANDATE_LINES,
+    ENABLEMENT_LAUNCH_CONFIG_ONLY_LINES,
+    KEPT_LAUNCH_CONFIG_ONLY_ROW,
+    KEPT_PROPOSALS_ONLY_ROW,
     ORCHESTRATOR_CHANNEL_LINES,
     PATCH_FIELD_LINES,
     PROPOSAL_SET_RULES,
 )
 from ..measurement.runtime_findings import CORRECTNESS_FIX_MAX_DROP_PCT, CORRECTNESS_FIX_RULES
+from .bridge_switch_rule import bridge_switch_rule
 
 from ..specialists.domains import domain_for_tag
+from ..specialists.option_reviews import review_request
 from ..specialists.profile import MODE_PATCH
 from ..specialists.prompt_inputs import SpecialistPromptInputs
 from .specialist_context_sections import (
@@ -57,7 +61,7 @@ from .specialist_context_sections import (
 
 
 # Per-task-kind brief appended by _section_mandate; only the per-dispatch dynamic
-# context (PR lead, critic feedback, apply errors, residual questions) lives in
+# context (PR lead, apply errors, residual questions) lives in
 # ``inp.notes``. Boilerplate that is the same for every dispatch of a given kind
 # lives here so it is maintained in one place.
 _TASK_KIND_BRIEFS: dict[str, str] = {
@@ -100,8 +104,8 @@ def _authors_patches(inp: SpecialistPromptInputs) -> bool:
     return inp.mode == MODE_PATCH
 
 
-#: Throughput domains whose focus block offers flags first, so the coda has
-#: something to raise the sights from. ``enablement_specialist`` is absent
+#: Throughput domains that can answer a gap with a flag or with source, so the
+#: coda raises the sights from the former. ``enablement_specialist`` is absent
 #: because its ladder book says climb only as far as runnability needs;
 #: ``framework_rewrite_specialist`` because it authors source rewrites and
 #: nothing else, and already carries its own "Where the wins are" taxonomy;
@@ -119,13 +123,13 @@ _THROUGHPUT_AUTHORING_DOMAINS = frozenset(
 
 def _source_patch_altitude_block(inp: SpecialistPromptInputs) -> list[str]:
     """Where the durable wins are, for a throughput dispatch that may author code."""
-    if not (_authors_patches(inp) and inp.domain.key in _THROUGHPUT_AUTHORING_DOMAINS):
+    if not (_authors_patches(inp) and inp.domain.key in _THROUGHPUT_AUTHORING_DOMAINS) or inp.no_source_changes:
         return []
     return [
         "",
         "### Altitude — where the durable wins are",
         "",
-        "The flags above are cheap to validate and their ceiling is fixed by",
+        "Flags and env vars are cheap to validate and their ceiling is fixed by",
         "whoever wired them up; a source change moves that ceiling and keeps",
         "paying in later rounds. When the cheap levers do not close the gap, stop",
         "permuting them and read the source for:",
@@ -138,8 +142,8 @@ def _source_patch_altitude_block(inp: SpecialistPromptInputs) -> list[str]:
         "  fires when it should not. Fixing it is a KEEP like any other.",
         "- **Component usage this architecture argues against** — the order,",
         "  granularity or fusion of the pieces, not their settings.",
-        "Deliver a unified diff in your worktree `patches/` dir, small (target ≤5",
-        "files) and grounded: a patch you cannot point at a profile line or a",
+        "Deliver a unified diff in your worktree `patches/` dir, small",
+        "and grounded: a patch you cannot point at a profile line or a",
         "source predicate is budget spent for nothing.",
     ]
 
@@ -171,11 +175,11 @@ def _section_identity(inp: SpecialistPromptInputs) -> list[str]:
     if _authors_patches(inp):
         capability_line = (
             "probe the host via Bash, **author source patches into your isolated"
-            " worktree**, and use as many of your ``max_turns`` LLM turns as you need"
+            " worktree**, and use as many LLM turns as you need"
         )
         deliverable_line = "(Section 8) carrying ``proposal_set`` + ``patches_written``. The hard"
     else:
-        capability_line = "probe the host via Bash, and use as many of your ``max_turns`` LLM turns as you need"
+        capability_line = "probe the host via Bash, and use as many LLM turns as you need"
         deliverable_line = "(Section 8) carrying ``proposal_set``. The hard"
     if inp.allocated_gpu_ids:
         leaf_examples = "bench N candidates of one lever at once, or read several subsystems"
@@ -218,6 +222,7 @@ def _section_identity(inp: SpecialistPromptInputs) -> list[str]:
     if inp.allocated_gpu_ids:
         body.extend(_gpu_autonomy_block(inp))
     body.extend(_cpu_selfcheck_block(inp))
+    body.extend(native_server_blocks(inp))
     if inp.auto_retry_reason.strip():
         body.extend(_auto_retry_note_block(inp))
     return body
@@ -225,9 +230,7 @@ def _section_identity(inp: SpecialistPromptInputs) -> list[str]:
 
 def _auto_retry_note_block(inp: SpecialistPromptInputs) -> list[str]:
     """Heads-up block when this dispatch is a bounded auto-retry of a prior
-    transient (timeout / crash / stale-heartbeat) attempt. Advisory only —
-    the mandate is unchanged; the note nudges the specialist to scope its work
-    so it finishes within budget this time.
+    transient (timeout / crash / stale-heartbeat) attempt.
 
     Args:
         inp: The specialist prompt inputs (reads ``auto_retry_reason``).
@@ -242,11 +245,6 @@ def _auto_retry_note_block(inp: SpecialistPromptInputs) -> list[str]:
         "",
         "Your previous attempt on this task did NOT finish cleanly — the "
         f"Coordinator is re-dispatching you. Reason: ``{reason}``.",
-        "This is a transient infrastructure failure (a timeout, crash, or "
-        + "silent hang), not a rejection of the approach. Scope your "
-        + "investigation so you reach a single ``specialist_done`` within "
-        + "``max_turns`` this time: prefer fewer, higher-confidence probes, "
-        + "and avoid long-running shell that risks the same timeout.",
     ]
 
 
@@ -352,8 +350,7 @@ def _freeform_block(inp: SpecialistPromptInputs) -> list[str]:
         f"> {desc}",
         "",
         "Set ``scope='freeform'`` on each proposal. Your single deliverable is "
-        + f"still ONE ``specialist_done`` carrying {deliverable}. Never "
-        + "self-report numeric speedups — the Coordinator measures gain.",
+        + f"still ONE ``specialist_done`` carrying {deliverable}.",
     ]
 
 
@@ -361,7 +358,7 @@ def _cross_domain_block(inp: SpecialistPromptInputs) -> list[str]:
     """Cross-domain mandate appended when ``scope == 'domains'``. The
     single deliverable is still
     ONE ``specialist_done``; the difference is the patch may span every domain
-    in scope and the Critic will hold it to the cross-domain rules.
+    in scope.
 
     Args:
         inp: The specialist prompt inputs (reads ``extra_focus_tags`` /
@@ -380,18 +377,14 @@ def _cross_domain_block(inp: SpecialistPromptInputs) -> list[str]:
         + "together when (and only when) the change must happen jointly — a "
         + "combination no single-domain specialist could surface from within "
         + "its own boundary.",
-        "",
-        "In your ``specialist_done`` you MUST justify the combination:",
-        "- give an independent rationale for the change **within each domain** " + "in scope;",
-        "- name the **coupling points** (why these changes must land together) "
-        + "and at least one **side effect** of the combination;",
-        "- show this is genuine cross-domain synthesis, not a concatenation of "
-        + "two independent single-domain edits (that is an explore grid combo, "
-        + "not a cross-domain patch).",
-        "Set ``scope='domains'`` on the proposal so the Critic attaches the "
-        + "cross-domain review rules. Never self-report numeric speedups — the "
-        + "Coordinator measures gain.",
     ]
+
+
+def _mandate_kept_row(inp: SpecialistPromptInputs) -> list[str]:
+    """What a ``--no-source-changes`` session keeps, as the dispatch delivers it: patches or proposals only."""
+    if not inp.no_source_changes:
+        return []
+    return [KEPT_LAUNCH_CONFIG_ONLY_ROW if _authors_patches(inp) else KEPT_PROPOSALS_ONLY_ROW]
 
 
 # Section 0 — Mandate (deliverable contract + run status)
@@ -417,6 +410,7 @@ def _section_mandate(inp: SpecialistPromptInputs) -> list[str]:
     ]
     if anchor:
         rows.append(f"- anchor: `{anchor}`")
+    rows.extend(_mandate_kept_row(inp))
     rows.extend(_mandate_run_status(inp))
 
     rows.extend(
@@ -448,10 +442,10 @@ def _section_mandate(inp: SpecialistPromptInputs) -> list[str]:
         rows.extend(
             [
                 "",
-                "Already tried this session — avoid the same or equivalent change:",
+                "Already tried this session:",
             ]
         )
-        for att in inp.prior_attempts[:20]:
+        for att in inp.prior_attempts:
             ref = first_text(att.get("ref"))
             if not ref:
                 continue
@@ -471,7 +465,7 @@ def _mandate_run_status(inp: SpecialistPromptInputs) -> list[str]:
 
     if not (inp.baseline_tput > 0 or inp.keep_threshold_pct > 0):
         return []
-    rows = ["", "Run status (read-only context; do NOT re-state these as your own measurements):"]
+    rows = ["", "Run status (read-only context):"]
     if inp.baseline_tput > 0:
         rows.append(f"- baseline: {format_primary_metric(inp.framework, inp.baseline_tput)}")
     if inp.current_tput > 0:
@@ -484,7 +478,7 @@ def _mandate_run_status(inp: SpecialistPromptInputs) -> list[str]:
         rows.append(f"- KEEP threshold this cycle: {inp.keep_threshold_pct:.2f}%")
     if inp.applied_stack:
         stack_items = ", ".join(
-            f"{e.get('variant_name', '?')} ({e.get('gain_pct', 0):+.2f}%)" for e in inp.applied_stack[:6]
+            f"{e.get('variant_name', '?')} ({e.get('gain_pct', 0):+.2f}%)" for e in inp.applied_stack
         )
         rows.append(f"- applied stack: {stack_items}")
     return rows
@@ -667,6 +661,7 @@ def _section_output_protocol(inp: SpecialistPromptInputs) -> list[str]:
             f"  accuracy passes, and may KEEP a drop of up to {CORRECTNESS_FIX_MAX_DROP_PCT:.0f}% on the graded axis",
             "  (throughput, or p50 interactivity with the other interactivity guards still held)",
             "  within the latency budget.",
+            *bridge_switch_rule(gap_canonical_id=inp.gap_canonical_id, runtime_findings=inp.runtime_findings),
         ]
         no_output = "  AND no ``patches_written``/``artifacts_written``; in that case"
     else:
@@ -697,12 +692,10 @@ def _section_output_protocol(inp: SpecialistPromptInputs) -> list[str]:
         *PROPOSAL_SET_RULES,
         *patch_fields,
         *no_proposal_rule,
-        "- ``new_findings`` is a list of learned items. Research scouts must",
-        "  emit source-backed ``{what, source, expected_impact, accuracy_risk,",
-        "  domain_tags[]}`` records.",
+        "- ``new_findings`` is a list of learned items. Research scouts must emit source-backed ``{what, source,",
+        "  expected_impact, accuracy_risk, domain_tags[]}`` records.",
         "- ``residual_questions`` carries to the next specialist round.",
-        "",
-        (f"Hard cap: at most **{inp.max_turns}** LLM turns. Emit specialist_done before the cap."),
+        *review_request(inp),
     ]
 
 
@@ -756,14 +749,11 @@ def _section_iron_rules(inp: SpecialistPromptInputs) -> list[str]:
         "",
         *gpu_rule,
         *integration_rule,
-        "3. Only ``specialist_done``, ``send_message``, and ``alert`` are",
-        "   accepted intents; all others are dropped.",
-        "4. You **MUST** finish within ``max_turns`` LLM turns and end with",
-        "   exactly one ``specialist_done`` exit signal. Silence past the cap",
-        "   synthesizes an empty done.",
-        f"5. Use ``{workspace}/`` for ALL writes. It and ``SESSION_DIR`` are the",
-        "   only directories the dispatcher hands you to write; the source trees",
-        "   are yours to read.",
+        "3. Only ``specialist_done``, ``send_message``, and ``alert`` are accepted intents; all others are dropped.",
+        "4. End with exactly one ``specialist_done`` exit signal.",
+        f"5. Use ``{workspace}/`` for ALL writes. It and ``SESSION_DIR`` are the only directories the dispatcher",
+        "   hands you to write; the source trees are yours to read. Keep your own probe scripts, logs and any",
+        "   server you start under ``scratch/`` there: that folder is never part of what you deliver.",
         "6. On tool error or no useful action left, emit",
         "   ``specialist_done{proposal_set=[], summary='<why>'}``.",
         f"7. {BASH_KILL_SAFETY_PREAMBLE}",
@@ -779,11 +769,9 @@ def _section_enablement_playbook(inp: SpecialistPromptInputs) -> list[str]:
     ``enablement_failure_signature``. Kept in the user prompt so the cached
     system prompt stays task-independent.
 
-    The dispatch's own evidence — source lines near the offending site (plus the
-    checkpoint weight inventory on a weight-init failure) and the ranked bridging
-    refs — is folded in from ``enablement_*`` inputs. Without them the mandate
-    renders its generic skeleton, so the agent is told to find a bridge while the
-    candidates already discovered for it are withheld.
+    The dispatch's own evidence — source lines near the offending site, plus the
+    checkpoint weight inventory on a weight-init failure — is folded in from
+    ``enablement_source_context``.
 
     Args:
         inp: Assembled prompt inputs for the current dispatch.
@@ -799,11 +787,11 @@ def _section_enablement_playbook(inp: SpecialistPromptInputs) -> list[str]:
         (inp.framework or "").strip().lower(),
         model or "(target model)",
         FailureSignature.from_dict(inp.enablement_failure_signature),
-        candidate_refs=inp.enablement_candidate_refs,
         source_context=inp.enablement_source_context,
     )
     rows = ["## 1b. ENABLEMENT PLAYBOOK", ""]
     rows.extend(mandate.splitlines())
+    rows.extend(ENABLEMENT_LAUNCH_CONFIG_ONLY_LINES if inp.no_source_changes else ())
     acc_cfg = inp.enablement_accepted_config or {}
     acc_envs = {str(k): str(v) for k, v in (acc_cfg.get("extra_envs") or {}).items()}
     acc_args = str(acc_cfg.get("extra_server_args") or "").strip()
@@ -820,66 +808,13 @@ def _section_enablement_playbook(inp: SpecialistPromptInputs) -> list[str]:
     return rows
 
 
-# Section 1a — PD-disaggregation
-def _section_pd_disaggregation(inp: SpecialistPromptInputs) -> list[str]:
-    """§1a — PD-disaggregation context (omitted unless pd_mode==disaggregated).
-
-    Surfaces the prefill/decode split so the specialist targets each role's
-    distinct bottleneck (prefill: compute / TTFT; decode: memory-bandwidth /
-    TPOT) and the KV-transfer path, instead of treating the server as one pool.
-    Reads the multi-node state directly; returns ``[]`` on the single-node /
-    aggregated paths so the section is dropped.
-
-    Args:
-        inp (SpecialistPromptInputs): The assembled prompt inputs (unused; the
-            PD topology is read from multi-node state).
-
-    Returns:
-        list[str]: The PD-disaggregation section lines, or ``[]`` when not
-        disaggregated.
-    """
-    from hyperloom.orchestrator.actions.executors._multi_node_env import (
-        pd_topology_from_state,
-    )
-
-    pd = pd_topology_from_state()
-    if not pd:
-        return []
-    tb = pd.get("transfer_backend") or "the KV transfer backend"
-    return [
-        "## 1a. PD-DISAGGREGATION (prefill/decode separated)",
-        "",
-        "This deployment runs **prefill/decode disaggregation**: prefill and "
-        "decode execute on SEPARATE GPU nodes, exchanging KV cache via "
-        f"`{tb}`. Optimize each role for its OWN bottleneck — do NOT treat the "
-        "server as a single pool:",
-        "",
-        f"- **Prefill** ({pd.get('prefill_nodes')} node(s), tp={pd.get('prefill_tp')}, "
-        f"ep={pd.get('prefill_ep')}): compute-bound; drives **TTFT**. Levers: "
-        "chunked-prefill size, attention backend for long ISL, MoE dispatch, "
-        "prefill token/batch budget.",
-        f"- **Decode** ({pd.get('decode_nodes')} node(s), tp={pd.get('decode_tp')}, "
-        f"ep={pd.get('decode_ep')}): memory-bandwidth-bound; drives **TPOT/ITL**. "
-        "Levers: KV-cache / mem-fraction, max-running-requests, dp-attention, "
-        "decode MoE a2a backend.",
-        f"- **KV transfer** (`{tb}`): watch bootstrap / transfer stalls; RDMA/IB "
-        "device selection affects decode start latency.",
-        "- **Balance**: tune the prefill:decode node/TP ratio to the workload shape "
-        + "— a saturated role caps end-to-end throughput.",
-        "",
-        "Per-role GPU telemetry is in the benchmark report's "
-        "`gpu_monitor_by_role` (prefill vs decode util / power / VRAM); use it to "
-        "confirm which role is the bottleneck BEFORE proposing changes.",
-    ]
-
-
 # Top-level assembler
 def build_specialist_prompts(inp: SpecialistPromptInputs) -> tuple[str, str]:
     """Assemble the full specialist prompt from its section builders.
 
     The system prompt carries the immutable contract (identity, output
     protocol, iron rules) and the user prompt carries the per-task context
-    (hardware, optional PD-disaggregation, execution budget, gap, KB,
+    (hardware, execution budget, gap, KB,
     roofline, recipe, lessons, pitfalls, PR feed, source hint and
     orchestration notes). The split lets the LLM backend cache the system
     prompt across specialists.
@@ -904,7 +839,6 @@ def build_specialist_prompts(inp: SpecialistPromptInputs) -> tuple[str, str]:
         user_sections = [
             _section_mandate(inp),
             _section_hardware(inp),
-            _section_pd_disaggregation(inp),  # § 1a (omitted unless disaggregated)
             _section_execution_budget(inp),  # omitted when no budget
             _section_gap(inp),
             _section_enablement_playbook(inp),  # § 1b (mandate + ladder book)
@@ -917,18 +851,16 @@ def build_specialist_prompts(inp: SpecialistPromptInputs) -> tuple[str, str]:
         user_sections = [
             _section_mandate(inp),
             _section_hardware(inp),
-            _section_pd_disaggregation(inp),
             _section_execution_budget(inp),
             _section_gap(inp),
             _section_experience_kb(inp),
+            _section_runtime_findings(inp) if carries_timing_lines(inp) else [],
+            _section_source_hint(inp) if _authors_patches(inp) else [],
         ]
-        if _authors_patches(inp):
-            user_sections.append(_section_source_hint(inp))
     else:
         user_sections = [
             _section_mandate(inp),
             _section_hardware(inp),
-            _section_pd_disaggregation(inp),  # § 1a (PD-disaggregation; omitted unless disaggregated)
             _section_execution_budget(inp),  # omitted when no budget
             _section_gap(inp),
             _section_kb_context(inp),

@@ -3,10 +3,18 @@
 
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
+from hyperloom.common.outside_facts import NATIVE_AUX_MODEL_FLAGS, NATIVE_SERVING, kernel_knobs
+from hyperloom.common.tests.handed_names import (
+    knob_words_named,
+    pull_requests_named,
+    server_options_named,
+)
 from hyperloom.contracts.recipe import ConfigDelta, RecipeDelta
+from hyperloom.measure.runner.native.server_options import OptionInventory, ServerOption, write_inventory
 from hyperloom.orchestrator.state.base_launch import ServerBase
 from hyperloom.orchestrator.prompts.specialist_prompt_builder import BASH_KILL_SAFETY_PREAMBLE
 from hyperloom_multibranch.contracts.branch_log import BranchLogEntry, BranchLogType
@@ -16,11 +24,11 @@ from hyperloom_multibranch.contracts.judgement import AccuracyVerdict, Judgement
 from hyperloom_multibranch.contracts.lifecycle import BranchTask
 from hyperloom_multibranch.contracts.blackboard.records import BranchLogRecord, InboxItem
 from hyperloom_multibranch.contracts.blackboard.vocab import InboxKind
-from hyperloom_multibranch.rulegate.agentx import AgentXObjective
+from hyperloom_multibranch.rulegate.agentx import DECODE_SPEED_BELOW_ROOT, DECODE_SPEED_FLOOR_PCT, AgentXObjective
 from hyperloom_multibranch.specialist import prompts
-from hyperloom_multibranch.specialist.directions import DIRECTIONS
 from hyperloom_multibranch.contracts.blackboard.exhausted import EXHAUSTED_PREFIX, ExhaustedWhy
 from hyperloom_multibranch.contracts.sources import NativeTree, SourceRoot
+from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.specialist.prompts import (
     ENTRY_CHARS,
     RECENT_ENTRIES,
@@ -30,6 +38,7 @@ from hyperloom_multibranch.specialist.prompts import (
     RoleWorkload,
     launch_prompt,
     prompt_versions,
+    RoleServer,
     role_prompt,
 )
 from hyperloom_multibranch.specialist.judging import NOTICE
@@ -91,6 +100,25 @@ def test_the_role_names_the_workload_every_step_s_tool_and_the_rules():
         role_prompt(RoleWorkload(" \n"))
 
 
+def test_an_agentx_role_tests_as_a_batch_too_and_alone_reads_the_slots_wait_test_replies_with():
+    agentx = " ".join(role_prompt(RoleWorkload(NAMED, WorkloadKind.AGENTX, AgentXObjective.P50_INTERACTIVITY)).split())
+    inferencex = " ".join(role_prompt(WORKLOAD).split())
+
+    assert "submit every independent candidate you have for your head as soon as it is ready" in agentx
+    assert "one submitted otherwise waits in the queue" in agentx and "rather than queue it" not in agentx
+    assert ("branch_free_slots" in agentx, "branch_free_slots" in inferencex) == (True, False)
+
+
+def test_the_role_tests_independent_candidates_as_a_batch_and_never_to_fill_a_slot():
+    prompt = " ".join(role_prompt(WORKLOAD).split())
+
+    assert "submit every independent candidate you have for your head as soon as it is ready" in prompt
+    assert "do not wait for its result before you submit another independent candidate" in prompt
+    assert "Up to K of your tests run at once and the rest wait in the queue" in prompt
+    assert "never a test just to fill a slot" in prompt
+    assert "you submit that one again on the new head" in prompt
+
+
 def test_the_role_reads_the_briefs_two_direction_lists_before_claiming_and_chooses_as_before_without_them():
     prompt = " ".join(role_prompt(WORKLOAD).split())
     settings, code = (title.split(" (")[0] for title in (SETTINGS_TITLE, CODE_TITLE))
@@ -111,14 +139,14 @@ def test_the_role_names_the_config_delta_keys_that_recipe_delta_reads():
 
 def test_the_role_shows_the_session_s_frozen_base_launch_read_only():
     base = ServerBase(args="--tp-size 4 --enable-hierarchical-cache --hicache-size 180", env={"SGLANG_X": "true"})
-    prompt = " ".join(role_prompt(WORKLOAD, base=base).split())
+    prompt = " ".join(role_prompt(WORKLOAD, server=RoleServer(base)).split())
 
     assert "The session's base launch, frozen when it started and read-only" in prompt
     assert "Server arguments: --tp-size 4 --enable-hierarchical-cache --hicache-size 180." in prompt
     assert "Environment: SGLANG_X=true." in prompt
     assert "an empty extra_server_args means this launch as it is" in prompt
     assert "frozen when it started" not in " ".join(role_prompt(WORKLOAD).split())
-    empty = " ".join(role_prompt(WORKLOAD, base=ServerBase()).split())
+    empty = " ".join(role_prompt(WORKLOAD, server=RoleServer(ServerBase())).split())
     assert "Server arguments: none. Environment: none." in empty
 
 
@@ -134,7 +162,7 @@ def test_the_wake_and_nudge_messages_say_what_arrived_or_that_nothing_did():
 
     woken = prompts.wake_message([item], [])
     assert "this arrived for your branch" in woken and "- judgement r7: r7 measured +2.1%: committed" in woken
-    nudge = prompts.nudge_message()
+    nudge = prompts.nudge_message(profiled=True)
     assert "nothing new for your branch" in nudge
     assert "Nothing arrives on its own" in nudge and "blackboard_brief" in nudge
     assert "decides when your branch stops" not in nudge
@@ -176,19 +204,49 @@ def test_an_inferencex_role_names_its_bar_and_defects_and_no_agentx_objective():
     assert not any(word in role for word in ("P50", "P90", "interactivity", "output throughput"))
 
 
+def test_a_scriptable_role_names_what_its_script_makes_fixed_and_its_image_quality_gate():
+    told = role_prompt(RoleWorkload(NAMED, WorkloadKind.SCRIPTABLE))
+    role = " ".join(told.split())
+
+    assert "graded on the images it makes per second" in role and "a change of any of them is refused" in role
+    assert "options of the xDiT CLI, given after the script's own" in role
+    assert "the image-quality gate" in role and "LPIPS at most 0.15, SSIM at least 0.85, MSE at most 0.006" in role
+    assert "dropped_requests" not in role and "long_context_dropped" not in role
+    assert prompts._SCRIPTABLE_LEVERS in told
+
+
 @pytest.mark.parametrize("objective", list(AgentXObjective))
 def test_an_agentx_role_tells_its_objective_bar_and_guards(monkeypatch, objective):
     monkeypatch.setenv("HYPERLOOM_PERF_NOISE_PCT", "4")
-    role = " ".join(role_prompt(RoleWorkload(NAMED, objective)).split())
+    role = " ".join(role_prompt(RoleWorkload(NAMED, WorkloadKind.AGENTX, objective)).split())
     guards = objective.guards
 
     assert f"graded on {objective.title} ({objective.metric}): {objective.description}" in role
     assert f"bar of +{objective.bar_pct:g}% on it" in role and "+2%" in role
     assert " and ".join(f"{guard.name} ({guard.metric})" for guard in guards) + " each hold within 4%" in role
     assert all(f"{guard.name} as {guard.refusal}" in role for guard in guards)
-    assert f"a {objective.title} gain bought with {guards[0].name} or {guards[1].name}" in role
+    assert f"a {objective.title} gain bought with {' or '.join(guard.name for guard in guards)}" in role
     assert "output throughput" not in role and "dropped_requests" not in role
     assert "spread of the baseline measurements" not in role
+
+
+def test_a_p50_interactivity_role_names_the_decode_speed_guard():
+    role = " ".join(role_prompt(RoleWorkload(NAMED, WorkloadKind.AGENTX, AgentXObjective.P50_INTERACTIVITY)).split())
+
+    assert "P50 decode speed (decode_speed_p50)" in role
+    assert "P50 decode speed as decode_speed_regressed" in role
+    assert (
+        f"its P50 decode speed within {DECODE_SPEED_FLOOR_PCT:g}% of the root's baseline, a bound on the whole chain "
+        f"of commits ({DECODE_SPEED_BELOW_ROOT})"
+    ) in role
+
+
+def test_a_total_token_throughput_role_holds_nothing_to_the_root():
+    role = " ".join(
+        role_prompt(RoleWorkload(NAMED, WorkloadKind.AGENTX, AgentXObjective.TOTAL_TOKEN_THROUGHPUT)).split()
+    )
+
+    assert DECODE_SPEED_BELOW_ROOT not in role
 
 
 def test_a_resumed_cli_hears_why_it_stopped_its_worktree_and_what_arrived_meanwhile():
@@ -210,9 +268,7 @@ def test_the_role_says_a_branch_opened_on_a_focus_starts_from_that_operator():
     prompt = role_prompt(WORKLOAD)
 
     label = FOCUS_LINE.split(",")[0]
-    assert (
-        f'When the brief names a "{label}", start from that operator, within your direction if you have one' in prompt
-    )
+    assert f'When the brief names a "{label}", start from that operator' in prompt
 
 
 def test_the_role_says_how_to_record_a_direction_done_on_a_head_with_every_reason():
@@ -222,7 +278,6 @@ def test_the_role_says_how_to_record_a_direction_done_on_a_head_with_every_reaso
     assert all(why.value in prompt for why in ExhaustedWhy)
     assert "does not stop your branch" in prompt
     assert "at least one: a direction you have not tested is not done" in prompt
-    assert "direction (the name of the session's direction exactly as listed below" in prompt
 
 
 def test_the_role_tests_a_replayable_champion_on_the_head_before_other_directions():
@@ -279,14 +334,16 @@ def test_every_launch_shows_the_branch_s_direction_before_the_brief():
     assert "Your branch's direction" not in _launch(brief="leads: none", direction=" \n")
 
 
-def test_the_session_s_directions_are_distinct_and_lead_with_the_four_a_small_session_takes():
-    assert len(set(DIRECTIONS)) == len(DIRECTIONS) == 11
-    assert [text.split(":")[0] for text in DIRECTIONS[:4]] == [
-        "Fast path checks",
-        "GEMM tuning",
-        "Fusion",
-        "Server arguments and environment variables",
-    ]
+#: The options of the server the rule pack states, which a prompt repeats.
+_STATED_OPTIONS = server_options_named(
+    " ".join((*NATIVE_SERVING["llamacpp"].values(), *NATIVE_AUX_MODEL_FLAGS["llamacpp"]))
+)
+
+
+def _handed_over(text: str) -> set[str]:
+    """What ``text`` names that a specialist is to find: a prompt teaches the method and asks for evidence, and an
+    option of the server, a word of a kernel knob or a pull request it named would be the answer handed over."""
+    return (server_options_named(text) - _STATED_OPTIONS) | knob_words_named(text) | pull_requests_named(text)
 
 
 def test_each_prompt_is_versioned_by_its_own_text(monkeypatch):
@@ -305,11 +362,19 @@ def test_each_prompt_is_versioned_by_its_own_text(monkeypatch):
     [
         ("_DEV_SANDBOX", lambda text: text + " One more rule.", "specialist_role"),
         ("_NATIVE", lambda text: text + " One more rule.", "specialist_role"),
+        ("_CHECKOUT_CARRIED", lambda text: text + " One more rule.", "specialist_role"),
+        ("_CHECKOUT_LOGS", lambda text: text + " One more rule.", "specialist_role"),
+        ("DISCOVERY_TEXTS", lambda texts: (*texts, "One more rule."), "specialist_role"),
         ("_REFERENCES", lambda text: text + " One more rule.", "specialist_role"),
         ("_BASE", lambda text: text + " One more rule.", "specialist_role"),
         ("_HOLDS", lambda holds: {**holds, "geak": holds["geak"] + " more"}, "specialist_role"),
         ("_INFERENCEX_GRADING", lambda grading: replace(grading, trade_off=", more"), "specialist_role"),
+        ("_scriptable_grading", lambda grading: lambda: replace(grading(), trade_off=", more"), "specialist_role"),
+        ("_SCRIPTABLE_LEVERS", lambda text: text + " One more rule.", "specialist_role"),
         ("_LEASE_WAKE", lambda text: text + " One more rule.", "specialist_launch"),
+        ("_UNPROFILED", lambda text: text + " One more rule.", "specialist_role"),
+        ("_CHECKOUT_REVIEW", lambda text: text + " One more rule.", "specialist_role"),
+        ("_FIRST_IDEA_CHECKOUT", lambda text: text + " One more rule.", "specialist_role"),
         ("_WAIT_WAKE", lambda text: text + " One more rule.", "specialist_launch"),
     ],
 )
@@ -401,3 +466,37 @@ def test_the_role_names_native_sources_only_when_the_session_lays_them_out(tmp_p
     assert "sgl_kernel" not in role_prompt(WORKLOAD).split("sglang/kernels/jit/csrc")[1]
     assert "python/sglang/kernels/aot" in native and "pending_build" in native and "CMakeLists.txt" in native
     assert native.startswith(role_prompt(WORKLOAD))
+
+
+def test_the_role_tells_a_specialist_of_a_checkout_built_framework_which_trees_it_may_change():
+    server = RoleServer(checkouts=("llamacpp",), test_outputs=_TEST_OUTPUTS)
+    prompt = " ".join(role_prompt(WORKLOAD, server=server).split())
+
+    assert "llamacpp's source: your worktree holds the llamacpp repository" in prompt
+    assert "ggml/, src/, include/, common/, tools/server/. Only these trees are yours to change" in prompt
+    assert "CMakeLists.txt" in prompt and "pending_build" in prompt and "worktree_check does not apply" in prompt
+    assert "llamacpp's source" not in role_prompt(WORKLOAD)
+
+
+def test_what_a_specialist_of_a_checkout_built_server_or_a_scriptable_script_is_told_names_no_answer(tmp_path):
+    server = RoleServer(checkouts=("llamacpp",), test_outputs=_inventory(tmp_path).parent, profiled=False)
+    role = role_prompt(WORKLOAD, server=server)
+
+    assert _handed_over(role) == set()
+    assert not any(knob in role for knob in kernel_knobs())
+    assert _handed_over(prompts.nudge_message(profiled=False)) == set()
+    assert _handed_over(role_prompt(RoleWorkload(NAMED, WorkloadKind.SCRIPTABLE))) == set()
+
+
+#: The directory a test result's output_dir is relative to.
+_TEST_OUTPUTS = Path("/mb/MB-toolbox")
+
+
+def _inventory(directory: Path) -> Path:
+    """The option file of a server that takes three options, one of them set by its launch, in ``directory``."""
+    options = (
+        ServerOption(("-a", "--alpha"), "the first", set_by_base=True),
+        ServerOption(("--beta",), "the second", set_by_base=False),
+        ServerOption(("--gamma", "--no-gamma"), "the third", set_by_base=False),
+    )
+    return write_inventory(OptionInventory("server", "0" * 64, "--alpha 1", options), directory)

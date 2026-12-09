@@ -35,7 +35,6 @@ from hyperloom_multibranch.scheduling.hosted_run import (
     GrantEnd,
     final_reserve_seconds,
     grant_end,
-    grant_explore_cap,
 )
 from hyperloom_multibranch.scheduling.final import FinalCandidate, FinalCandidates, FinalSelector
 from hyperloom_multibranch.scheduling.requests import SessionChecks
@@ -72,11 +71,8 @@ def _host(tmp_path: Path, **grant: int) -> HostInfo:
 
 
 @pytest.mark.parametrize("grant", [{}, {"max_gpus": 8}], ids=["no_grant", "no_runtime"])
-def test_a_run_whose_grant_states_no_runtime_has_no_grant_end_and_no_explore_cap(
-    tmp_path: Path, grant: dict[str, int]
-) -> None:
+def test_a_run_whose_grant_states_no_runtime_has_no_grant_end(tmp_path: Path, grant: dict[str, int]) -> None:
     assert grant_end(_host(tmp_path, **grant)) is None
-    assert grant_explore_cap(_host(tmp_path, **grant)) is None
 
 
 def test_the_reserve_of_one_test_covers_the_wind_down_three_attempts_their_backoff_and_a_cold_start() -> None:
@@ -272,13 +268,13 @@ async def _validated(
 async def test_the_reserve_covers_two_candidates_sweeps_reproductions_and_regression_cases_queued_on_final_s_slots(
     parallel: int,
 ) -> None:
-    cases = {"i1": (CASE_SEC,) * 4, "c7": (CASE_SEC,) * 4}
+    cases = {"i1": (CASE_SEC,) * 6, "c7": (CASE_SEC,) * 6}
 
     work, needed = await _validated(FinalCandidates(INTEGRATION, BRANCH, 1000.0), parallel, cases)
 
-    sweep = len(WORKLOAD.final_concs) * TEST_SEC
-    assert len(WORKLOAD.final_concs) == 3
-    assert work == FinalWork(2 * (sweep + TEST_SEC) + 8 * CASE_SEC, sweep, TEST_SEC, parallel)
+    sweep = len(WORKLOAD.final_sweep_concs) * TEST_SEC
+    assert len(WORKLOAD.final_sweep_concs) == 2
+    assert work == FinalWork(2 * (sweep + TEST_SEC) + 12 * CASE_SEC, sweep, TEST_SEC, parallel)
     assert final_reserve_seconds(work) >= needed, "FINAL's tests end inside its reserve"
     assert _three_attempts_of_one_test() < needed, "three attempts of one test fall short of the queued validation"
 
@@ -299,6 +295,6 @@ async def test_a_sweep_dominated_chain_whose_sweep_meets_two_infra_failures_ends
 
     work, needed = await _validated(FinalCandidates(root, None, 1000.0), 4, {}, sweep_failures=2)
 
-    assert work.longest == len(WORKLOAD.final_concs) * TEST_SEC
+    assert work.longest == len(WORKLOAD.final_sweep_concs) * TEST_SEC
     assert final_reserve_seconds(work) >= needed
     assert _three_attempts_of_one_test() < needed, "three attempts of one test fall short of a sweep and its retries"

@@ -14,33 +14,28 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from hyperloom_common.shared_storage import current_umask
 from hyperloom_multibranch.contracts.blackboard import Role
 from hyperloom_multibranch.contracts.blackboard.records import BlackboardSnapshot
 from hyperloom_multibranch.blackboard.learning_search import Retrieval, RetrievalLog, RetrievalSource
 from hyperloom_multibranch.blackboard.local.files import publish_once
 from hyperloom_multibranch.blackboard.local.segments import Entry, EntryKind, SegmentWriter
-from hyperloom_multibranch.blackboard.rsi.frontier import FrontierScoring
 from hyperloom_multibranch.blackboard.rsi.ladder import Trial, record_trial
 from hyperloom_multibranch.blackboard.rsi.menu import DirectionMenu, MenuLog
 from hyperloom_multibranch.blackboard.rsi.outcomes import OutcomePool, SpecialistOutcomes
 from hyperloom_multibranch.blackboard.rsi.playbook import PlaybookPool, Retired
+from hyperloom_common.tests.fs_modes import setgid_dir
 
 WRITER = "a.h.1.0000"
 
 
-def _umask() -> int:
-    with open("/proc/self/status", encoding="ascii") as status:
-        return next(int(line.split()[1], 8) for line in status if line.startswith("Umask:"))
-
-
 @pytest.fixture(autouse=True)
 def _a_umask_that_keeps_group_write_off() -> None:
-    assert _umask() & 0o020, "the test needs a umask that keeps group write off what a plain create makes"
+    assert current_umask() & 0o020, "the test needs a umask that keeps group write off what a plain create makes"
 
 
 def _mode(path: Path) -> int:
@@ -50,10 +45,7 @@ def _mode(path: Path) -> int:
 @pytest.fixture
 def shared(tmp_path: Path) -> Path:
     """``tmp_path`` set up to be shared: setgid, group-writable, closed to others."""
-    tmp_path.chmod(0o2775)
-    if not tmp_path.stat().st_mode & stat.S_ISGID:
-        pytest.skip("this filesystem does not keep the setgid bit for the test user")
-    return tmp_path
+    return setgid_dir(tmp_path)
 
 
 def _entry(seq: int) -> Entry:
@@ -87,7 +79,6 @@ def _every_writer(root: Path, snapshot: BlackboardSnapshot) -> dict[Path, int]:
         snapshot, Retrieval("s1", RetrievalSource.TOOL, "fp8"), ()
     )
     MenuLog(root / "menus" / "menus.jsonl").record(DirectionMenu("s1", "c1", 0.0, control=False))
-    FrontierScoring._append(root / "frontier" / "frontier.jsonl", b"{}\n")
     OutcomePool(root / "outcomes").record(SpecialistOutcomes("s1"))
     playbooks = PlaybookPool(root)
     playbooks.retire(Retired("p1", 1.0, "e"))
@@ -101,8 +92,6 @@ def _every_writer(root: Path, snapshot: BlackboardSnapshot) -> dict[Path, int]:
         root / "reports" / "learnings.jsonl": 0o664,
         root / "menus": 0o2775,
         root / "menus" / "menus.jsonl": 0o664,
-        root / "frontier": 0o2775,
-        root / "frontier" / "frontier.jsonl": 0o664,
         root / "outcomes": 0o2775,
         root / "outcomes" / "s1.json": 0o644,
         root / "playbooks": 0o2775,
@@ -134,7 +123,7 @@ def test_outside_shared_storage_every_writer_keeps_what_it_makes_as_private_as_b
 
     made = _every_writer(root, snapshot)
 
-    umask = _umask()
+    umask = current_umask()
     owner_only = {root / name for name in _OWNER_ONLY_ELSEWHERE}
     assert owner_only <= made.keys()
     for path, shared_mode in made.items():
@@ -152,27 +141,15 @@ def test_a_segment_already_there_is_appended_to_not_replaced(shared: Path) -> No
     assert path.stat().st_ino == inode and len(path.read_bytes().splitlines()) == 2
 
 
-@pytest.mark.parametrize(
-    "append",
-    [
-        pytest.param(lambda path: _segment(path.parent), id="segment"),
-        pytest.param(lambda path: FrontierScoring._append(path, b"{}\n"), id="frontier"),
-    ],
-)
-def test_an_append_never_goes_through_a_link_a_member_of_the_group_put_at_its_name(
-    shared: Path, append: Callable[[Path], object], caplog: pytest.LogCaptureFixture
-) -> None:
+def test_an_append_never_goes_through_a_link_a_member_of_the_group_put_at_its_name(shared: Path) -> None:
     target = shared / "elsewhere"
     link = shared / f"{WRITER}.jsonl"
     link.symlink_to(target)
 
-    try:
-        append(link)
-    except OSError as refused:
-        assert refused.errno == errno.ELOOP
-    else:
-        assert "could not append the frontier scores" in caplog.text, "the frontier log only warns"
+    with pytest.raises(OSError) as refused:
+        _segment(link.parent)
 
+    assert refused.value.errno == errno.ELOOP
     assert not target.exists(), "nothing is written through the link"
 
 

@@ -38,15 +38,6 @@ from hyperloom.contracts._validate import (
     _strings,
     _text,
 )
-from hyperloom.contracts.consistency import (
-    COMPARED_BY,
-    SHORT_PROMPTS_COMPLETE,
-    SHORT_PROMPTS_INCOMPLETE,
-    SHORT_PROMPTS_STATUSES,
-    OutputCounts,
-    OutputDifference,
-    ShortPromptConsistency,
-)
 from hyperloom.contracts.long_context import (
     LONG_CONTEXT_COMPLETE,
     LONG_CONTEXT_INCOMPLETE,
@@ -206,7 +197,6 @@ class TestRequest:
     attachments: tuple[AttachmentRef, ...] = ()
     request_id: str | None = None
     diff_ref: str = ""
-    consistency_check: bool | None = None
     long_context_check: bool | None = None
 
     def __post_init__(self) -> None:
@@ -219,8 +209,6 @@ class TestRequest:
         _optional_text(self.retest_of, "retest_of")
         if not isinstance(self.delta, RecipeDelta):
             raise MeasurementError(f"delta must be a RecipeDelta, got {self.delta!r}")
-        if self.consistency_check is not None:
-            _bool(self.consistency_check, "consistency_check")
         if self.long_context_check is not None:
             _bool(self.long_context_check, "long_context_check")
         self._check_priority()
@@ -255,13 +243,6 @@ class TestRequest:
             raise MeasurementError("a 'repro' test needs the reproduction case as an attachment")
         if len(self.concurrency) > 1 and self.kind not in (TestKind.TEST, TestKind.SWEEP):
             raise MeasurementError(f"several concurrency values are only for 'test' requests, not {self.kind.value!r}")
-
-    @property
-    def forces_consistency_check(self) -> bool:
-        """Whether the caller asks for the short-prompt consistency check: ``True`` forces it; ``None`` and ``False`` leave
-        it to the toolbox's rule, because a caller may add the check but never remove one the rule demands."""
-
-        return self.consistency_check is True
 
     @property
     def forces_long_context_check(self) -> bool:
@@ -302,8 +283,6 @@ class TestRequest:
             "request_id": self.request_id,
             "diff_ref": self.diff_ref,
         }
-        if self.consistency_check is not None:
-            document["consistency_check"] = self.consistency_check
         if self.long_context_check is not None:
             document["long_context_check"] = self.long_context_check
         return document
@@ -326,7 +305,6 @@ class TestRequest:
             attachments=tuple(map(AttachmentRef.from_document, _items(f.get("attachments", ()), "attachments"))),
             request_id=f.get("request_id"),
             diff_ref=f.get("diff_ref", ""),
-            consistency_check=_optional_bool(f.get("consistency_check"), "consistency_check"),
             long_context_check=_optional_bool(f.get("long_context_check"), "long_context_check"),
         )
 
@@ -339,8 +317,9 @@ class SandboxFacts:
     """Where one attempt ran; ``backend`` tells local measurement on one host from hosted measurement.
 
     ``card_occupancy`` is what the runner's signed result says of who else used the attempt's cards: ``clean`` when every
-    look at them found no process outside the test, ``foreign`` (with ``card_occupancy_reason`` naming the process, the card
-    and when) when one was seen and the card guard only observes, ``unknown`` (with its reason) when it could not look,
+    look at them found no process outside the test (enforcing, none that was still there when read again), ``foreign`` (with ``card_occupancy_reason`` naming the process, the card
+    and when) when one was seen and the result kept (the guard observes, or, enforcing, it was first seen after a test
+    that completed), ``unknown`` (with its reason) when it could not look,
     ``unobservable`` (with its reason) when its view of the machine refused it the look, and empty when the attempt did not say (an attempt that failed before a result, a sandbox with no card, a runner that
     predates it). It is never ``clean`` for a result nobody looked at. ``card_occupancy_method`` says how the runner told a
     process outside the test from the test's own (empty when it did not say).
@@ -826,6 +805,27 @@ class BuildPayment(str, Enum):
 
 
 @dataclass(frozen=True)
+class JitCacheState:
+    """How the shared compiled-code cache of one ``kind`` stood when the test began (``hit``, ``miss``, ``verify_failed``
+    or ``disabled``), as its signed result states it."""
+
+    kind: str
+    state: str
+
+    def __post_init__(self) -> None:
+        _text(self.kind, "a compiled-code cache's kind")
+        _text(self.state, "a compiled-code cache's state")
+
+    def to_document(self) -> dict[str, object]:
+        return {"kind": self.kind, "state": self.state}
+
+    @classmethod
+    def from_document(cls, document: object) -> JitCacheState:
+        f = _mapping(document, "a compiled-code cache state")
+        return cls(kind=f.get("kind"), state=f.get("state"))
+
+
+@dataclass(frozen=True)
 class BuildCharge:
     """One native build a test needed, as the blackboard sums build time: by its ``key`` and ``component``.
 
@@ -897,9 +897,6 @@ class TestResult:
     time. It is negative when the phases outrun the wall time, as the runner phases of a test this process re-attached
     to do, and it is ``None`` exactly when the result has no phases (a document written before they existed, a result
     no measurement made).
-    ``short_prompt_consistency`` is the check of a test the toolbox asked it for (``None`` for any other test): a frozen set
-    of short prompts answered by the test's own server, compared with the other tests' of its recipe, as counts and
-    positions only.
     ``long_context`` is the check of a test the toolbox asked it for (``None`` for any other test): a frozen set of long
     synthetic prompts answered by the candidate's own server and graded by substring match, as per-task and total scores,
     per-prompt outcomes and, when it did not answer every prompt, the reason it is ``incomplete``; a candidate's carries
@@ -909,8 +906,11 @@ class TestResult:
     ``agentx_checkpoint`` is the ruling the AgentX checkpoint made on the test's measured round (``None`` for a test it
     did not judge, or whose window never closed); a test it stopped (``stopped``) is the candidate's failure, and its
     ``gain_pct`` covers the first ``at_sec`` of the round only.
-    A document written while the greedy decode pass existed may carry ``decode_outputs`` and ``decode_identity``; they
-    mean nothing now and ``from_document`` leaves them out, so such a document still loads.
+    ``jit_cache`` is the state of each kind of the shared compiled-code cache the test's signed result states (none for a
+    test that used none, a result without a verified bundle, or a document written before it existed).
+    ``timing_lines`` are the last lines each server log of the test timed its requests with, each led by the log's path
+    below ``output_dir``, for a specialist that cannot open the logs; none for a test whose server logs no such lines,
+    and none in a document written before they existed.
     """
 
     __test__ = False
@@ -941,10 +941,11 @@ class TestResult:
     request_classes: tuple[RequestClasses, ...] = ()
     phases: tuple[PhaseTiming, ...] = ()
     unaccounted_seconds: float | None = None
-    short_prompt_consistency: ShortPromptConsistency | None = None
     long_context: LongContextResult | None = None
     builds: tuple[BuildCharge, ...] = ()
     agentx_checkpoint: AgentxCheckpointRuling | None = None
+    jit_cache: tuple[JitCacheState, ...] = ()
+    timing_lines: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _text(self.request_id, "request_id")
@@ -969,6 +970,7 @@ class TestResult:
         self._check_repro_verdict()
         _strings(self.nonfatal_warnings, "nonfatal_warnings")
         _strings(self.runtime_findings, "runtime_findings")
+        _strings(self.timing_lines, "timing_lines")
         if not isinstance(self.table_hits, tuple) or not all(isinstance(t, TableHits) for t in self.table_hits):
             raise MeasurementError(f"table_hits must be a tuple of TableHits, got {self.table_hits!r}")
         if not isinstance(self.request_classes, tuple) or not all(
@@ -979,11 +981,12 @@ class TestResult:
         self._check_findings()
         if not isinstance(self.builds, tuple) or not all(isinstance(b, BuildCharge) for b in self.builds):
             raise MeasurementError(f"builds must be a tuple of BuildCharge, got {self.builds!r}")
+        if not isinstance(self.jit_cache, tuple) or not all(isinstance(j, JitCacheState) for j in self.jit_cache):
+            raise MeasurementError(f"jit_cache must be a tuple of JitCacheState, got {self.jit_cache!r}")
 
     def _check_findings(self) -> None:
         """The checks the test ran beside its rounds, and the checkpoint's ruling on them."""
         for name, kind in (
-            ("short_prompt_consistency", ShortPromptConsistency),
             ("long_context", LongContextResult),
             ("agentx_checkpoint", AgentxCheckpointRuling),
         ):
@@ -1044,20 +1047,22 @@ class TestResult:
             "phases": [value.to_document() for value in self.phases],
             "unaccounted_seconds": self.unaccounted_seconds,
         }
-        if self.short_prompt_consistency is not None:
-            document["short_prompt_consistency"] = self.short_prompt_consistency.to_document()
         if self.long_context is not None:
             document["long_context"] = self.long_context.to_document()
         if self.builds:
             document["builds"] = [value.to_document() for value in self.builds]
         if self.agentx_checkpoint is not None:
             document["agentx_checkpoint"] = self.agentx_checkpoint.to_document()
+        if self.jit_cache:
+            document["jit_cache"] = [value.to_document() for value in self.jit_cache]
+        if self.timing_lines:
+            document["timing_lines"] = list(self.timing_lines)
         return document
 
     @classmethod
     def from_document(cls, document: object) -> TestResult:
         f = _mapping(document, "a test result")
-        sandbox, failure, consistency = f.get("sandbox"), f.get("failure_class"), f.get("short_prompt_consistency")
+        sandbox, failure = f.get("sandbox"), f.get("failure_class")
         long_context, checkpoint = f.get("long_context"), f.get("agentx_checkpoint")
         return cls(
             request_id=f.get("request_id"),
@@ -1088,10 +1093,11 @@ class TestResult:
             ),
             phases=tuple(map(PhaseTiming.from_document, _items(f.get("phases", ()), "phases"))),
             unaccounted_seconds=f.get("unaccounted_seconds"),
-            short_prompt_consistency=None if consistency is None else ShortPromptConsistency.from_document(consistency),
             long_context=None if long_context is None else LongContextResult.from_document(long_context),
             builds=tuple(map(BuildCharge.from_document, _items(f.get("builds", ()), "builds"))),
             agentx_checkpoint=None if checkpoint is None else AgentxCheckpointRuling.from_document(checkpoint),
+            jit_cache=tuple(map(JitCacheState.from_document, _items(f.get("jit_cache", ()), "jit_cache"))),
+            timing_lines=tuple(_items(f.get("timing_lines", ()), "timing_lines")),
         )
 
 
@@ -1110,7 +1116,6 @@ __all__ = [
     "TABLE_NOT_EXERCISED",
     "TABLE_NOT_OBSERVABLE",
     "TABLE_STATUSES",
-    "COMPARED_BY",
     "LONG_CONTEXT_COMPLETE",
     "LONG_CONTEXT_INCOMPLETE",
     "LONG_CONTEXT_STATUSES",
@@ -1118,9 +1123,6 @@ __all__ = [
     "PROMPT_NOT_RUN",
     "PROMPT_OK",
     "PROMPT_STATUSES",
-    "SHORT_PROMPTS_COMPLETE",
-    "SHORT_PROMPTS_INCOMPLETE",
-    "SHORT_PROMPTS_STATUSES",
     "AccuracyValue",
     "AgentxCheckpointRuling",
     "AttachmentRef",
@@ -1128,19 +1130,17 @@ __all__ = [
     "BuildCharge",
     "BuildPayment",
     "FailureClass",
+    "JitCacheState",
     "LongContextPrompt",
     "LongContextResult",
     "LongContextTask",
     "MAX_PHASE_SECONDS",
     "MeasurementError",
-    "OutputCounts",
-    "OutputDifference",
     "PhaseTiming",
     "Purpose",
     "RequestClasses",
     "RoundValue",
     "SandboxFacts",
-    "ShortPromptConsistency",
     "TableHits",
     "TestKind",
     "TestRequest",

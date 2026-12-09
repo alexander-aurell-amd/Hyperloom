@@ -11,15 +11,17 @@ from pathlib import Path
 
 import pytest
 
-from hyperloom_common.gpu_identity import AMD_GPU_BOARDS
+from hyperloom_common.gpu_card import GpuCard
 from hyperloom.orchestrator.actions.executors.targeted_build_executor import TargetedBuildExecutor
 from hyperloom.orchestrator.enablement.runtime.build_actions import TargetedBuildAction, BuildResult, FrameworkRuntime
 from hyperloom.orchestrator.loop.build_lifecycle import BuildLifecycleCollaborator
-from hyperloom.orchestrator.enablement.recipe.steps import select_linked_build
+from hyperloom.orchestrator.enablement.recipe.keep_probe import _linked_build_row
 from hyperloom.orchestrator.enablement.build import _repo_matches_targeted_build_component
-from hyperloom.inference_optimizer.gpu_types import targeted_build_validated
 from hyperloom.orchestrator.state._shared_state.enablement_round import EnablementRound
 from hyperloom.orchestrator.enablement.params import EnablementParams
+from hyperloom.orchestrator.tests._fixtures import MI325X_CARD, MI355X_CARD, publish_card
+
+_R9700_CARD = GpuCard("AMD Radeon AI PRO R9700", "7551", "gfx1201", 64, 32624, 640.0, 2920)
 
 
 # Fixture: extend the shared build_coord with framework-phase routing methods
@@ -74,18 +76,11 @@ def test_targeted_build_repo_match_reads_the_repo_name_not_its_origin(repo_url, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("gpu_type", "arch"),
-    sorted((product, board.gfx) for product, board in AMD_GPU_BOARDS.items() if targeted_build_validated(product)),
-)
-async def test_escalate_enqueues_for_compiled_gap(coord, monkeypatch, gpu_type, arch):
-    """A build with no arch is refused at preflight, so every accepted board has to carry one."""
-    coord.shared_state.gpu_type = gpu_type
+@pytest.mark.parametrize("card", [MI325X_CARD, MI355X_CARD, _R9700_CARD], ids=lambda card: card.gfx)
+async def test_escalate_enqueues_for_compiled_gap(coord, monkeypatch, card):
+    """Every arch is offered a build, and a build with no arch is refused at preflight, so it carries the card's."""
+    publish_card(monkeypatch, card)
     coord.shared_state.framework = "vllm"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     hip_kernel_log = "hipErrorNoBinaryForGpu: no kernel image is available"
     await coord.enablement_build.maybe_escalate_to_targeted_build(hip_kernel_log)
@@ -94,7 +89,7 @@ async def test_escalate_enqueues_for_compiled_gap(coord, monkeypatch, gpu_type, 
     assert len(queued) == 1
     action = TargetedBuildAction.from_state(queued[0].params)
     assert action.component == "aiter"
-    assert action.gpu_arch == arch
+    assert action.gpu_arch == card.gfx
 
 
 @pytest.mark.asyncio
@@ -102,10 +97,6 @@ async def test_escalate_enqueues_for_compiled_gap(coord, monkeypatch, gpu_type, 
 async def test_build_pumps_propagate_their_failures(coord, monkeypatch, entry):
     """A failing pump reaches the lane's recording handler instead of dying at debug level."""
     coord.shared_state.framework = "vllm"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     async def _boom(*_args, **_kwargs):
         raise RuntimeError("store down")
@@ -122,12 +113,22 @@ async def test_build_pumps_propagate_their_failures(coord, monkeypatch, entry):
 
 
 @pytest.mark.asyncio
-async def test_escalate_skipped_for_pure_python_gap(coord, monkeypatch):
+async def test_no_build_is_escalated_under_no_source_changes(coord, monkeypatch):
+    """A build can only end in a launch-only round the integrate gate skips, so it is never started."""
+    publish_card(monkeypatch, MI355X_CARD)
     coord.shared_state.framework = "vllm"
+    coord.shared_state.no_source_changes = True
 
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
+    await coord.enablement_build.maybe_escalate_to_targeted_build(
+        "hipErrorNoBinaryForGpu: no kernel image is available"
+    )
 
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
+    assert [t for t in await coord.tasks.queued() if t.kind == "targeted_build"] == []
+
+
+@pytest.mark.asyncio
+async def test_escalate_skipped_for_pure_python_gap(coord):
+    coord.shared_state.framework = "vllm"
 
     python_log = "Model architecture 'DeepseekV4ForCausalLM' is not supported"
     await coord.enablement_build.maybe_escalate_to_targeted_build(python_log)
@@ -137,45 +138,8 @@ async def test_escalate_skipped_for_pure_python_gap(coord, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_escalate_skipped_for_r9700(coord, monkeypatch, caplog):
-    coord.shared_state.gpu_type = "r9700"
+async def test_escalate_idempotent_same_gap(coord):
     coord.shared_state.framework = "vllm"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-
-    with caplog.at_level("WARNING", logger="hyperloom.orchestrator.enablement.build"):
-        await coord.enablement_build.maybe_escalate_to_targeted_build(
-            "hipErrorNoBinaryForGpu: no kernel image is available"
-        )
-    assert len([t for t in await coord.tasks.queued() if t.kind == "targeted_build"]) == 0
-    assert "targeted_build skipped" in caplog.text and "gpu_type=r9700" in caplog.text
-    assert coord.shared_state.enablement.last_build_failure["failure_class"] == "preflight_toolchain"
-    assert "r9700" in coord.shared_state.enablement.last_build_failure["failure_summary"]
-
-
-@pytest.mark.asyncio
-async def test_escalate_skipped_on_multi_node(coord, monkeypatch):
-    coord.shared_state.framework = "vllm"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: True)
-
-    log = "hipErrorNoBinaryForGpu"
-    await coord.enablement_build.maybe_escalate_to_targeted_build(log)
-    assert len([t for t in await coord.tasks.queued() if t.kind == "targeted_build"]) == 0
-
-
-@pytest.mark.asyncio
-async def test_escalate_idempotent_same_gap(coord, monkeypatch):
-    coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi300x"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     log = "hipErrorNoBinaryForGpu"
     await coord.enablement_build.maybe_escalate_to_targeted_build(log)
@@ -186,8 +150,9 @@ async def test_escalate_idempotent_same_gap(coord, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_escalate_disabled_by_env(coord, monkeypatch):
-    monkeypatch.setenv("HYPERLOOM_ENABLEMENT_DISABLE_TARGETED_BUILD", "1")
+@pytest.mark.parametrize("value", ["1", "true"])
+async def test_escalate_disabled_by_env(coord, monkeypatch, value):
+    monkeypatch.setenv("HYPERLOOM_ENABLEMENT_DISABLE_TARGETED_BUILD", value)
     coord.shared_state.framework = "vllm"
     log = "hipErrorNoBinaryForGpu"
     await coord.enablement_build.maybe_escalate_to_targeted_build(log)
@@ -201,11 +166,7 @@ async def test_escalate_disabled_by_env(coord, monkeypatch):
 @pytest.mark.asyncio
 async def test_arch_stall_escalates_to_vllm_source_after_attempts(coord, monkeypatch):
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi355x"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
+    publish_card(monkeypatch, MI355X_CARD)
 
     log = "Model architecture 'DeepseekV4ForCausalLM' is not supported"
     # attempt 0: give the cheap source-patch path first crack -> no build yet.
@@ -222,12 +183,8 @@ async def test_arch_stall_escalates_to_vllm_source_after_attempts(coord, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_arch_stall_not_escalated_on_non_vllm(coord, monkeypatch):
+async def test_arch_stall_not_escalated_on_non_vllm(coord):
     coord.shared_state.framework = "sglang"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     log = "Model architecture 'FooForCausalLM' is not supported"
     # Even at a high attempt count, the from-source vLLM recipe is vLLM-only.
@@ -241,11 +198,7 @@ async def test_arch_stall_not_escalated_on_non_vllm(coord, monkeypatch):
 @pytest.mark.asyncio
 async def test_specialist_requested_build_enqueued(coord, monkeypatch):
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi355x"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
+    publish_card(monkeypatch, MI355X_CARD)
 
     tid = "spec-abc123"
     wd = coord.session_dir / "runs" / "specialist" / tid
@@ -279,15 +232,13 @@ async def test_specialist_requested_build_enqueued(coord, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_specialist_requested_build_skipped_for_r9700(coord, monkeypatch):
+async def test_no_specialist_requested_build_starts_under_no_source_changes(coord, monkeypatch):
+    """The request is consumed, not built: its runtime could only reach a round integrate_patch skips."""
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "r9700"
+    publish_card(monkeypatch, MI355X_CARD)
+    coord.shared_state.no_source_changes = True
 
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-
-    tid = "spec-r9700"
+    tid = "spec-no-source"
     coord.shared_state.enablement.last_specialist_task_id = tid
 
     await coord.enablement_build.maybe_enqueue_specialist_requested_build(
@@ -302,20 +253,27 @@ async def test_specialist_requested_build_skipped_for_r9700(coord, monkeypatch):
         },
     )
 
-    assert len([t for t in await coord.tasks.queued() if t.kind == "targeted_build"]) == 0
-    # The request is consumed so the next tick does not retry it.
+    assert [t for t in await coord.tasks.queued() if t.kind == "targeted_build"] == []
     assert coord.shared_state.enablement.last_specialist_task_id == ""
-    assert coord.shared_state.enablement.last_build_failure["failure_class"] == "preflight_toolchain"
+    assert coord.shared_state.enablement.last_refused_source_changes == ["a targeted build"]
 
 
 @pytest.mark.asyncio
-async def test_specialist_requested_build_enqueued_from_payload(coord, monkeypatch):
+async def test_a_build_request_switched_off_by_the_environment_is_not_a_refused_source_change(coord, monkeypatch):
+    """Only ``--no-source-changes`` turns a dropped build request into the lane's terminal."""
+    monkeypatch.setenv("HYPERLOOM_ENABLEMENT_DISABLE_TARGETED_BUILD", "1")
+
+    await coord.enablement_build.maybe_enqueue_specialist_requested_build(
+        task_id="spec-env-off",
+        payload={"needs_targeted_build": {"component": "aiter", "capability": "deepseek_v4_nsa"}},
+    )
+
+    assert coord.shared_state.enablement.last_refused_source_changes == []
+
+
+@pytest.mark.asyncio
+async def test_specialist_requested_build_enqueued_from_payload(coord):
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi355x"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     payload = {
         "needs_targeted_build": {
@@ -336,13 +294,8 @@ async def test_specialist_requested_build_enqueued_from_payload(coord, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_specialist_requested_build_rejects_repo_component_mismatch(coord, monkeypatch):
+async def test_specialist_requested_build_rejects_repo_component_mismatch(coord):
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi355x"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     tid = "spec-wrong-repo"
     wd = coord.session_dir / "runs" / "specialist" / tid
@@ -365,13 +318,8 @@ async def test_specialist_requested_build_rejects_repo_component_mismatch(coord,
 
 
 @pytest.mark.asyncio
-async def test_specialist_requested_build_defaults_component_to_vllm_source(coord, monkeypatch):
+async def test_specialist_requested_build_defaults_component_to_vllm_source(coord):
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi300x"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     tid = "spec-nocomp"
     wd = coord.session_dir / "runs" / "specialist" / tid
@@ -391,12 +339,8 @@ async def test_specialist_requested_build_defaults_component_to_vllm_source(coor
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("marker", ["spec-plain", ""], ids=["done-file-without-request", "no-task-id"])
-async def test_specialist_requested_build_noop_without_request(coord, monkeypatch, marker):
+async def test_specialist_requested_build_noop_without_request(coord, marker):
     coord.shared_state.framework = "vllm"
-
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
 
     wd = coord.session_dir / "runs" / "specialist" / "spec-plain"
     wd.mkdir(parents=True, exist_ok=True)
@@ -420,14 +364,13 @@ async def _enqueue_and_transition(coord, action, state):
     return task_id
 
 
-async def _verified_build(coord, root, *, gap_id, framework="vllm", ref="v1", runtime_env=None):
+async def _verified_build(coord, root, *, framework="vllm", ref="v1", runtime_env=None):
     """A succeeded ``targeted_build`` row whose result.json carries a usable runtime."""
     root.mkdir(parents=True, exist_ok=True)
     rt = FrameworkRuntime(pythonpath_prefixes=(str(root),), runtime_env=runtime_env or {})
     br = BuildResult(ok=True, attempt_root=str(root), runtime=rt)
     (root / "result.json").write_text(json.dumps(br.to_state()), encoding="utf-8")
     action = TargetedBuildAction(
-        gap_id=gap_id,
         framework=framework,
         component="aiter",
         capability="fp4_moe",
@@ -437,16 +380,16 @@ async def _verified_build(coord, root, *, gap_id, framework="vllm", ref="v1", ru
     return await _enqueue_and_transition(coord, action, "succeeded")
 
 
-async def _recorded_build(coord, *, gap_id, state="succeeded"):
+async def _recorded_build(coord, *, state="succeeded"):
     """A terminal build whose attempt row the executor already appended.
 
     ``maybe_route_build_outcomes`` runs against the manifest the executor left,
     so a routing test that never records the attempt exercises an empty
     manifest and cannot see a row that shadows the routing sentinel. The attempt
     directory is the one routing resolves by task id, which is also the join
-    the recipe reads the build back through.
+    the KEEP probe reads the build back through.
     """
-    action = TargetedBuildAction(gap_id=gap_id, framework="vllm", component="aiter", capability="fp4_moe", ref="v1")
+    action = TargetedBuildAction(framework="vllm", component="aiter", capability="fp4_moe", ref="v1")
     task_id = await _enqueue_and_transition(coord, action, state)
     root = Path(coord.session_dir) / "enablement" / "builds" / task_id
     root.mkdir(parents=True, exist_ok=True)
@@ -477,7 +420,7 @@ def _restore_the_budget(coord):
 @pytest.mark.asyncio
 async def test_route_succeeded_row_enqueues_launch_probe(coord, tmp_path):
     """A succeeded build must enqueue an integrate_patch launch probe, not call rearm directly."""
-    await _verified_build(coord, tmp_path / "attempt_s", gap_id="g2", runtime_env={"X": "1"})
+    await _verified_build(coord, tmp_path / "attempt_s", runtime_env={"X": "1"})
 
     await coord.enablement_build.maybe_route_build_outcomes()
 
@@ -500,7 +443,6 @@ async def test_route_succeeded_row_probe_carries_config_path(coord, tmp_path):
     await _verified_build(
         coord,
         tmp_path / "attempt_cfg",
-        gap_id="g3",
         framework="sglang",
         ref="v2",
     )
@@ -522,7 +464,7 @@ async def test_a_succeeded_build_with_nothing_to_launch_settles_no_round(coord, 
         br = BuildResult(ok=True, attempt_root=str(root), runtime=runtime)
         (root / "result.json").write_text(json.dumps(br.to_state()), encoding="utf-8")
     action = TargetedBuildAction(
-        gap_id="g4", framework="vllm", component="aiter", capability="fp4_moe", ref="v1", attempt_root=str(root)
+        framework="vllm", component="aiter", capability="fp4_moe", ref="v1", attempt_root=str(root)
     )
     task_id = await _enqueue_and_transition(coord, action, "succeeded")
 
@@ -537,7 +479,7 @@ async def test_a_succeeded_build_with_nothing_to_launch_settles_no_round(coord, 
 @pytest.mark.asyncio
 async def test_route_succeeded_probe_idempotent(coord, tmp_path):
     """Calling maybe_route_build_outcomes twice for the same row only enqueues one probe."""
-    await _verified_build(coord, tmp_path / "attempt_idem", gap_id="g6")
+    await _verified_build(coord, tmp_path / "attempt_idem")
 
     await coord.enablement_build.maybe_route_build_outcomes()
     await coord.enablement_build.maybe_route_build_outcomes()
@@ -549,7 +491,7 @@ async def test_route_succeeded_probe_idempotent(coord, tmp_path):
 @pytest.mark.asyncio
 async def test_a_launch_probe_the_budget_cannot_fit_is_not_enqueued(coord, tmp_path):
     """A probe opened into a spent budget is cancelled at dispatch and lost."""
-    build_tid = await _verified_build(coord, tmp_path / "attempt_broke", gap_id="g_budget")
+    build_tid = await _verified_build(coord, tmp_path / "attempt_broke")
     _spend_the_budget(coord)
 
     await coord.enablement_build.maybe_route_build_outcomes()
@@ -563,7 +505,7 @@ async def test_a_launch_probe_the_budget_cannot_fit_is_not_enqueued(coord, tmp_p
 @pytest.mark.asyncio
 async def test_a_build_whose_probe_the_run_cancelled_is_still_unprobed(coord, tmp_path):
     """A cancelled probe is no evidence about the build, so the build gets another."""
-    build_tid = await _verified_build(coord, tmp_path / "attempt_again", gap_id="g_again")
+    build_tid = await _verified_build(coord, tmp_path / "attempt_again")
     await coord.enablement_build.maybe_route_build_outcomes()
     first = (await _queued_probes(coord))[0]
     await coord.tasks.transition(first.task_id, "cancelled", evidence={"reason": "time_budget"})
@@ -582,7 +524,7 @@ async def test_a_build_whose_probe_the_run_cancelled_is_still_unprobed(coord, tm
 @pytest.mark.asyncio
 async def test_a_build_whose_probe_ran_and_failed_is_not_probed_again(coord, tmp_path):
     """A probe that ran said something about the build; only a cancel says nothing."""
-    await _verified_build(coord, tmp_path / "attempt_failed", gap_id="g_failed")
+    await _verified_build(coord, tmp_path / "attempt_failed")
     await coord.enablement_build.maybe_route_build_outcomes()
     probe = (await _queued_probes(coord))[0]
     await coord.tasks.transition(probe.task_id, "running")
@@ -596,9 +538,9 @@ async def test_a_build_whose_probe_ran_and_failed_is_not_probed_again(coord, tmp
 @pytest.mark.asyncio
 async def test_a_failed_build_answers_no_round(coord, tmp_path):
     """A failed build booted nothing: no rearm, and a verified build after it still probes."""
-    await _recorded_build(coord, gap_id="g_failed_build", state="failed")
+    await _recorded_build(coord, state="failed")
     coord.shared_state.enablement.last_build_failure = {"failure_class": "abi_mismatch", "failure_summary": "x"}
-    verified_tid = await _verified_build(coord, tmp_path / "attempt_after", gap_id="g_after", ref="v2")
+    verified_tid = await _verified_build(coord, tmp_path / "attempt_after", ref="v2")
 
     await coord.enablement_build.maybe_route_build_outcomes()
 
@@ -611,8 +553,8 @@ async def test_a_failed_build_answers_no_round(coord, tmp_path):
 @pytest.mark.asyncio
 async def test_route_oldest_unrouted_build_when_newer_already_routed(coord, tmp_path):
     """Older unseen builds must still route when a newer build is already accounted for."""
-    older_tid = await _verified_build(coord, tmp_path / "attempt_older", gap_id="g_older", ref="v-older")
-    newer_tid = await _verified_build(coord, tmp_path / "attempt_newer", gap_id="g_newer", ref="v-newer")
+    older_tid = await _verified_build(coord, tmp_path / "attempt_older", ref="v-older")
+    newer_tid = await _verified_build(coord, tmp_path / "attempt_newer", ref="v-newer")
     coord.enablement_build._note_build_routed(newer_tid)
 
     await coord.enablement_build.maybe_route_build_outcomes()
@@ -637,7 +579,6 @@ def _make_params_fake(**kw):
             kept_patches=[],
             kept_stack_action={},
             setup_commands=[],
-            localization_manifest=[],
             last_build_failure=kw.get("enablement_last_build_failure", {}),
         ),
     )
@@ -645,7 +586,6 @@ def _make_params_fake(**kw):
     fake.build_enablement_specialist_params = types.MethodType(
         EnablementParams.build_enablement_specialist_params, fake
     )
-    fake._discover_enablement_candidate_refs = lambda plan, *, deadline: []
     fake._read_enablement_source_context = lambda _sig: ""
     fake._derive_checkpoint_weight_facts = lambda _log: ""
     return fake
@@ -675,48 +615,17 @@ def test_build_params_no_injection_when_no_build_failure():
     assert "PREVIOUS TARGETED-BUILD" not in notes
 
 
-# maybe_escalate_to_targeted_build: discovery-driven ref selection
+# maybe_escalate_to_targeted_build: ref selection
 
 
 @pytest.mark.asyncio
-async def test_escalate_uses_discovery_ref_when_no_kept_ref(coord, monkeypatch):
-    """When no kept/operator ref, top matching candidate from discovery is used."""
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-
+async def test_escalate_builds_the_kept_ref(coord):
+    """The kept stack action's repo and ref are the build's."""
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi300x"
-    coord.shared_state.enablement.candidate_refs = [
-        "https://github.com/ROCm/aiter/pull/77",
-    ]
-
-    await coord.enablement_build.maybe_escalate_to_targeted_build("hipErrorNoBinaryForGpu")
-
-    queued = [t for t in await coord.tasks.queued() if t.kind == "targeted_build"]
-    assert len(queued) == 1
-    action = TargetedBuildAction.from_state(queued[0].params)
-    assert action.ref == "PR:77"
-    assert "aiter" in action.repo_url.lower()
-    assert action.source_pr_url == "https://github.com/ROCm/aiter/pull/77"
-
-
-@pytest.mark.asyncio
-async def test_escalate_kept_ref_short_circuits_discovery(coord, monkeypatch):
-    """When a kept stack action has a ref, discovery candidates are ignored."""
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-
-    coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi300x"
     coord.shared_state.enablement.kept_stack_action = {
         "ref": "v0.99.0",
         "repo_url": "https://github.com/ROCm/aiter",
     }
-    coord.shared_state.enablement.candidate_refs = [
-        "https://github.com/ROCm/aiter/pull/77",
-    ]
 
     await coord.enablement_build.maybe_escalate_to_targeted_build("hipErrorNoBinaryForGpu")
 
@@ -724,53 +633,21 @@ async def test_escalate_kept_ref_short_circuits_discovery(coord, monkeypatch):
     assert len(queued) == 1
     action = TargetedBuildAction.from_state(queued[0].params)
     assert action.ref == "v0.99.0"
+    assert action.repo_url == "https://github.com/ROCm/aiter"
     assert action.source_pr_url == ""
 
 
 @pytest.mark.asyncio
-async def test_escalate_skips_candidate_with_wrong_component_repo(coord, monkeypatch):
-    """aiter component only accepts candidates whose repo contains 'aiter'."""
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-
+async def test_escalate_without_a_kept_ref_names_no_ref(coord):
     coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi300x"
-    coord.shared_state.enablement.candidate_refs = [
-        "https://github.com/sgl-project/sglang/pull/5",  # wrong repo for aiter
-    ]
 
     await coord.enablement_build.maybe_escalate_to_targeted_build("hipErrorNoBinaryForGpu")
 
     queued = [t for t in await coord.tasks.queued() if t.kind == "targeted_build"]
     assert len(queued) == 1
     action = TargetedBuildAction.from_state(queued[0].params)
-    # Falls back to empty ref (tag autoselect) since no matching candidate
     assert action.ref == ""
     assert action.source_pr_url == ""
-
-
-@pytest.mark.asyncio
-async def test_escalate_moves_past_a_candidate_whose_org_alone_names_the_component(coord, monkeypatch):
-    """The component is matched on the repo name, so an org-only hit is skipped, not escalated and then aborted."""
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-
-    coord.shared_state.framework = "vllm"
-    coord.shared_state.gpu_type = "mi300x"
-    coord.shared_state.enablement.candidate_refs = [
-        "https://github.com/aiter-fans/vllm/pull/5",
-        "https://github.com/ROCm/aiter/pull/77",
-    ]
-
-    await coord.enablement_build.maybe_escalate_to_targeted_build("hipErrorNoBinaryForGpu")
-
-    queued = [t for t in await coord.tasks.queued() if t.kind == "targeted_build"]
-    assert len(queued) == 1
-    action = TargetedBuildAction.from_state(queued[0].params)
-    assert action.ref == "PR:77"
-    assert action.repo_url == "https://github.com/ROCm/aiter"
 
 
 @pytest.mark.asyncio
@@ -782,7 +659,7 @@ async def test_a_recorded_attempt_row_does_not_shadow_the_routing_sentinel(coord
     executor appends it before the build reaches a terminal state it would
     answer for every build that has not been routed yet.
     """
-    task_id = await _recorded_build(coord, gap_id="gr")
+    task_id = await _recorded_build(coord)
 
     assert coord.enablement_build._build_routing_record(task_id) is None
 
@@ -792,15 +669,8 @@ async def test_a_recorded_attempt_row_does_not_shadow_the_routing_sentinel(coord
     sentinel_probe = str(coord.enablement_build._build_routing_record(task_id).get("probe_task_id") or "")
     assert sentinel_probe
 
-    # The sentinel routing writes is the one the recipe joins its build step
-    # through, so the two contracts have to agree on the same manifest.
-    sentinel, attempt = select_linked_build(
-        {
-            "build_manifest": list(coord.shared_state.enablement.build_manifest),
-            "last_specialist_task_id": sentinel_probe,
-        }
-    )
-    assert sentinel is not None and attempt is not None
+    # The sentinel routing writes is the one the KEEP probe joins the build through.
+    attempt = _linked_build_row(coord.shared_state.enablement.build_manifest, sentinel_probe)
     assert attempt.get("ok") is True and Path(str(attempt["attempt_root"])).name == task_id
 
 
@@ -815,7 +685,7 @@ async def test_an_id_alone_does_not_make_a_row_a_routing_sentinel(coord):
     The row here is exactly that hypothetical -- an attempt row carrying the
     id -- and the build it describes must still get its launch probe.
     """
-    task_id = await _recorded_build(coord, gap_id="gs")
+    task_id = await _recorded_build(coord)
     manifest = list(coord.shared_state.enablement.build_manifest or [])
     manifest.append({"task_id": task_id, "ok": True, "attempt_root": "/tmp/x"})
     coord.shared_state.enablement.build_manifest = manifest

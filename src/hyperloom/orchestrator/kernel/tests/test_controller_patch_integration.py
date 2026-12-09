@@ -17,7 +17,7 @@ from hyperloom.inference_optimizer.breakdown.recorder.assembler import event_par
 from hyperloom.inference_optimizer.breakdown.recorder.sections import STACK_EVENT_SECTIONS
 from hyperloom.inference_optimizer.protocol.intent import Intent, IntentType
 from hyperloom.inference_optimizer.session.session_binding import session_scope
-from hyperloom.orchestrator.actions.executors._patch_snapshot import _git_commit_kept
+from hyperloom.orchestrator.actions.executors.patching._patch_snapshot import _git_commit_kept
 from hyperloom.orchestrator.kernel import controller_patch_integration as integration
 from hyperloom.orchestrator.kernel.campaign_baseline import RepoBaseline
 from hyperloom.orchestrator.kernel.controller_patch_integration import (
@@ -25,12 +25,8 @@ from hyperloom.orchestrator.kernel.controller_patch_integration import (
     integrate_controller_patches,
 )
 from hyperloom.orchestrator.loop.coordinator import Coordinator
-from hyperloom.orchestrator.roles import (
-    MockBackend,
-    MockCriticBackend,
-    ScriptedPlan,
-)
 from hyperloom.orchestrator.state.shared_state import SharedState
+from hyperloom.orchestrator.tests.mock_backend import MockBackend, ScriptedPlan
 
 _GIT_IDENTITY = {
     "GIT_AUTHOR_NAME": "integration-test",
@@ -176,7 +172,6 @@ def _silent_backends() -> dict[str, object]:
     )
     return {
         "orchestration": MockBackend(silent, name="orch"),
-        "critic": MockCriticBackend(),
     }
 
 
@@ -1376,11 +1371,12 @@ async def test_controller_entry_uses_session_writeback_for_every_mode(tmp_path, 
 
     async def capture_callback(**kwargs):
         callbacks.append(kwargs["session"].record_keep)
-        return integration.ControllerIntegrationSummary("completed", (), 0, 0, 0, "")
+        return integration.ControllerIntegrationSummary("completed", (), 0, 0, 0)
 
     monkeypatch.setattr(integration, "integrate_controller_patches", capture_callback)
     await phase._run_kernel_rewrite_controller(tmp_path / "handoff", tmp_path / "output", {})
 
+    assert coordinator.shared_state.kernel_rewrite_controller_result["integration"]["status"] == "completed"
     assert len(callbacks) == 1
     assert callbacks[0].__func__ is WritebackCollaborator.record_integrate_keep
     assert callbacks[0].__self__.shared_state is coordinator.shared_state
@@ -1419,7 +1415,7 @@ async def test_a_controller_the_orchestrator_cancelled_is_not_this_cycles_result
 
     async def _integrate(**kwargs):
         integrated.append(kwargs)
-        return integration.ControllerIntegrationSummary("completed", (), 0, 0, 0, "")
+        return integration.ControllerIntegrationSummary("completed", (), 0, 0, 0)
 
     monkeypatch.setattr(integration, "integrate_controller_patches", _integrate)
     await phase._run_kernel_rewrite_controller(tmp_path / "handoff", output, {})

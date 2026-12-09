@@ -12,9 +12,11 @@ standing (:func:`~hyperloom_multibranch.blackboard.rsi.lessons.standing_factor`)
 first, then the newer. A lesson's family is that of the direction it names, else of its words. A lesson this session
 revised or retired is no longer shown; the learning that did it is, among this session's. Each lesson shows its id,
 which a learning of this session may revise or retire it by, the conditions it differs in, whether a test measured it
-and how often sessions bore it out. A granted claim, the learnings tool and a brief list
-:data:`~hyperloom_multibranch.blackboard.learning_search.NOTES` of them; a menu line of a brief, its family's best note
-(:meth:`LessonRecall.family_note`). The pool is read once, when first asked.
+and how often sessions bore it out. The learnings tool and a brief fill the slots left with the Experience KB's past
+learnings (:class:`~hyperloom_multibranch.blackboard.knowledge.learning_recall.LearningRecall`), which name no family.
+A granted claim, the learnings tool and a brief list :data:`~hyperloom_multibranch.blackboard.learning_search.NOTES` of
+them; a menu line of a brief, its family's best note (:meth:`LessonRecall.family_note`). The pool is read once, when
+first asked.
 
 A brief starts each launch of a branch's specialist. From it on, a claim's reply names a lesson the launch was shown
 already by its gist and id alone: the same lessons came back with claim after claim, half the lessons a claim showed.
@@ -47,6 +49,7 @@ from hyperloom_multibranch.blackboard.learning_search import (
     kinship,
     note_lines,
     note_score,
+    notes_within,
     query_family,
     render_session_learning,
     session_scored,
@@ -56,6 +59,7 @@ from hyperloom_multibranch.blackboard.rsi.lessons import (
     Lesson,
     LessonPool,
     LessonRevision,
+    normal_content,
     standing_factor,
     standing_of,
 )
@@ -81,6 +85,8 @@ class _Loaded:
     factors: dict[str, float]
     confirmations: dict[str, int]
     revision: str = ""
+    #: What every revision of every lesson says, a retired one's too (:func:`normal_content`).
+    said: frozenset[str] = frozenset()
 
 
 def edited_lessons(snapshot: BlackboardSnapshot) -> frozenset[str]:
@@ -138,6 +144,21 @@ def _named_again(found: Notes, seen: frozenset[str]) -> Notes:
     return dataclasses.replace(found, lines=tuple(lines))
 
 
+def _within(found: Notes, room: int) -> Notes:
+    """The notes of ``found`` that fit ``room`` characters (:func:`notes_within`)."""
+
+    here, past = iter(found.here), iter(found.past)
+    items = [next(here) if mine else next(past) for mine in found.mine]
+    kept = notes_within(found.lines, room)
+    chosen = [items[index] for index in kept]
+    return Notes(
+        tuple(found.lines[index] for index in kept),
+        tuple(item for item in chosen if isinstance(item, LearningRecord)),
+        tuple(item for item in chosen if isinstance(item, PastLearning)),
+        tuple(found.mine[index] for index in kept),
+    )
+
+
 class LessonRecall(LearningRecall):
     """One session's retrieval over its learnings and the lesson pool ``pool``, shared by every branch's tools and
     briefs; ``reader`` and ``log`` as for :class:`LearningRecall`."""
@@ -160,7 +181,8 @@ class LessonRecall(LearningRecall):
                 factors = {key: standing_factor(standing) for key, standing in found.items()}
                 confirmations = {key: standing.confirmations for key, standing in found.items()}
                 revision = self._pool.digest() if self._pool is not None else ""
-                self._loaded = _Loaded(lessons, heads, factors, confirmations, revision)
+                said = frozenset(normal_content(rev.content) for lesson in lessons.values() for rev in lesson.revisions)
+                self._loaded = _Loaded(lessons, heads, factors, confirmations, revision, said)
             return self._loaded
 
     def past_revision(self) -> str:
@@ -201,11 +223,23 @@ class LessonRecall(LearningRecall):
                 found.append((Match(kin, overlap * weight, head.written_at), item))
         return found
 
-    def notes(self, snapshot: BlackboardSnapshot, query: str, *, limit: int, family: Family | None = None) -> Notes:
-        """This session's learnings and the pool's lessons that bear on ``query``, in one list of ``limit``."""
-
+    def _pooled(self, snapshot: BlackboardSnapshot, query: str, limit: int, family: Family | None) -> Notes:
         chosen = _ranked(session_scored(snapshot, query, family), self._scored(snapshot, query, family), limit)
         return _notes(chosen, snapshot)
+
+    def notes(self, snapshot: BlackboardSnapshot, query: str, *, limit: int, family: Family | None = None) -> Notes:
+        """This session's learnings and the pool's lessons that bear on ``query``, then the Experience KB's past
+        learnings in the slots left, in one list of ``limit``. It reads the KB, so call it off the event loop. CLOSE
+        writes a session's learnings to the pool and the KB alike, so a KB learning that says what a lesson of the pool
+        says, or once said, is the pool's to show or to have retired, and is left out."""
+
+        found = self._pooled(snapshot, query, limit, family)
+        left = limit - len(found.lines)
+        read = self.past_for(snapshot, query, limit=limit) if left > 0 else None
+        said = self._load().said
+        fresh = [item for item in read.items if normal_content(item.content) not in said] if read is not None else []
+        kb = tuple(fresh[:left]) if read is not None and read.available else ()
+        return found + Notes(tuple(item.render() for item in kb), (), kb, (False,) * len(kb))
 
     def family_note(self, snapshot: BlackboardSnapshot, family: Family) -> Notes:
         """The best of this session's learnings and the pool's lessons about ``family`` itself, for its menu line."""
@@ -239,15 +273,18 @@ class LessonRecall(LearningRecall):
         return note_lines(found.lines)
 
     async def about(
-        self, snapshot: BlackboardSnapshot, query: str, *, branch: str, family: Family | None = None
+        self, snapshot: BlackboardSnapshot, query: str, *, branch: str, room: int, family: Family | None = None
     ) -> list[str]:
         """The :data:`~hyperloom_multibranch.blackboard.learning_search.NOTES` notes about a claimed direction, in one
-        list, as one retrieval of the log; a lesson this launch of the branch was shown already by its gist alone."""
+        list, those that fit ``room``, as one retrieval of the log; a lesson this launch of the branch was shown
+        already by its gist alone, and one left out for room is neither logged nor shown. A claim reads no Experience
+        KB: each read is planned by an LLM."""
 
-        found = await asyncio.to_thread(self.notes, snapshot, query, limit=NOTES, family=family)
+        found = await asyncio.to_thread(self._pooled, snapshot, query, NOTES, family)
         with self._lock:
             seen = frozenset(self._shown.get(branch, ()))
-        return self._logged(snapshot, Retrieval(branch, RetrievalSource.CLAIM, query), _named_again(found, seen))
+        fitted = _within(_named_again(found, seen), room)
+        return self._logged(snapshot, Retrieval(branch, RetrievalSource.CLAIM, query), fitted)
 
     async def lines(self, snapshot: BlackboardSnapshot, query: str, *, limit: int, branch: str = "") -> list[str]:
         """The ``limit`` notes that bear on ``query``, the family it names first, in one list."""

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 import pytest
@@ -15,23 +14,15 @@ from hyperloom.measure.points import AcceptedMeasurement
 from hyperloom.measure.socket import RoundOutcome, TestCall, TestOutcome
 from hyperloom.measure.tests.fake_runner import REPORT_PATH
 from hyperloom.measure.tests.run_dirs import write_run_dir
-from hyperloom.measure.tests.hosted_fixtures import Rig, make_rig, point_yaml
+from hyperloom.measure.tests.hosted_fixtures import Rig, point_yaml
 from hyperloom_multibranch.contracts.blackboard.records import TestRecord
 from hyperloom_multibranch.toolbox.attempts import MeasurementRefused, TestJob
 from hyperloom_multibranch.toolbox.hosted_executor import HostedExecutor, _round_values
 from hyperloom_multibranch.toolbox.queue import QueuePolicy
-from hyperloom_multibranch.toolbox.tests.helpers import build, req
+from hyperloom_multibranch.toolbox.tests.helpers import build, req, settled_result
 from hyperloom_multibranch.toolbox.tests.test_hosted_executor import PointPlanner
 
 FLEX = "exact_match,flexible-extract"
-
-
-@pytest.fixture
-def rig(tmp_path: Path):
-    made: Rig = make_rig(tmp_path)
-    yield made
-    made.backend.close()
-    made.provider.close()
 
 
 async def _run_accuracy(tmp_path: Path, r: Rig, **fake: object) -> tuple[TestResult, TestRecord]:
@@ -40,10 +31,7 @@ async def _run_accuracy(tmp_path: Path, r: Rig, **fake: object) -> tuple[TestRes
     tb = build(tmp_path, executor=executor, planner=PointPlanner(point), policy=QueuePolicy(1, 1))
     await tb.toolbox.start()
     request_id = await tb.toolbox.submit_test(req(kind=TestKind.ACCURACY, accuracy=True))
-    await asyncio.wait_for(tb.toolbox.drain(), 60)
-    entry = tb.toolbox._log.get(request_id)
-    assert entry is not None and entry.outcome is not None
-    return TestResult.from_document(entry.outcome["result"]), await tb.blackboard.record(request_id)
+    return await settled_result(tb.toolbox, request_id), await tb.blackboard.record(request_id)
 
 
 async def test_an_accuracy_test_carries_the_signed_score_into_the_blackboard_result(tmp_path: Path, rig) -> None:
@@ -66,7 +54,7 @@ async def test_an_accuracy_test_whose_round_holds_no_score_is_not_a_result(tmp_p
     point = point_yaml(tmp_path, "planned.yaml", fake_accuracy="null")
     executor = HostedExecutor(rig.backend, tmp_path / "session")
     accepted = AcceptedMeasurement(None, (point,))  # type: ignore[arg-type]
-    job = TestJob(req(kind=TestKind.ACCURACY, accuracy=True).accepted("b1-000001"), 1, (), 2, 2, accepted)
+    job = TestJob(req(kind=TestKind.ACCURACY, accuracy=True).accepted("b1-000001"), 1, (), 2, accepted)
     with pytest.raises(MeasurementRefused, match="accuracy round holds no accuracy score"):
         await executor.run(job)
 
@@ -75,7 +63,7 @@ async def test_an_accuracy_request_whose_result_has_no_accuracy_round_is_not_a_r
     point = point_yaml(tmp_path, "planned.yaml", fake_rounds="true")
     executor = HostedExecutor(rig.backend, tmp_path / "session")
     accepted = AcceptedMeasurement(None, (point,))  # type: ignore[arg-type]
-    job = TestJob(req(kind=TestKind.ACCURACY, accuracy=True).accepted("b1-000001"), 1, (), 2, 2, accepted)
+    job = TestJob(req(kind=TestKind.ACCURACY, accuracy=True).accepted("b1-000001"), 1, (), 2, accepted)
     with pytest.raises(MeasurementRefused, match="has no accuracy round"):
         await executor.run(job)
 
@@ -84,7 +72,7 @@ async def test_a_plain_test_ignores_a_score_it_did_not_ask_for(tmp_path: Path, r
     point = point_yaml(tmp_path, "planned.yaml", fake_accuracy="0.64")
     executor = HostedExecutor(rig.backend, tmp_path / "session")
     accepted = AcceptedMeasurement(None, (point,))  # type: ignore[arg-type]
-    result = await executor.run(TestJob(req().accepted("b1-000001"), 1, (), 2, 2, accepted))
+    result = await executor.run(TestJob(req().accepted("b1-000001"), 1, (), 2, accepted))
     assert result.validity is Validity.SUCCEEDED and result.accuracy == ()
 
 
@@ -135,7 +123,7 @@ async def test_several_points_or_a_sweep_request_run_as_one_server_arm(tmp_path,
     backend = _Capture()
     executor = HostedExecutor(backend, tmp_path / "session")  # type: ignore[arg-type]
     accepted = AcceptedMeasurement(None, _points(tmp_path, *levels))  # type: ignore[arg-type]
-    await executor.run(TestJob(req(kind=kind).accepted("b1-000001"), 1, (), 2, 2, accepted))
+    await executor.run(TestJob(req(kind=kind).accepted("b1-000001"), 1, (), 2, accepted))
     (seen,) = backend.calls
     assert seen.prep == prep and seen.points == accepted.points and seen.kind == "test"
 

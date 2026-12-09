@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Collection
 from datetime import datetime
 from typing import Any, NamedTuple
@@ -14,11 +13,11 @@ from hyperloom_common.coerce import to_float
 from hyperloom.common.prompt_safety import flatten_for_prompt as _flatten_for_prompt
 from hyperloom.inference_optimizer.breakdown.recorder.kernel_records import GEAK_DROPPED_STATUSES
 from hyperloom.inference_optimizer.grid_server_args import dedupe_extra_server_args
-from hyperloom.inference_optimizer.session.geak_rebench_verdict import REBENCH_FAILED_STATUSES
-from ...mcp_tool_names import qualified_context_tool_name
-from . import gap_rows, proposal_scores, variant_line, warm_start
-from .attempt_audit import _AUDIT_ACTIONS
-from .phase_state import GAP_SEVERITY_RANK
+from hyperloom.inference_optimizer.session.geak_rebench_verdict import (
+    REBENCH_FAILED_STATUSES,
+    REBENCH_UNMEASURED_GIVEN_UP,
+)
+from . import gap_rows, variant_line, warm_start
 
 # Failure rows rendered into the prompt, and per-row excerpt budget.
 _FAILURES_RENDERED = 10
@@ -27,7 +26,6 @@ _FAILURE_EXCERPT_CHARS = 600
 _WARM_START_MAX_LINES = 12
 _GAPS_MAX_ENTRIES = 10
 _UNTESTED_PROPOSALS_MAX_ENTRIES = 12
-_PROPOSAL_SCORE_ROUNDS = 2
 
 # Ordered (key, label) projection for advisory ``model_arch``; empty/None keys dropped.
 _MODEL_ARCH_STRUCTURED_FIELDS: tuple[tuple[str, str], ...] = (
@@ -74,25 +72,16 @@ class _ProposalRound(NamedTuple):
     """The attribution a specialist round stamps onto every proposal it produced."""
 
     domain: str
-    severity: str
-    priority: int
     task_id: str
-    provenance: str
     kb_read_id: str
     kb_rendered_refs: list[str]
 
 
-def _round_attribution(entry: dict[str, Any], severity_of: dict[str, str]) -> _ProposalRound:
-    """Read one specialist round's attribution. ``provenance`` defaults to its domain: a proposal cannot choose it."""
-    from hyperloom_common.coerce import to_int
-
-    domain = str(entry.get("domain") or "?").removesuffix("_specialist")
+def _round_attribution(entry: dict[str, Any]) -> _ProposalRound:
+    """Read one specialist round's attribution."""
     return _ProposalRound(
-        domain=domain,
-        severity=severity_of.get(str(entry.get("gap_canonical_id") or ""), ""),
-        priority=to_int(entry.get("priority"), default=0),
+        domain=str(entry.get("domain") or "?").removesuffix("_specialist"),
         task_id=str(entry.get("task_id") or "")[:8],
-        provenance=str(entry.get("provenance") or f"specialist:{domain}"),
         kb_read_id=str(entry.get("kb_read_id") or ""),
         kb_rendered_refs=list(entry.get("kb_rendered_refs") or []),
     )
@@ -107,28 +96,15 @@ def _stamp_round_attribution(
     """Stamp a normalized proposal with the identity its round gives it, naming it when it named itself nothing."""
     row["name"] = row["name"] or f"{attribution.domain or 'specialist'}-{attribution.task_id}-{index}"
     row["domain"] = attribution.domain
-    row["severity"] = attribution.severity
-    row["provenance"] = attribution.provenance
+    row["provenance"] = f"specialist:{attribution.domain}"
     # Already checked against the read this round's dispatch was shown, which travels with them.
     row["experience_citations"] = list(proposal.get("experience_citations") or [])
     row["kb_read_id"] = attribution.kb_read_id
     row["kb_rendered_refs"] = list(attribution.kb_rendered_refs)
 
 
-def _skipped_kernels_suffix(blob: dict[str, Any]) -> str:
-    """The operators TraceLens declined to route, surfaced only when no candidate is routable."""
-    rendered = [
-        f"{s.get('kernel_id')}:{s.get('name')}:{s.get('skip_reason') or '?'}"
-        for s in blob.get("skipped_kernels_top") or []
-        if isinstance(s, dict) and s.get("kernel_id")
-    ]
-    if not rendered:
-        return ""
-    return f" skipped_kernels_top=[{'; '.join(rendered)}]"
-
-
 def _trace_health_warnings_suffix(blob: dict[str, Any]) -> str:
-    """The TraceLens routing signals on this trace, inline; omitted in steady-state."""
+    """The trace-health warnings on this trace, inline; omitted when there are none."""
     warnings = blob.get("trace_health_warnings") or []
     if not warnings:
         return ""
@@ -142,12 +118,9 @@ def _trace_health_warnings_suffix(blob: dict[str, Any]) -> str:
     return f" warnings=[{'; '.join(rendered)}]"
 
 
-def untested_proposal_line(row: dict[str, Any], *, why_chars: int | None = 80) -> str:
-    """Render one ``untested_proposal_rows`` row, marking each field it carries.
-
-    ``why_chars`` bounds the reason; ``None`` shows a reason its producer has already bounded in full.
-    """
-    parts = [f"• {row['name']} [{row['domain']}·{row['severity'] or 'sev?'}]"]
+def untested_proposal_line(row: dict[str, Any]) -> str:
+    """Render one ``untested_proposal_rows`` row, marking each field it carries."""
+    parts = [f"• {row['name']} [{row['domain']}]"]
     if row["atomic"]:
         parts.append("ATOMIC")
     if row["extra_args"]:
@@ -160,35 +133,13 @@ def untested_proposal_line(row: dict[str, Any], *, why_chars: int | None = 80) -
         parts.append("-envs=" + ",".join(row["unset_envs"]))
     if row["args_mode"] == "replace":
         parts.append("mode=replace")
-    reason = row["reason"].replace("\n", " ").strip()[:why_chars].rstrip()
+    reason = row["reason"].replace("\n", " ").strip()[:80].rstrip()
     if reason:
         parts.append(f"why={reason}")
     return _flatten_for_prompt(" ".join(parts))
 
 
 class _RenderMixin:
-    def to_policy_denial_summary(self, *, top_k: int = 6) -> str:
-        """Render the most recent PolicyGate denials for prompt injection.
-
-        Args:
-            top_k (int): Maximum number of newest denial rows to render.
-
-        Returns:
-            str: A ``=== Recent policy denials ===`` block, or ``""`` when
-                no denials have been recorded.
-        """
-        if not self.policy_denial_history:
-            return ""
-        rows = list(self.policy_denial_history)[-top_k:]
-        lines = [f"=== Recent policy denials (newest last, total={len(self.policy_denial_history)}) ==="]
-        for r in rows:
-            lines.append(
-                f"  tick={r.get('tick')} action={r.get('action_name')!r} "
-                f"rule={r.get('rule')!r} streak={r.get('streak')} "
-                f"hint={str(r.get('hint') or '')[:140]!r}"
-            )
-        return "\n".join(lines)
-
     def to_intervention_mix_summary(self) -> str:
         """Render the intervention ledger as a one-line counts summary (``\"\"`` when empty)."""
         mix = self.intervention_mix or []
@@ -254,9 +205,13 @@ class _RenderMixin:
         elif geak_pending_status in GEAK_DROPPED_STATUSES:
             geak_pending_tag = f" ⚠ geak candidate dropped unvalidated ({geak_pending_status})"
         elif geak_revalidation_status in REBENCH_FAILED_STATUSES and not geak_in_stack:
-            # A fallback rebench that also failed is the same unjudged drop; only ``no_material`` / ``no_promote`` are
-            # verdicts and stay silent here.
-            geak_pending_tag = f" ⚠ geak candidate dropped unvalidated (rebench_{geak_revalidation_status})"
+            # A failed revalidation is the same unjudged drop; only ``no_material`` / ``no_promote`` are verdicts and
+            # stay silent here.
+            given_up = self.geak_result.get("revalidation_error_class") == REBENCH_UNMEASURED_GIVEN_UP
+            geak_pending_tag = (
+                f" ⚠ geak candidate dropped unvalidated (rebench_{geak_revalidation_status}"
+                f"{', given up unmeasured' if given_up else ''})"
+            )
         else:
             geak_pending_tag = ""
         from hyperloom.inference_optimizer import framework_registry
@@ -398,10 +353,9 @@ class _RenderMixin:
     def untested_proposal_rows(self) -> list[dict[str, Any]]:
         """Executable proposals from this cycle that no explore round has benched.
 
-        Ordered by round ``priority`` (predictor rounds set one, specialist rounds
-        do not), then gap severity, then most recent. A row's ``provenance`` is its
-        round's, ``specialist:<domain>`` unless the round's recorder set one; a
-        proposal cannot choose it, since a specialist writes its own proposals.
+        Most recent round first. A row's ``provenance`` is its round's,
+        ``specialist:<domain>``; a proposal cannot choose it, since a specialist
+        writes its own proposals.
         """
         from hyperloom_common.coerce import to_int
 
@@ -409,17 +363,12 @@ class _RenderMixin:
 
         cycle = to_int(self.macro_cycle, default=0)
         benched = self.benched_fingerprints()
-        severity_of = {
-            str(g.get("canonical_id") or ""): str(g.get("severity") or "").strip().lower()
-            for g in (self.gaps or [])
-            if isinstance(g, dict)
-        }
-        ranked: list[tuple[int, int, int, dict[str, Any]]] = []
+        ranked: list[tuple[int, dict[str, Any]]] = []
         seen: set[str] = set()
         for order, entry in enumerate(self.specialist_rounds or []):
             if not isinstance(entry, dict) or to_int(entry.get("cycle"), default=0) != cycle:
                 continue
-            attribution = _round_attribution(entry, severity_of)
+            attribution = _round_attribution(entry)
             for index, proposal in enumerate(entry.get("proposal_set") or []):
                 if not isinstance(proposal, dict):
                     continue
@@ -432,25 +381,20 @@ class _RenderMixin:
                 seen.add(fingerprint)
                 row["fingerprint"] = fingerprint
                 _stamp_round_attribution(row, proposal, index, attribution)
-                ranked.append((attribution.priority, GAP_SEVERITY_RANK.get(attribution.severity, 0), order, row))
-        ranked.sort(key=lambda r: (-r[0], -r[1], -r[2]))
-        return [row for _, _, _, row in ranked]
+                ranked.append((order, row))
+        ranked.sort(key=lambda r: -r[0])
+        return [row for _, row in ranked]
 
-    def to_untested_proposals_summary(
-        self, *, skip_provenance: str = "", in_grids: Collection[str] = (), carried: Collection[str] = ()
-    ) -> str:
+    def to_untested_proposals_summary(self, *, in_grids: Collection[str] = (), carried: Collection[str] = ()) -> str:
         """Render the specialist proposals still waiting for a benchmark slot.
 
         Args:
-            skip_provenance: Leave out the rows a producer with its own section renders.
             in_grids: Content fingerprints of the variants in queued or running explore grids. Such a row is
                 already on its way to a bench, so it is named rather than listed as waiting.
             carried: Content fingerprints of the variants finished automatic explore grids carried. Such a row
                 ended without a verdict and is not benched again, so it is named rather than listed as waiting.
         """
-        rows = [
-            row for row in self.untested_proposal_rows() if not skip_provenance or row["provenance"] != skip_provenance
-        ]
+        rows = self.untested_proposal_rows()
         waiting = [row for row in rows if row["fingerprint"] not in in_grids and row["fingerprint"] not in carried]
         held = [row["name"] for row in rows if row["fingerprint"] in in_grids]
         ended = [row["name"] for row in rows if row["fingerprint"] in carried and row["fingerprint"] not in in_grids]
@@ -459,7 +403,7 @@ class _RenderMixin:
             out.extend(
                 [
                     "Executable specialist proposals from this cycle that no explore round has benched or has in its grid.",
-                    "Ranked by gap severity, then most recent. Once no explore is queued or running, the Coordinator",
+                    "Most recent round first. Once no explore is queued or running, the Coordinator",
                     "benches the head of this list; dispatch `explore` only for variants not listed here.",
                     "",
                 ]
@@ -487,29 +431,6 @@ class _RenderMixin:
             )
         return "\n".join(out)
 
-    def to_proposal_scores_summary(self) -> str:
-        """Render advisory multi-model proposal scores for Orchestration; no mean/sorting, rater identities anonymized. Empty when no recent round carries scores."""
-        rounds = [
-            r
-            for r in (self.specialist_rounds or [])
-            if isinstance(r, dict)
-            and isinstance(r.get("ensemble_scores"), dict)
-            and (r["ensemble_scores"].get("models") or {})
-        ]
-        if not rounds:
-            return ""
-        shown = rounds[-_PROPOSAL_SCORE_ROUNDS:]
-        labels = proposal_scores.rater_labels(shown)
-        rows: list[str] = [
-            "(Advisory only — one reference among many, NOT a ranking "
-            "directive. Scores are 0-10 likelihood-of-throughput-gain "
-            "priors from independent anonymized raters; weigh on merit "
-            "alongside gaps / KB / analysis.md.)",
-        ]
-        for round_row in shown:
-            rows.extend(proposal_scores.round_rows(round_row, labels))
-        return "\n".join(rows)
-
     def to_prompt_summary(self) -> str:
         """Compact, human-readable snapshot for prompt injection."""
         from ...kernel import kernel_decisions
@@ -521,7 +442,7 @@ class _RenderMixin:
         # Advisory architecture profile; prompt-context only. Omitted when no profile.
         _arch_line = render_model_arch_compact(self.model_arch)
         if _arch_line:
-            lines.append(f"model_arch(advisory; subordinate to TraceLens analysis_md)={_arch_line}")
+            lines.append(f"model_arch(advisory; subordinate to the trace digest)={_arch_line}")
         lines += [
             f"baseline_tput={self.baseline_tput}  baseline_acc={self.baseline_accuracy}",
             f"baseline_failure_streak={self.baseline_failure_streak}",
@@ -540,9 +461,7 @@ class _RenderMixin:
             f"last_profile_args='{self.last_profile_args}'",
             f"last_trace_analyze={self._format_trace_analyze_blob(self.last_trace_analyze)}",
             f"profiler_digest={self._format_profiler_digest()}",
-            # Full TraceLens analysis.md.
             f"analysis_md={self._format_analysis_md_pointer()}",
-            f"params_no_promote_streak={self.params_no_promote_streak}",
             f"explore_search={self._format_search_state(self.explore_search)}",
             # Pending KEEPs the integrate gate will drain.
             (f"pending_keep_kernels={kernel_decisions.pending_keep_kernel_ids(self) or '(none)'}"),
@@ -550,12 +469,8 @@ class _RenderMixin:
             f"rejected_kernel_patches={self._format_rejected_kernel_patches()}",
             f"rejected_kernel_ids={self.rejected_kernel_ids or '(none)'}",
             f"last_baseline={self._format_attempt(self.last_baseline)}",
-            f"last_profile={self._format_attempt(self.last_profile)}",
             f"last_gemm_tuning={self._format_attempt(self.last_gemm_tuning)}",
-            f"last_explore={self._format_attempt(self.last_explore)}",
-            f"attempts_history={self._format_attempts_history()}",
             f"last_action_failures={self._format_last_action_failures()}",
-            f"gain_gated_action_count={int(self.gain_gated_action_count or 0)}",
             f"macro_cycle={int(self.macro_cycle or 0)}",
             f"stop_reason={self.stop_reason or '(none)'}",
             f"closing_phase={self.closing_phase}  "
@@ -564,29 +479,10 @@ class _RenderMixin:
         ]
         return "\n".join(lines)
 
-    def to_tick_summary(self) -> str:
-        """The per-tick counters of the prompt summary: the tick number and each agent's last pass."""
-        return f"tick={int(self.tick or 0)}\nagent_last_active={self._format_agent_last_active()}"
-
-    def _format_agent_last_active(self) -> str:
-        """Render each agent's last completed reactor pass as a relative age.
-
-        Returns:
-            str: ``orchestration=2s ago, critic=45s ago``, or ``(none)`` when no
-                agent has run yet.
-        """
-        now = time.time()
-        parts = [
-            f"{agent}={int(max(0.0, now - ts))}s ago"
-            for agent, ts in sorted((self.agent_last_active or {}).items())
-            if isinstance(ts, (int, float)) and ts > 0
-        ]
-        return ", ".join(parts) or "(none)"
-
-    # Audit-trail renderers (per-action attempts + global failure log).
+    # Renderers of the latest-attempt snapshots and the global failure log.
     @staticmethod
     def _format_attempt(entry: dict[str, Any] | None) -> str:
-        """Render one ``last_<action>`` snapshot or ``attempts[-1]`` entry."""
+        """Render ``last_baseline`` or ``last_gemm_tuning``."""
         if not isinstance(entry, dict) or not entry:
             return "(none)"
         metric = entry.get("key_metric")
@@ -600,20 +496,6 @@ class _RenderMixin:
             f"{metric_str} err={err} ws={ws} "
             f"task_id={entry.get('task_id', '?')} ts={entry.get('ts', '?')}"
         )
-
-    def _format_attempts_history(self) -> str:
-        """One-line summary across the audit actions (``baseline:total(s<succ>,f<fail>) ...``)."""
-        parts: list[str] = []
-        for action in sorted(_AUDIT_ACTIONS):
-            attempts_attr = f"{action}_attempts"
-            history = getattr(self, attempts_attr, None) or []
-            if not history:
-                continue
-            total = len(history)
-            succ = sum(1 for e in history if isinstance(e, dict) and e.get("status") == "succeeded")
-            fail = sum(1 for e in history if isinstance(e, dict) and e.get("status") == "failed")
-            parts.append(f"{action}:{total}(s{succ},f{fail})")
-        return " ".join(parts) if parts else "(no attempts recorded)"
 
     def _format_last_action_failures(self) -> str:
         """Render the most-recent global failures, each with its excerpt tail and log path."""
@@ -642,17 +524,16 @@ class _RenderMixin:
         suffix = f"\n[+{earlier} earlier failures]" if earlier > 0 else ""
         return "\n".join(rows) + suffix if rows else "(none)"
 
-    def _format_rejected_kernel_patches(self) -> str:
+    def _format_rejected_kernel_patches(self) -> list[str] | str:
         """Render the most recent rejected kernel patches for the prompt."""
-        if not self.rejected_kernel_patches:
-            return "(none)"
+        from ...kernel import kernel_decisions
+
         return [
             (
                 f"{r.get('kernel_id', '?')}: attempts={r.get('attempt_count', '?')} "
                 f"best_gain={r.get('best_gain_pct', '?')} reason={r.get('reason', '?')}"
             )
-            for r in self.rejected_kernel_patches[-5:]
-            if isinstance(r, dict)
+            for r in kernel_decisions.rejected_kernel_patches(self)[-5:]
         ] or "(none)"
 
     @staticmethod
@@ -683,12 +564,7 @@ class _RenderMixin:
         if not search:
             return "(none)"
         tested: dict[str, Any] = search.get("tested") or {}
-        head = (
-            f"    cursor={search.get('cursor', 0)}"
-            f"  accepted={len(search.get('accepted') or [])}"
-            f"  rejected={len(search.get('rejected') or [])}"
-            f"  tested={len(tested)}"
-        )
+        head = f"    cursor={search.get('cursor', 0)}  tested={len(tested)}"
         out: list[str] = ["", head]
         rows = [(fp, e) for fp, e in tested.items() if isinstance(e, dict)]
         if not rows:
@@ -701,14 +577,10 @@ class _RenderMixin:
         return "\n".join(out)
 
     def _format_current_best(self) -> str:
-        """Render ``current_best`` without its ``optimization_stack`` and ``measurement``.
-
-        The stack, which grows with every stacked KEEP, has its own line; the
-        measurement is launch evidence (paths, identity hashes) no decision reads.
-        """
+        """Render ``current_best`` without its ``measurement``: launch evidence (paths, identity hashes) no decision reads."""
         if not self.current_best:
             return "(none)"
-        return str({k: v for k, v in self.current_best.items() if k not in ("optimization_stack", "measurement")})
+        return str({k: v for k, v in self.current_best.items() if k != "measurement"})
 
     def _format_current_launch_flags(self) -> str:
         """The server flags ``current_best`` launched with, as its measurement recorded them."""
@@ -717,7 +589,7 @@ class _RenderMixin:
         flags = str(evidence.get("requested_server_args") or "") if isinstance(evidence, dict) else ""
         return _flatten_for_prompt(dedupe_extra_server_args(flags.strip())) or "(unknown)"
 
-    def _format_optimization_stack(self) -> str:
+    def _format_optimization_stack(self) -> list[str] | str:
         """Render the optimization stack as ``action:variant`` parts."""
         if not self.optimization_stack:
             return "(none)"
@@ -729,26 +601,25 @@ class _RenderMixin:
         return parts or "(none)"
 
     def _format_analysis_md_pointer(self) -> str:
-        """Point the prompt at the ``show_analysis_md`` tool once a TraceLens snapshot exists. Empty cache → one-line hint to propose ``roofline``."""
+        """Name the trace digest's file once a snapshot exists; before that, say the Coordinator owns the analysis."""
         cached = self.last_trace_analyze or {}
-        if not cached.get("analysis_md_text"):
+        if not cached.get("has_analysis_md"):
             return (
-                "(no TraceLens snapshot yet — analysis is auto-enqueued "
+                "(no roofline snapshot yet — analysis is auto-enqueued "
                 "by the Coordinator at the end of PRELUDE and on every "
                 "+10% validated-gain crossing; wait for the pending "
                 "task to land, or continue with specialist / explore "
-                "work that does not need analysis.md. `roofline` and "
-                "`profile` are Coordinator-managed; you may also propose "
-                "them directly if the situation warrants it.)"
+                "work that does not need the trace digest. `roofline` and "
+                "`profile` are Coordinator-managed; a delegate for either "
+                "is denied.)"
             )
         snap = cached.get("roofline_snapshot_id", "?")
         gain = to_float(cached.get("roofline_baseline_gain_at_snapshot", 0.0))
         gain_str = "?" if gain is None else f"{gain:.2f}"
-        show_analysis_md = qualified_context_tool_name("show_analysis_md")
         return (
-            f"(TraceLens snapshot #{snap}, gain at snapshot = {gain_str}% — "
-            "full report not inlined; see profiler_digest above or call the "
-            f"{show_analysis_md} context tool for the TraceLens report.)"
+            f"(roofline snapshot #{snap}, gain at snapshot = {gain_str}% — "
+            "trace digest not inlined; see profiler_digest above. "
+            f"Digest file: {cached.get('analysis_md_path')})"
         )
 
     def _format_profiler_digest(self) -> str:
@@ -778,5 +649,4 @@ class _RenderMixin:
             f"candidates_path={blob.get('candidates_path', '?')} "
             f"top={ids or []} reusable_native={reusable or []}"
         )
-        skipped = _skipped_kernels_suffix(blob) if not ids else ""
-        return f"{base}{skipped}{_trace_health_warnings_suffix(blob)}"
+        return f"{base}{_trace_health_warnings_suffix(blob)}"

@@ -5,8 +5,8 @@
 resumed (:meth:`~hyperloom_multibranch.scheduling.lifecycle.Session.resume`), and the deadline ``run --resume`` resumes
 it up to.
 
-``run --resume`` admits it with :func:`resumable_run` and gives back the time it was down
-(:func:`deadline_after_downtime`); a hosted restart admits it with
+``run --resume`` admits it with :func:`resumable_run` and gives back the time it was down, and what ``--extend-hours``
+adds (:func:`resume_deadline`); a hosted restart admits it with
 :func:`~hyperloom_multibranch.scheduling.hosted_run.hosted_resume_deadline` and gives nothing back. Both refuse with
 :class:`ResumeRefused`, which leaves the session to be finished instead.
 """
@@ -14,8 +14,10 @@ it up to.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from hyperloom_common.jsonio import read_jsonl
@@ -23,15 +25,17 @@ from hyperloom_multibranch.blackboard import LocalBlackboard
 from hyperloom_multibranch.contracts.blackboard import Role, Writer
 from hyperloom_multibranch.contracts.blackboard.interfaces import NotRecorded
 from hyperloom_multibranch.contracts.blackboard.records import BaselineRecord
-from hyperloom_multibranch.scheduling.budget import MB_SECONDS_PER_HOUR, explore_gpu_seconds
+from hyperloom_multibranch.scheduling.budget import MB_SECONDS_PER_HOUR, SessionBudget, explore_gpu_seconds
 from hyperloom_multibranch.scheduling.close import ended_before_final
 from hyperloom_multibranch.scheduling.decisions import downtime_until
 from hyperloom_multibranch.scheduling.explore import spent_gpu_seconds
 from hyperloom_multibranch.scheduling.layout import SessionLayout
-from hyperloom_multibranch.scheduling.manifest import code_version, read_manifest
+from hyperloom_multibranch.scheduling.manifest import SessionManifest, code_version, read_manifest
 from hyperloom_multibranch.scheduling.prelude import baseline_decision
 from hyperloom_multibranch.scheduling.settings import RunSettings
 from hyperloom_multibranch.scheduling.stops import SessionStopReason
+
+logger = logging.getLogger(__name__)
 
 #: The writer name a resume check reads a session's blackboard as; it writes nothing.
 RESUME_READER = "resume-check"
@@ -60,22 +64,8 @@ async def recorded_baseline(blackboard: LocalBlackboard) -> BaselineRecord | Non
 
 def persisted_run(root: Path) -> PersistedRun:
     """The session in ``root``, read back from what the session manifest and CLOSE left there, or from what
-    a session that was killed left without a CLOSE; raises ValueError naming what keeps FINAL from running over it.
-    Only the build it ran on may read back what it measured. Creates nothing. Blocks."""
-
-    persisted = persisted_session(root)
-    ran_on, here = read_manifest(persisted.layout.manifest).code_version, code_version()
-    if ran_on != here:
-        raise ValueError(
-            f"the session in {root} ran on {ran_on} and this build is {here}; FINAL and CLOSE read back what that "
-            "build persisted, so run them from it"
-        )
-    return persisted
-
-
-def persisted_session(root: Path) -> PersistedRun:
-    """:func:`persisted_run` on any build: for a session that recorded no baseline, which a restart only closes, so
-    nothing it measured is read back."""
+    a session that was killed left without a CLOSE; raises ValueError naming what keeps FINAL from running over it,
+    another tree having written it included (:func:`refuse_other_tree`). Creates nothing. Blocks."""
 
     if not root.is_dir():
         raise ValueError(f"{root} is not a directory")
@@ -84,9 +74,23 @@ def persisted_session(root: Path) -> PersistedRun:
         manifest = read_manifest(layout.manifest)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError(f"{root} is no multi-branch session that ran: {exc}") from exc
+    refuse_other_tree(root, manifest)
     if not layout.root_recipe.is_file():
         raise ValueError(f"the session in {root} committed no root, so FINAL has nothing to validate")
     return PersistedRun(layout, manifest.settings, ended_before_final(layout))
+
+
+def refuse_other_tree(root: Path, manifest: SessionManifest) -> None:
+    """Raise ValueError when the session in ``root`` was written by another tree than this one: the package version or
+    the commit ``manifest`` records is not this process's. Blocks on git."""
+
+    wrote, here = manifest.code_version, code_version()
+    if wrote != here:
+        raise ValueError(
+            f"the session in {root} was written by Hyperloom {wrote.package} at commit {wrote.git_sha!r} and this is"
+            f" {here.package} at commit {here.git_sha!r}. A session is resumed only by the tree that wrote it: finish"
+            " it under that tree, or start a new session."
+        )
 
 
 class ResumeRefused(ValueError):
@@ -114,13 +118,18 @@ def require_resumable(persisted: PersistedRun) -> None:
             )
 
 
-def resumable_run(root: Path) -> PersistedRun:
-    """:func:`persisted_run` for ``run --resume``; raises what
+def resumable_run(root: Path, extend_hours: float | None = None) -> PersistedRun:
+    """:func:`persisted_run` for ``run --resume``, given ``--extend-hours`` or not; raises what
     :func:`require_resumable` raises, and ResumeRefused too when the session was measured in a grant's sandboxes,
-    which a resume on this machine does not lease again: a hosted restart resumes it instead. Writes nothing."""
+    which a resume on this machine does not lease again: a hosted restart resumes it instead, or when
+    ``extend_hours`` is given to a session ``--max-hours 0`` set no time limit. Writes nothing."""
 
     persisted = persisted_run(root)
     require_resumable(persisted)
+    if extend_hours is not None and not persisted.settings.max_hours:
+        raise ResumeRefused(
+            f"the session in {root} has no time limit (--max-hours 0), so --extend-hours has nothing to extend"
+        )
     if persisted.layout.runner_source.exists():
         raise ResumeRefused(
             f"the session in {root} was measured in a grant's sandboxes and a resume measures on this machine's cards;"
@@ -129,21 +138,67 @@ def resumable_run(root: Path) -> PersistedRun:
     return persisted
 
 
-def deadline_after_downtime(layout: SessionLayout, now: float) -> float:
-    """The deadline of the session in ``layout`` moved by the time it was down until ``now``: what ``run --resume``
-    gives back. GPU hours are not given back: the session reads what it spent from its blackboard."""
+@dataclass(frozen=True)
+class ResumeDeadline:
+    """The deadline a resume runs a session up to, and the seconds of it ``--extend-hours`` added."""
 
-    return read_manifest(layout.manifest).deadline + downtime_until(layout.decisions, now)
+    until: float
+    extended_seconds: float = 0.0
+
+
+def resume_deadline(layout: SessionLayout, now: float, extend_hours: float | None = None) -> ResumeDeadline:
+    """The deadline ``run --resume`` resumes the session in ``layout`` up to at ``now``: the one its manifest holds,
+    moved by the time the session was down and by ``extend_hours``, its ``--extend-hours``. Logs it with the time it
+    leaves, and a warning when that leaves EXPLORE none. GPU hours are not given back: the session reads what it
+    spent from its blackboard."""
+
+    manifest = read_manifest(layout.manifest)
+    downtime = downtime_until(layout.decisions, now)
+    extended = (extend_hours or 0.0) * MB_SECONDS_PER_HOUR
+    until = manifest.deadline + downtime + extended
+    logger.info(
+        "the session in %s resumes up to %s: its deadline, %s, moved %s for the time it was down and %s by"
+        " --extend-hours, which leaves it %s",
+        layout.root,
+        _utc(until),
+        _utc(manifest.deadline),
+        _hours(downtime),
+        _hours(extended),
+        _hours(max(until - now, 0.0)),
+    )
+    baseline = baseline_decision(read_jsonl(layout.decisions))
+    assert baseline is not None, "resumable_run admits a session only once PRELUDE recorded its baseline decision"
+    budget = SessionBudget(manifest.started_at, until - manifest.started_at)
+    if until <= now:
+        logger.warning(
+            "the session's deadline has passed, so this leg ends at once as time_exhausted, with no EXPLORE and no"
+            " FINAL: give --extend-hours to explore further, or finish the session with final-only"
+        )
+    elif budget.explore_end(now, float(baseline["detail"]["longest_test_seconds"])) <= now:
+        logger.warning(
+            "the time the session has left is what FINAL keeps for its validation, so this leg has no EXPLORE and"
+            " goes straight to FINAL: give --extend-hours to explore further"
+        )
+    return ResumeDeadline(until, extended)
+
+
+def _utc(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
+
+
+def _hours(seconds: float) -> str:
+    return f"{seconds / MB_SECONDS_PER_HOUR:.2f} h"
 
 
 __all__ = [
     "RESUME_READER",
     "PersistedRun",
+    "ResumeDeadline",
     "ResumeRefused",
-    "deadline_after_downtime",
     "persisted_run",
-    "persisted_session",
     "recorded_baseline",
+    "refuse_other_tree",
     "require_resumable",
     "resumable_run",
+    "resume_deadline",
 ]

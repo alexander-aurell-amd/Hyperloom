@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hyperloom_common.child_env import without_control_plane_credentials
 from hyperloom.inference_optimizer.session.session_paths import runs_dir
 
 from ...enablement.recipe.credentials import sanitize_command_text
@@ -26,7 +27,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-SETUP_CMD_MAX = 12  # cap on distinct setup commands per integrate
 SETUP_CMD_TIMEOUT_SEC = 1800  # 30 min per install command
 
 
@@ -50,8 +50,7 @@ def resolve_setup_commands(*, params: dict[str, Any], done_payload: dict[str, An
     Base commands stacked from prior rounds (``params['enablement_setup_commands']``)
     come first as ``"inherited"``, then the current specialist's
     ``specialist_done.setup_commands`` as ``"proposed"``; a command in both stays
-    ``"inherited"``. Non-list sources and blank entries are dropped, and the list
-    is capped at :data:`SETUP_CMD_MAX`.
+    ``"inherited"``. Non-list sources and blank entries are dropped.
 
     Returns:
         ``(cmd, source)`` pairs in replay order (pre-allowlist).
@@ -65,7 +64,7 @@ def resolve_setup_commands(*, params: dict[str, Any], done_payload: dict[str, An
             cmd = str(item or "").strip()
             if cmd:
                 resolved.setdefault(cmd, source)
-    return list(resolved.items())[:SETUP_CMD_MAX]
+    return list(resolved.items())
 
 
 def execute_setup_command(cmd: str, *, cwd: Path, env: dict[str, str], log_path: Path) -> bool:
@@ -150,7 +149,7 @@ def run_setup_commands(
     applied: list[str] = []
     recorded = 0
     log_path = log_dir / "enablement_setup.log"
-    env = dict(os.environ)
+    env = without_control_plane_credentials(os.environ)
     env.setdefault("DEBIAN_FRONTEND", "noninteractive")
     env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
 

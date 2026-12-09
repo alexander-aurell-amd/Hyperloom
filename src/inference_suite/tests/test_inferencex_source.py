@@ -24,13 +24,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from hyperloom_common.gpu_identity import AMD_GPU_BOARDS
 from inference_suite.contracts import LaunchQuery, SourceKind, Workload
+from inference_suite.frameworks import Framework, framework_facts
 from inference_suite.pins import INFERENCEX_CLIENT_COMMIT, INFERENCEX_REPO_URL
 from inference_suite.recipe import inferencex
 from inference_suite.recipe.inferencex import (
     MASTER,
     PROJECT,
+    RUNNERS,
     agentx_trace,
     InferencexPoint,
     inferencex_launches,
@@ -38,15 +39,12 @@ from inference_suite.recipe.inferencex import (
     srtctl_cli_args,
 )
 from inference_suite.recipe.model import (
-    ATOM_RUNNER_OWNED,
-    SGLANG_RUNNER_OWNED,
-    VLLM_RUNNER_OWNED,
     InferencexSnapshot,
     RepoBundle,
     RecipeSourceError,
     SourceLaunch,
     SourceMiss,
-    boards_interchangeable,
+    runner_owned,
 )
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "inferencex"
@@ -81,11 +79,13 @@ def _agentx(model: str, *, concurrencies, framework: str = "sglang", board: str 
 
 
 def every_point(bundle: RepoBundle) -> tuple[InferencexPoint, ...]:
-    """Every point of ``bundle``, as the queries for each model, framework and board its master config names see them."""
+    """Every point of ``bundle``, as the queries for each model and framework its master config names see them on each
+    board its runner config labels."""
     master = yaml.safe_load(bundle.text(MASTER))
+    boards = [label for label in yaml.safe_load(bundle.text(RUNNERS))["labels"] if ":" not in label]
     served: dict[str, InferencexPoint] = {}
     for model, framework in sorted({(entry["model"], entry["framework"]) for entry in master.values()}):
-        for board in AMD_GPU_BOARDS:
+        for board in boards:
             query = _fixed(model, framework=framework, board=board)
             served.update((point.key, point) for point in served_points(query, bundle).points)
     return tuple(served.values())
@@ -107,9 +107,35 @@ def test_points_and_their_launcher_environment_match_inferencex_own_matrix():
     points = every_point(_main().bundle)
 
     assert len(points) == 321
-    assert sorted(_point_digest(point.recipe, point.environment()) for point in points) == sorted(
-        _recording("ce35bc935.json.gz")["upstream_points"]
+    # The launcher adds IS_MULTINODE only after ce35bc935, which predates it and ignores it.
+    environments = [
+        {key: value for key, value in point.environment().items() if key != "IS_MULTINODE"} for point in points
+    ]
+    assert sorted(_point_digest(point.recipe, environment) for point, environment in zip(points, environments)) == (
+        sorted(_recording("ce35bc935.json.gz")["upstream_points"])
     )
+
+
+def test_a_point_environment_names_one_single_node_worker_for_inferencex_worker_resources():
+    for point in every_point(_main().bundle):
+        environment = point.environment()
+
+        assert environment["IS_MULTINODE"] == "false", point.key
+        assert environment["GPU_COUNT"] == str(point.tp * point.pp * point.pcp), point.key
+
+
+def test_an_agentic_block_without_dram_utilization_leaves_the_offload_dram_to_inferencex_launch():
+    bundle = _main().bundle
+    master = yaml.safe_load(bundle.text(MASTER))
+    for entry in master.values():
+        for block in entry["scenarios"].get("agentic-coding") or ():
+            block.pop("dram-utilization", None)
+    stripped = replace(bundle, files={**bundle.files, MASTER: yaml.safe_dump(master)})
+    points = [point for point in every_point(stripped) if point.kv_offloading == "dram"]
+
+    assert points
+    assert all("TOTAL_CPU_DRAM_GB" not in point.environment() for point in points)
+    assert all(point.environment()["KV_OFFLOADING"] == "dram" for point in points)
 
 
 def test_every_point_binds_exactly_one_variant_as_recorded():
@@ -128,23 +154,120 @@ def test_argv_renders_role_args_as_srtctl_does():
         engine = selection.recipe["engine"]
         engine = engine["type"] if isinstance(engine, dict) else engine
 
-        assert list(srtctl_cli_args(engine, selection.recipe["roles"]["agg"]["args"])) == recorded[key], key
+        rules = framework_facts(Framework(engine)).srtctl
+
+        assert list(srtctl_cli_args(rules, selection.recipe["roles"]["agg"]["args"])) == recorded[key], key
+
+
+def _recipe_launches(engine: str, args: dict, *, gpus: int = 8, frontend: dict | None = None):
+    """The DeepSeek-R1 TP8 fixed query's answer when every point it serves selects an ``engine`` worker of ``args``."""
+    snapshot, query = _main(), _fixed(tp=8)
+    keys = {point.key for point in served_points(query, snapshot.bundle).points}
+    recipe = {"engine": engine, "roles": {"agg": {"args": args, "gpus": gpus}}, "frontend": frontend or {}}
+    selections = {
+        key: replace(selection, recipe=recipe, golden_overrides=()) if key in keys else selection
+        for key, selection in snapshot.selections.items()
+    }
+    return inferencex_launches(query, replace(snapshot, selections=selections))
 
 
 @pytest.mark.parametrize(
-    ("owned", "own"),
+    ("args", "tp"),
+    [
+        ({"max_num_seqs": 4}, "8"),
+        ({"pipeline_parallel_size": 2, "max_num_seqs": 4}, "4"),
+        ({"prefill-context-parallel-size": 2, "pipeline_parallel_size": 2}, "2"),
+        ({"pipeline_parallel_size": None, "prefill_context_parallel_size": False}, "8"),
+    ],
+)
+def test_an_atom_worker_takes_the_gpus_its_stages_leave_as_its_tp_and_keeps_its_keys_spelling(args, tp):
+    [launch] = _launches_of(_recipe_launches("atom", args))
+    kept = tuple(
+        token
+        for key, value in sorted(args.items())
+        if value is not None and value is not False
+        for token in (f"--{key}", str(value))
+    )
+
+    assert launch.entrypoint == ("python3", "-m", "atom.entrypoints.openai_server")
+    assert launch.args == ("-tp", tp, *kept)
+
+
+@pytest.mark.parametrize(("gpus", "stages"), [(8, 3), (6, 4), (8, 0)])
+def test_an_atom_worker_its_gpus_cannot_split_into_its_stages_is_refused(gpus, stages):
+    with pytest.raises(RecipeSourceError, match=f"an ATOM worker of {gpus} GPUs cannot split into {stages} stages"):
+        _recipe_launches("atom", {"pipeline_parallel_size": stages}, gpus=gpus)
+
+
+@pytest.mark.parametrize("key", ["kv_transfer_config", "kv-transfer-config"])
+def test_a_vllm_worker_takes_its_kv_transfer_config_as_json_text_and_its_other_keys_dashed(key):
+    config = {"kv_connector": "MoRIIOConnector", "kv_role": "kv_both"}
+    [launch] = _launches_of(_recipe_launches("vllm", {key: config, "max_num_seqs": 4}))
+
+    assert launch.entrypoint == ("vllm", "serve")
+    assert launch.args == ("--kv-transfer-config", json.dumps(config), "--max-num-seqs", "4")
+
+
+@pytest.mark.parametrize(
+    ("engine", "key"),
+    [
+        ("vllm", "connector"),
+        ("atom", "tp"),
+        ("atom", "tensor_parallel_size"),
+        ("atom", "kv_transfer_config"),
+        ("atom", "extra-kv-connectors"),
+    ],
+)
+def test_an_arg_srtctl_renders_from_its_job_topology_is_not_reproduced(engine, key):
+    miss = _recipe_launches(engine, {key: 1})
+
+    assert isinstance(miss, SourceMiss), miss
+    assert f"srtctl renders {key} from its job topology" in miss.reason
+
+
+def test_an_sglang_worker_reproduces_the_args_srtctl_renders_from_its_topology_for_the_others():
+    [launch] = _launches_of(_recipe_launches("sglang", {"tp": 8, "connector": "x"}))
+
+    assert launch.args == ("--connector", "x", "--tp", "8")
+
+
+@pytest.mark.parametrize(
+    ("engine", "frontend"), [("sglang", "atomesh"), ("vllm", "sglang"), ("atom", "sglang"), ("atom", "vllm")]
+)
+def test_a_worker_behind_another_engines_frontend_is_not_reproduced(engine, frontend):
+    miss = _recipe_launches(engine, {}, frontend={"type": frontend})
+
+    assert isinstance(miss, SourceMiss), miss
+    assert f"it serves through the {frontend} frontend" in miss.reason
+
+
+@pytest.mark.parametrize("engine", ["llamacpp", "xdit", "custom", "trt", "SGLANG"])
+def test_an_engine_srtctl_does_not_start_is_not_reproduced(engine):
+    miss = _recipe_launches(engine, {"tp": 8})
+
+    assert isinstance(miss, SourceMiss), miss
+    assert f"it runs engine {engine}" in miss.reason
+
+
+def _launches_of(found):
+    assert not isinstance(found, SourceMiss), found
+    return found
+
+
+@pytest.mark.parametrize(
+    ("framework", "own"),
     [
         (
-            SGLANG_RUNNER_OWNED,
+            Framework.SGLANG,
             {"model-path", "port", "enable-metrics", "nccl-port", "grpc-http-sidecar-port", "smg-http-sidecar-port"},
         ),
-        (VLLM_RUNNER_OWNED, {"model", "port", "headless", "master-addr", "nnodes", "node-rank"}),
-        (ATOM_RUNNER_OWNED, {"model", "server-port"}),
+        (Framework.VLLM, {"model", "port", "headless", "master-addr", "nnodes", "node-rank"}),
+        (Framework.ATOM, {"model", "server-port"}),
     ],
     ids=("sglang", "vllm", "atom"),
 )
-def test_a_recipe_keeps_none_of_the_flags_the_runner_sets_on_every_round(owned, own):
-    assert owned == {"host", "served-model-name", *own}
+def test_a_recipe_keeps_none_of_the_flags_the_runner_sets_on_every_round(framework, own):
+    assert runner_owned(framework) == {"host", "served-model-name", *own}
 
 
 def test_dsr1_fixed_launch_is_the_selected_variant_without_runner_owned_flags():
@@ -172,6 +295,13 @@ def test_dsr1_fixed_launch_is_the_selected_variant_without_runner_owned_flags():
     assert tp8.env == {"RCCL_MSCCL_ENABLE": "0", "ROCM_QUICK_REDUCE_QUANTIZATION": "INT4", "SGLANG_USE_AITER": "1"}
     assert tp8.golden is None
     assert tp8.warnings == ()
+
+
+def test_a_bare_repo_name_is_read_as_given_by_the_single_node_source():
+    bundle = _main().bundle
+
+    assert served_points(_fixed("DeepSeek-R1-0528", tp=8), bundle).points == ()
+    assert agentx_trace(bundle, ("DeepSeek-R1-0528",)) == _FULL_CORPUS
 
 
 def test_dsr1_c64_is_served_by_both_tp_arms():
@@ -272,16 +402,16 @@ def test_pr4593_snapshot_serves_glm53_agentx_c8_with_golden_3_48():
     assert c8.env["SGLANG_SIMULATE_ACC_LEN"] == "3.48"
 
 
-def test_a_cluster_runner_stands_for_its_board_and_like_boards_share_launches():
+def test_a_cluster_runner_stands_for_its_board_and_a_point_serves_that_board_alone():
     points = {point.runner: point.board for point in every_point(_main().bundle)}
     assert points["cluster:mi355x-amds"] == "mi355x"
     assert points["cluster:mi325x-amd"] == "mi325x"
     assert points["cluster:mi300x-amd"] == "mi300x"
 
-    [mi350x] = _launches(_fixed(board="mi350x", tp=8))
-    assert mi350x.warnings == ("InferenceX tuned dsr1-fp8-mi355x-sglang on mi355x, not mi350x",)
-    assert boards_interchangeable("mi350x", "mi355x")
-    assert not boards_interchangeable("mi325x", "mi300x")
+    [mi355x] = _launches(_fixed(board="mi355x", tp=8))
+    assert mi355x.warnings == ()
+    twin = inferencex_launches(_fixed(board="mi350x", tp=8), _main())
+    assert twin == SourceMiss(SourceKind.INFERENCEX, f"no entry serves {_DSR1} with sglang on a mi350x")
 
 
 def test_a_snapshot_without_the_point_selection_is_refused():

@@ -9,24 +9,39 @@ Each check raises ValueError when the environment contradicts the command line (
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
 from hyperloom.common.benchmark_config import BENCHMARK_CONFIG_ENV, benchmark_config_path
-from hyperloom_common.env import EnvValueError
-from hyperloom_common.shared_storage import setgid_warnings, writable_problems
-from hyperloom.common.outside_facts.image_check import mode_from_environment
+from hyperloom.common.preflight import PreflightRefused
+from hyperloom.common.preflight.credentials import check_credentials
+from hyperloom.common.preflight.model_catalog import require_model_in_catalog
+from hyperloom.common.preflight.preflight_env import (
+    ANTHROPIC_FALLBACK_KEYS,
+    PROVIDER_FALLBACK_KEYS,
+    apply_gateway_model_defaults,
+    load_dotenv,
+    load_kernel_agent_env_if_written,
+    provider_only_mode,
+    restore_provider_only_mode,
+)
+from hyperloom_common.env import EnvValueError, knowledge_local_root
+from hyperloom_common.kb_store_local import LocalKBStore
+from hyperloom_common.llm.llm_config import AGENT_BACKEND_CLAUDE, expand_custom_header_env_refs, resolve_agent_backend
+from hyperloom_common.shared_storage import make_shared_dirs, setgid_warnings, writable_problems
 from hyperloom.common.perf_metric import agentx_enabled
-from hyperloom.measure.short_prompts.staging import CACHE_ENV as RUNNER_CACHE_ENV
+from hyperloom.measure.long_context.staging import CACHE_ENV as RUNNER_CACHE_ENV
 from hyperloom.orchestrator.knowledge.remote_recipe.client import RemoteRecipeClient, RemoteRecipeConfigurationError
 from hyperloom_multibranch.contracts.llm_prices import price_of
 from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.blackboard.rsi.archive import ARCHIVE_ENV
-from hyperloom_multibranch.scheduling.llm import default_model
 from hyperloom_multibranch.scheduling.local_peers import AGENTX_ENV, specialist_model
 from hyperloom_multibranch.scheduling.settings import RunSettings, Workload
+from hyperloom_multibranch.specialist.backends import BACKENDS, BackendUnavailable, SingleCall
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +67,18 @@ def require_workload_switch(workload: Workload, env: Mapping[str, str]) -> None:
         raise ValueError(f"{AGENTX_ENV}={env[AGENTX_ENV]!r} contradicts --workload {workload.kind.value}")
 
 
+def single_call(env: Mapping[str, str]) -> SingleCall:
+    """Where a session of ``env`` sends the questions that take one reply each (the judge's, the patch resolver's, the
+    fix critic's and the playbook author's): the model and the endpoint of the backend its specialists run on, so
+    one backend serves every role of a session. Raises ValueError when ``env`` names no backend, and
+    :class:`EnvironmentIncomplete` when the backend cannot reach its model."""
+
+    try:
+        return BACKENDS[resolve_agent_backend(env)].single_call(env)
+    except BackendUnavailable as exc:
+        raise EnvironmentIncomplete(str(exc)) from exc
+
+
 def require_priced_models(max_llm_usd: float, env: Mapping[str, str]) -> None:
     """Raise ValueError when ``max_llm_usd`` caps the session's LLM dollars and the price sheet lists no rate for the
     model the judge, the patch resolver and the fix critic ask or the one the specialists of ``env`` run on: their
@@ -59,7 +86,7 @@ def require_priced_models(max_llm_usd: float, env: Mapping[str, str]) -> None:
 
     if not max_llm_usd:
         return
-    models = {"the judge's": default_model(), "the specialists'": specialist_model(env)}
+    models = {"the judge's": single_call(env).model, "the specialists'": specialist_model(env)}
     unpriced = [f"{whose} model {model}" for whose, model in models.items() if price_of(model) is None]
     if unpriced:
         raise ValueError(
@@ -78,6 +105,70 @@ def recipe_kb_from_env() -> RemoteRecipeClient | None:
         return RemoteRecipeClient.from_env()
     except RemoteRecipeConfigurationError as exc:
         raise EnvironmentIncomplete(f"the Recipe KB is half configured: {exc}") from exc
+
+
+def recipe_kb_or_local() -> RemoteRecipeClient:
+    """The Recipe KB of :func:`recipe_kb_from_env`, and without ``KB_STORE_URL`` and ``KB_STORE_TOKEN`` the local one
+    in ``multibranch`` under the local knowledge root (:func:`knowledge_local_root`). Raises
+    :class:`EnvironmentIncomplete` when only one of the two is set, or naming ``KNOWLEDGE_LOCAL_ROOT`` when the local
+    directory cannot be made or written: it is made when missing and probed with a file made and removed, since its
+    first write comes only when the session closes."""
+
+    client = recipe_kb_from_env()
+    if client is not None:
+        return client
+    root = knowledge_local_root() / "multibranch"
+    try:
+        make_shared_dirs(root)
+    except OSError as exc:
+        problem = f"KNOWLEDGE_LOCAL_ROOT {root} cannot be made: {exc}"
+    else:
+        problem = next(iter(writable_problems({"KNOWLEDGE_LOCAL_ROOT": root})), "")
+    if problem:
+        raise EnvironmentIncomplete(
+            f"the local Recipe KB {root} cannot be used: {problem}; set KNOWLEDGE_LOCAL_ROOT to a writable"
+            " directory, or KB_STORE_URL and KB_STORE_TOKEN to use the KB Store"
+        )
+    log.info("Recipe KB: the local one in %s", root)
+    return RemoteRecipeClient(LocalKBStore(root))
+
+
+def load_operator_env() -> None:
+    """Fill what the process environment leaves unset from the checkout's ``.env`` and, where install.sh wrote one in
+    this container, the kernel-agent env file, by the rules of ``hyperloom optimize``'s preflight: the process's own
+    variables win, a single-provider environment takes no other provider's credentials from the kernel-agent env file,
+    a gateway that serves only its own models supplies the model ids it implies, and the credential references of the
+    gateway headers are expanded, since the specialists' agent CLI sends the headers it inherits as written. What the
+    loaders report goes to stderr: stdout carries the session directory alone. Raises :class:`EnvironmentIncomplete`
+    naming a file that is refused, and ValueError naming a ``.env`` line that cannot be read."""
+
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            load_dotenv()
+            provider_mode = provider_only_mode()
+            snapshot = {key: os.environ.get(key) for key in (*PROVIDER_FALLBACK_KEYS, *ANTHROPIC_FALLBACK_KEYS)}
+            load_kernel_agent_env_if_written()
+            restore_provider_only_mode(provider_mode, snapshot)
+            apply_gateway_model_defaults()
+        except PreflightRefused as exc:
+            raise EnvironmentIncomplete(str(exc).strip()) from exc
+    expand_custom_header_env_refs()
+
+
+def require_llm_access(env: Mapping[str, str]) -> None:
+    """Raise :class:`EnvironmentIncomplete` when the LLM credentials of the process environment pair one provider's key
+    with the other's endpoint or leave no usable endpoint and key, as ``hyperloom optimize`` refuses them, or when the
+    roles of a session of ``env`` run on Claude and the Anthropic gateway's model catalog cannot be read or does not
+    list the model they run on. A session on Codex or the DeepSeek Harness asks no catalog. The probe's lines go to
+    stderr."""
+
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            check_credentials()
+            if resolve_agent_backend(env) == AGENT_BACKEND_CLAUDE:
+                require_model_in_catalog(single_call(env).model)
+        except PreflightRefused as exc:
+            raise EnvironmentIncomplete(str(exc).strip()) from exc
 
 
 def require_writable_storage(env: Mapping[str, str], dirs: Mapping[str, Path]) -> None:
@@ -106,12 +197,14 @@ def require_writable_storage(env: Mapping[str, str], dirs: Mapping[str, Path]) -
 
 
 def require_session_environment(settings: RunSettings, env: Mapping[str, str]) -> None:
-    """Raise ValueError when ``env`` contradicts the workload of ``settings``, cannot price its dollar cap or sets an
-    image check mode there is none of."""
+    """Raise ValueError when ``env`` contradicts the workload of ``settings``, names in
+    ``INFERENCE_OPTIMIZER_AGENT_BACKEND`` an agent backend the specialists cannot run (none there is, or the DeepSeek
+    Harness without its SDK installed), or cannot price its dollar cap, and :class:`EnvironmentIncomplete` when the
+    backend cannot reach the model its roles run on."""
 
     require_workload_switch(settings.workload, env)
+    single_call(env)
     require_priced_models(settings.max_llm_usd, env)
-    mode_from_environment(env)
 
 
 def hosted_runner_cache(env: Mapping[str, str]) -> Path:
@@ -131,9 +224,13 @@ def hosted_runner_cache(env: Mapping[str, str]) -> Path:
 __all__ = [
     "EnvironmentIncomplete",
     "hosted_runner_cache",
+    "load_operator_env",
     "recipe_kb_from_env",
+    "recipe_kb_or_local",
+    "require_llm_access",
     "require_priced_models",
     "require_session_environment",
     "require_workload_switch",
     "require_writable_storage",
+    "single_call",
 ]

@@ -12,7 +12,10 @@ import pytest
 from hyperloom_multibranch.blackboard.rsi.similarity import (
     AGENTX,
     INFERENCEX,
+    SCRIPTABLE,
     TaskConditions,
+    differing_conditions,
+    prompt_dataset_of,
     task_conditions,
     task_similarity,
     workload_kind,
@@ -58,3 +61,36 @@ def test_a_trace_replay_and_a_fixed_length_workload_share_nothing_however_alike_
     assert (workload_kind(replay), workload_kind(fixed), workload_kind(TASK)) == (AGENTX, INFERENCEX, INFERENCEX)
     assert task_similarity(fixed, replay) == task_similarity(replay, fixed) == 0.0
     assert task_similarity(replay, replay) == pytest.approx(1.0)
+
+
+def test_a_scriptable_session_shares_nothing_with_a_serving_one() -> None:
+    script = task_conditions(profile(framework="xdit", isl=None, osl=None))
+
+    assert workload_kind(script) == SCRIPTABLE and "objective" not in script.labels
+    for serving in (task_conditions(profile()), task_conditions(profile(isl=None, osl=None))):
+        assert task_similarity(script, serving) == 0.0
+    assert task_similarity(script, script) == pytest.approx(1.0)
+
+
+def test_a_session_on_a_prompt_dataset_is_a_lead_to_one_on_random_prompts_and_names_what_differs() -> None:
+    random_prompts = task_conditions(profile())
+    on_a_dataset = task_conditions(profile(dataset="/data/prompts.jsonl"))
+    on_another = task_conditions(profile(dataset="/data/other.jsonl"))
+    longer = task_conditions(profile(isl=2048))
+
+    assert random_prompts != on_a_dataset and "dataset" not in random_prompts.labels
+    assert (prompt_dataset_of(on_a_dataset), prompt_dataset_of(random_prompts)) == ("/data/prompts.jsonl", "")
+    for first, second in ((on_a_dataset, random_prompts), (random_prompts, on_a_dataset), (on_a_dataset, on_another)):
+        assert task_similarity(first, second) == pytest.approx(14.5 / 15.5)
+        assert differing_conditions(first, second) == ("dataset",)
+    assert task_similarity(on_a_dataset, on_a_dataset) == task_similarity(random_prompts, random_prompts) == 1.0
+    assert differing_conditions(on_a_dataset, on_a_dataset) == ()
+    assert differing_conditions(on_a_dataset, longer) == ("dataset", "isl")
+
+
+def test_conditions_archived_before_the_prompt_dataset_was_recorded_read_as_random_prompts() -> None:
+    assert "dataset" not in TASK.labels and prompt_dataset_of(TASK) == ""
+    on_a_dataset = dataclasses.replace(TASK, labels={**TASK.labels, "dataset": "/data/prompts.jsonl"})
+
+    assert task_similarity(TASK, on_a_dataset) < 1.0
+    assert differing_conditions(on_a_dataset, TASK) == ("dataset",)

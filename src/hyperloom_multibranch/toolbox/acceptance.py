@@ -5,8 +5,9 @@
 
 Steps: the request validates (done by its constructor, plus the toolbox's own: no preset ``request_id``, a
 ``retest_of`` that names an accepted request, a PROFILE that no live profile already covers); the parent recipe is read
-from the experiment repository; the delta applies, changes an explore's parent recipe, keeps the weight precision of the
-session's root recipe, and the environment compiles; the measurement surface matches the canonical one, and a test that
+from the experiment repository, and an explore of a specialist branch names that branch's head; the delta applies,
+changes an explore's parent recipe, keeps the weight precision of the session's root recipe, spells every flag as a
+launch can carry it, and the environment compiles; the measurement surface matches the canonical one, and a test that
 carries the accuracy evaluation serves a context that evaluation can run in. Compile, points, surface and the
 evaluation's context come from hosted measurement (``hyperloom.measure``) through the one :class:`MeasurementPlanner`
 seam.
@@ -15,7 +16,7 @@ seam.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -23,29 +24,38 @@ from hyperloom.common.outside_facts import TUNABLEOP_ENABLED_ENV, TUNABLEOP_TABL
 from hyperloom.contracts.measurement import Purpose, TestKind, TestRequest
 from hyperloom.contracts.recipe import LaunchConfig, Recipe, RecipeDelta, RecipeError, apply, diff
 from hyperloom.common.outside_facts import AITER_META_WHEEL_DIR
+from hyperloom.common.benchmark_config import read_benchmark_point
 from hyperloom.measure.compile import BaseImageMismatchError, BlobStore, CompiledEnvironment
 from hyperloom.measure.eval_context import EvalContextError
-from hyperloom.measure.jit.key import build_surface
-from hyperloom.measure.points import AcceptedMeasurement
+from hyperloom.measure.points import AcceptedMeasurement, ProfileUnsupported
 from hyperloom.measure.fake_gain import (
+    GOLDEN_ACCEPTANCE_REFUSAL,
+    GoldenLookup,
     CONTEXT_COPY_REFUSAL,
     SPECULATIVE_DECODING_PINNED,
+    launch_golden_acceptance_refusal,
     launch_context_copy_refusal,
     pinned_speculative_refusal,
 )
 from hyperloom.measure.surface import SurfaceViolation
+from hyperloom_multibranch.contracts.blackboard.vocab import INTEGRATION_BRANCH
 from hyperloom_multibranch.contracts.repo import ExperimentRepo
 from hyperloom_multibranch.contracts.toolbox import RequestRejected, WorkloadKind
+from hyperloom_multibranch.frameworks import framework_traits
 from hyperloom_multibranch.toolbox.agentx_checkpoint import CheckpointReferences
+from hyperloom_multibranch.toolbox.check_triggers import blob_patch_files, no_patch_files
 from hyperloom_multibranch.toolbox.long_context import LongContextSetup, ServedLongContext, launch_served_context
 from hyperloom_multibranch.toolbox.long_context import decide as decide_long_context
-from hyperloom_multibranch.toolbox.short_prompts import (
-    ShortPromptSetup,
-    blob_patch_files,
-    decide,
-    no_patch_files,
+from hyperloom_multibranch.toolbox.quality_reference import QualityReferenceMissing
+from hyperloom_multibranch.toolbox.weight_precision import (
+    SPEED_ONLY_LOAD_FORMATS,
+    WEIGHT_PRECISION_KEYS,
+    WEIGHT_PRECISION_OVERRIDE_FLAGS,
+    ambiguous_words,
+    weight_precision_changes,
 )
-from hyperloom_multibranch.toolbox.weight_precision import ambiguous_words, weight_precision_changes
+from inference_suite.argv import tokenize_server_args_preserving_json
+from inference_suite.contracts.launch import unlaunchable_flags
 
 
 #: PyTorch tunes a GEMM shape the first time a server runs it when TunableOp is switched on (the value ``1``, nothing else
@@ -55,6 +65,9 @@ ONLINE_TUNING_CODE = "online_tuning_unsupported"
 CONTEXT_BELOW_EVAL_CODE = "context_below_eval"
 NO_EFFECTIVE_CHANGE_CODE = "no_effective_change"
 DELTA_NOT_APPLICABLE_CODE = "delta_not_applicable"
+PARENT_NOT_HEAD_CODE = "parent_not_head"
+QUALITY_REFERENCE_MISSING_CODE = "quality_reference_missing"
+RANKS_NOT_CARDS_CODE = "ranks_not_cards"
 #: The refusal of a candidate that patches aiter's ``csrc`` or ``hsa`` on a toolbox whose tests cannot build the modules
 #: the patch touches; the reason the toolbox gives (``AcceptanceSetup.aiter_builds_missing``) follows it.
 AITER_SOURCES_REASON = "aiter csrc/hsa patches need native builds; this toolbox has none configured"
@@ -132,6 +145,28 @@ def _check_online_tuning(candidate: Recipe) -> None:
         raise RequestRejected(ONLINE_TUNING_REASON, ONLINE_TUNING_CODE)
 
 
+def _check_launch_flags(candidate: Recipe) -> None:
+    """Refuse a candidate whose server arguments hold a word the runner's launch cannot carry as a flag, which it would
+    refuse only after the test's cards were taken. Whether the framework's parser takes each flag is checked in the
+    sandbox, where the framework is installed."""
+    # ``LaunchConfig`` takes no server arguments this tokenizer cannot split.
+    _, argv = tokenize_server_args_preserving_json(candidate.launch.server_args)
+    malformed = unlaunchable_flags(argv)
+    if malformed:
+        raise RequestRejected(
+            f"the candidate's server arguments hold {', '.join(map(repr, malformed))}, which no launch can carry as a "
+            "flag: a flag is '-' or '--', a letter or digit, then letters, digits, '_', '.' and '-'; any other "
+            "character belongs in a value, such as the flag's JSON object",
+            DELTA_NOT_APPLICABLE_CODE,
+        )
+
+
+def _series(items: Iterable[str], conjunction: str) -> str:
+    """``items`` as a sentence lists them, the last after ``conjunction``: ``a, b and c``."""
+    *rest, last = items
+    return f"{', '.join(rest)} {conjunction} {last}" if rest else last
+
+
 def _check_weight_precision(root_commit: str, root: LaunchConfig, candidate: Recipe) -> None:
     """Refuse a candidate whose launch changes the model's weight precision from the session's root recipe, up or down.
 
@@ -163,9 +198,10 @@ def _check_weight_precision(root_commit: str, root: LaunchConfig, candidate: Rec
             f"the candidate changes the model's weight precision from the session's root recipe (commit "
             f"{root_commit}): {'; '.join(changed)}; the weight precision of the session cannot change, down or up: "
             "keep the weights' quantization, dtype, checkpoint, revision and config-file flags (--config, "
-            "--hf-config-path, --decrypted-config-file), the load format (a change only among auto, pt, safetensors, "
-            "npcache and fastsafetensors excepted), and what --hf-overrides or --json-model-override-args sets "
-            "under torch_dtype, dtype, quantization_config or compression_config at any depth, as the root sets them, "
+            "--hf-config-path, --decrypted-config-file), the load format (a change only among "
+            f"{_series(SPEED_ONLY_LOAD_FORMATS, 'and')} excepted), and what "
+            f"{_series(WEIGHT_PRECISION_OVERRIDE_FLAGS, 'or')} sets under {_series(WEIGHT_PRECISION_KEYS, 'or')} at "
+            "any depth, as the root sets them, "
             "giving such a flag the root sets under the root's spelling with its keys kept, and the values of a flag "
             "the root gives more than once in the root's order, since the server keeps one occurrence (the KV cache "
             "dtype, attention compute precision and activation quantization may change); a flag counts in every form "
@@ -177,16 +213,29 @@ def _check_weight_precision(root_commit: str, root: LaunchConfig, candidate: Rec
 
 def _check_aiter_sources(accepted: object, missing: str | None) -> None:
     """Refuse a candidate that patches aiter's ``csrc`` or ``hsa`` when this toolbox cannot build the modules it touches
-    (``missing`` says why), unless its launch rebuilds every module itself (``AITER_REBUILD``): each attempt of its
-    test would be refused by its runner, and the image's prebuilt modules are not the patch."""
+    (``missing`` says why), also when its launch rebuilds every module (``AITER_REBUILD``): each attempt of its test
+    would be refused by its runner, which needs the test's own JIT directory first, and the image's prebuilt modules are
+    not the patch."""
     environment = getattr(accepted, "environment", None)
     if missing is None or not isinstance(environment, CompiledEnvironment):
         return
     paths = [
         entry.path for root in environment.roots if root.import_name == AITER_META_WHEEL_DIR for entry in root.entries
     ]
-    if paths and not build_surface((), environment.recipe.launch.envs, {}).rebuild:
+    if paths:
         raise RequestRejected(f"{paths[0]}: {AITER_SOURCES_REASON}: {missing}", DELTA_NOT_APPLICABLE_CODE)
+
+
+def _check_ranks(accepted: object) -> None:
+    """Refuse a candidate whose points would start their framework on a number of ranks other than the cards their test
+    holds (each framework says how it counts them, :meth:`~.frameworks.base.FrameworkTraits.ranks_not_cards`): the
+    test would take its cards and fail on them, and the failure would not say why."""
+    for path in getattr(accepted, "points", ()):
+        point = read_benchmark_point(path)
+        envs = {name: str(value) for name, value in point.envs.items() if value is not None}
+        reason = framework_traits(point.framework).ranks_not_cards(envs)
+        if reason:
+            raise RequestRejected(reason, RANKS_NOT_CARDS_CODE)
 
 
 def _check_upstream_label(parent: Recipe, request: TestRequest) -> None:
@@ -225,7 +274,7 @@ class MeasurementPlanner(Protocol):
 
     @property
     def blobs(self) -> BlobStore | None:
-        """The blob store the planner compiles from, which the short-prompt check reads the files a recipe's patch
+        """The blob store the planner compiles from, which the long-context check reads the files a recipe's patch
         changes from; ``None`` for a planner that compiles from none, whose every patch then counts as touching."""
 
     def plan(self, request: TestRequest, parent: Recipe) -> object:
@@ -240,18 +289,17 @@ class AcceptanceSetup:
     campaign every ``explore`` and ``confirm`` request is accepted with ``accuracy=True``; AgentX leaves requests as
     submitted. A recipe on an image other than ``active_image_digest`` is refused; ``None`` skips the check.
     ``supported_kinds`` are the kinds the backend runs (a sweep counts as ``test``); any other kind is refused at
-    acceptance as ``unsupported_kind``, and ``None`` accepts every kind. ``short_prompts`` is the staged prompt set of the
-    short-prompt consistency check: with it, a test whose change touches attention, the KV cache or prefill (the rule
-    pack says which), whose purpose the pack always checks, or whose request forces it, runs the check; ``None`` runs none.
-    ``long_context`` is the staged prompt set of the long-context check, which runs under the short-prompt check's lever
-    list and always purposes, or when a request sets ``long_context_check``; ``None`` runs none. A
+    acceptance as ``unsupported_kind``, and ``None`` accepts every kind. ``long_context`` is the staged prompt set of the
+    long-context check: with it, a test whose change touches attention, the KV cache or prefill (the rule pack's lever
+    list says which), whose purpose the pack always checks, or whose request sets ``long_context_check``, runs the check;
+    ``None`` runs none. A
     :class:`~.long_context.ServedLongContext` gives each test the model's own set at the context its planned launch serves.
     An AgentX campaign runs no long-context check: its tests' servers are not held up past their rounds for one.
 
     ``explore_accuracy`` off leaves the accuracy evaluation (GSM8K) out of a plain ``explore`` test (one that does not
-    force the consistency check), whose accepted request then records ``accuracy=False``: the check was skipped, and the
+    force the long-context check), whose accepted request then records ``accuracy=False``: the check was skipped, and the
     result carries no score that could read as a pass. Confirm, integration, FINAL and baseline tests, and an explore
-    that forces the consistency check (a lead being adopted), still run it. It is on by default because the rule gate
+    that forces the long-context check (a retraction), still run it. It is on by default because the rule gate
     still reads an eval score from every explore (``rulegate.readings.eval_score``); once the gate judges an explore
     without one, the default turns off and this field goes.
 
@@ -261,6 +309,11 @@ class AcceptanceSetup:
 
     ``checkpoint`` is an AgentX session's checkpoint (:mod:`.agentx_checkpoint`): the tests it judges carry it, with
     their parent's reference. ``None`` (an InferenceX session's) judges none.
+
+    ``golden`` reads the acceptance InferenceX records for a draft: with it, a candidate that turns a model-based draft
+    on over a parent without one is refused unless it forces that acceptance, since a synthetic benchmark's
+    repetition loops grade a measured one far above what real prompts reach. ``None`` (an AgentX session's, or one
+    that sends a prompt dataset) refuses none.
     """
 
     repo: ExperimentRepo
@@ -268,11 +321,11 @@ class AcceptanceSetup:
     active_image_digest: str | None
     workload_kind: WorkloadKind = WorkloadKind.INFERENCEX
     supported_kinds: Collection[str] | None = None
-    short_prompts: ShortPromptSetup | None = None
     long_context: LongContextSetup | ServedLongContext | None = None
     explore_accuracy: bool = True
     aiter_builds_missing: str | None = None
     checkpoint: CheckpointReferences | None = None
+    golden: GoldenLookup | None = None
 
 
 @dataclass(frozen=True)
@@ -300,28 +353,29 @@ class Acceptance:
         self._is_accepted = is_accepted
         self._live_profile = live_profile
         self._workload = setup.workload_kind
-        self._short_prompts = setup.short_prompts
         blobs = setup.planner.blobs
         self._patch_files = no_patch_files if blobs is None else blob_patch_files(blobs)
         self._long_context = setup.long_context
         self._explore_accuracy = setup.explore_accuracy
         self._aiter_builds_missing = setup.aiter_builds_missing
         self._checkpoint = setup.checkpoint
+        self._golden = setup.golden
         self._root: tuple[str, LaunchConfig] | None = None
 
     def with_required_accuracy(self, request: TestRequest) -> TestRequest:
         """The request an InferenceX campaign runs: ``baseline``, ``explore``, ``confirm``, ``integration`` and
         ``final`` tests always carry accuracy, except a plain explore when ``explore_accuracy`` is off, which never does.
+        A scriptable campaign's always do: its accuracy is the quality gate its round writes anyway.
 
-        The rule gate refuses to judge an InferenceX result that has no score, so acceptance sets the flag (the
-        accepted request records it) rather than refusing. AgentX campaigns and every other purpose are unchanged.
+        The rule gate refuses to judge an InferenceX result that has no score, so acceptance sets the flag (the accepted
+        request records it) rather than refusing. AgentX campaigns and every other purpose are unchanged.
         """
 
-        if self._workload is not WorkloadKind.INFERENCEX or request.purpose not in _ACCURACY_PURPOSES:
+        if self._workload is WorkloadKind.AGENTX or request.purpose not in _ACCURACY_PURPOSES:
             return request
-        plain_explore = request.purpose is Purpose.EXPLORE and not request.forces_consistency_check
+        plain_explore = request.purpose is Purpose.EXPLORE and not request.forces_long_context_check
         exempt = plain_explore and not self._explore_accuracy and request.kind is not TestKind.ACCURACY
-        wanted = not exempt
+        wanted = self._workload is WorkloadKind.SCRIPTABLE or not exempt
         return request if request.accuracy == wanted else replace(request, accuracy=wanted)
 
     async def prepare(self, request: TestRequest, *, replay: bool = False) -> Prepared:
@@ -336,6 +390,7 @@ class Acceptance:
         recipe = await self._read_parent(request)
         self._check_image(recipe)
         if not replay:  # a request an earlier toolbox accepted is not withdrawn by a later rule
+            await self._check_parent_is_head(request)
             _check_upstream_label(recipe, request)
         candidate = self._check_delta(recipe, request)
         digest = candidate.digest()
@@ -343,15 +398,17 @@ class Acceptance:
             self._check_profile_exists(request, digest)
         self._check_fake_gain(recipe, candidate)
         if not replay:
+            await self._check_golden_acceptance(recipe, candidate)
             _check_explore_changes_the_parent(recipe, candidate, request)
             _check_online_tuning(candidate)
             _check_weight_precision(*await self._root_launch(), candidate)
+            _check_launch_flags(candidate)
         planned = self._plan(recipe, request)
         if not replay:
             _check_aiter_sources(planned, self._aiter_builds_missing)
-        accepted = self._with_short_prompts(planned, recipe, candidate, request)
+            _check_ranks(planned)
         setup = await self._long_context_setup(planned)
-        accepted = self._with_long_context(accepted, recipe, candidate, request, setup)
+        accepted = self._with_long_context(planned, recipe, candidate, request, setup)
         return Prepared(await self._with_checkpoint(accepted, request), digest)
 
     async def _with_checkpoint(self, accepted: object, request: TestRequest) -> object:
@@ -362,22 +419,12 @@ class Acceptance:
         plan = await self._checkpoint.plan(request)
         return accepted if plan is None else replace(accepted, checkpoint=plan)
 
-    def _with_short_prompts(self, accepted: object, parent: Recipe, candidate: Recipe, request: TestRequest) -> object:
-        """``accepted`` with the consistency check this request runs, when it runs one and ``accepted`` can carry it: on the
-        test's own server after its rounds, and on no other."""
-        plan = decide(request, parent, candidate, self._short_prompts, self._patch_files)
-        return (
-            replace(accepted, short_prompts=plan)
-            if plan is not None and isinstance(accepted, AcceptedMeasurement)
-            else accepted
-        )
-
     async def _long_context_setup(self, planned: object) -> LongContextSetup | None:
         """The prompt set a test planned as ``planned`` would run the long-context check with: the named one, or the
         model's own at the context the planned launch serves (read, and staged, in a worker thread: staging builds the
         prompts with the model's tokenizer). An AgentX test gets none: its server is not held up for the check."""
         source = self._long_context
-        if self._workload is WorkloadKind.AGENTX:
+        if self._workload is not WorkloadKind.INFERENCEX:
             return None
         if not isinstance(source, ServedLongContext):
             return source
@@ -435,6 +482,30 @@ class Acceptance:
                 f"parent commit {request.parent_commit!r} is not in the experiment repository", "unknown_parent"
             ) from None
 
+    async def _check_parent_is_head(self, request: TestRequest) -> None:
+        """Refuse an explore of a specialist branch whose parent is not that branch's head, and name the head.
+
+        The rule gate lands a gain only while the branch is still at the commit it was measured against, so the test
+        and its confirm could only be recorded. Every other test measures a commit wherever it is and passes: a
+        confirm repeats the parent of its explore, which a sibling's commit may have left behind; a profile, a
+        reproduction, a health or an accuracy test lands nothing; the session's own tests name commits of any branch
+        under the integration branch, which takes commits from the integrator alone. A branch the repository has not
+        cut has no head to be off: whether it may submit is the queue policy's check.
+        """
+        if request.purpose is not Purpose.EXPLORE or request.branch == INTEGRATION_BRANCH:
+            return
+        try:
+            head = await self._repo.head(request.branch)
+        except KeyError:
+            return
+        if request.parent_commit != head:
+            raise RequestRejected(
+                f"parent commit {request.parent_commit} is not the head of branch {request.branch}, which is at "
+                f"{head}: a gain lands only while its branch is at the commit it was measured against, so this test "
+                f"could only be recorded; submit the change on {head}",
+                PARENT_NOT_HEAD_CODE,
+            )
+
     def _check_image(self, recipe: Recipe) -> None:
         """Refuse a recipe on another base image. Only the base image is compared, as the compile does
         (:func:`~hyperloom.measure.compile.check_base_image`): a ``runtime_snapshot`` names no image to compare, and the
@@ -457,15 +528,30 @@ class Acceptance:
     def _check_fake_gain(self, parent: Recipe, candidate: Recipe) -> None:
         """Refuse a candidate whose gain main refuses as fake: its launch is compared with its parent's.
 
-        InferenceX runs a synthetic benchmark, where a context-copy draft is refused (#1904); AgentX runs real
-        datasets, where a draft whose acceptance length the parent simulates stays pinned (#1885).
+        Either workload pins speculative decoding as main does (#1885): a draft whose acceptance length the parent
+        simulates stays as the parent sets it, and a draft the parent verifies keeps its measured acceptance.
+        InferenceX runs a synthetic benchmark, where a context-copy draft is refused as well (#1904).
         """
+        refusals = ((pinned_speculative_refusal, SPECULATIVE_DECODING_PINNED),)
         if self._workload is WorkloadKind.INFERENCEX:
-            reason, code = launch_context_copy_refusal(parent.launch, candidate.launch), CONTEXT_COPY_REFUSAL
-        else:
-            reason, code = pinned_speculative_refusal(parent.launch, candidate.launch), SPECULATIVE_DECODING_PINNED
+            refusals = ((launch_context_copy_refusal, CONTEXT_COPY_REFUSAL), *refusals)
+        for refusal, code in refusals:
+            reason = refusal(parent.launch, candidate.launch)
+            if reason:
+                raise RequestRejected(reason, code)
+
+    async def _check_golden_acceptance(self, parent: Recipe, candidate: Recipe) -> None:
+        """Refuse a candidate that turns a model-based draft on at an acceptance InferenceX does not record for it.
+
+        The lookup runs the staged InferenceX interpreter, so it runs off the event loop.
+        """
+        if self._golden is None:
+            return
+        reason = await asyncio.to_thread(
+            launch_golden_acceptance_refusal, parent.launch, candidate.launch, self._golden
+        )
         if reason:
-            raise RequestRejected(reason, code)
+            raise RequestRejected(reason, GOLDEN_ACCEPTANCE_REFUSAL)
 
     def _plan(self, recipe: Recipe, request: TestRequest) -> object:
         try:
@@ -478,5 +564,9 @@ class Acceptance:
             raise RequestRejected(str(error), "base_image_mismatch") from error
         except EvalContextError as error:
             raise RequestRejected(str(error), CONTEXT_BELOW_EVAL_CODE) from error
+        except ProfileUnsupported as error:
+            raise RequestRejected(str(error), "unsupported_kind") from error
+        except QualityReferenceMissing as error:
+            raise RequestRejected(str(error), QUALITY_REFERENCE_MISSING_CODE) from error
         except RecipeError as error:
             raise RequestRejected(f"the environment does not compile: {error}", DELTA_NOT_APPLICABLE_CODE) from error

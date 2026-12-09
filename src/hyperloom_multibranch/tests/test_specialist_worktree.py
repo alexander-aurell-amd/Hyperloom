@@ -26,6 +26,7 @@ from hyperloom_multibranch.contracts.sources import NativeTree, SourceRoot
 from hyperloom_multibranch.specialist import worktree as worktree_module
 from hyperloom_multibranch.specialist.worktree import SourceBase, Upstream, installed_upstream, source_unkept
 from hyperloom_multibranch.tests.agent_rig import ROOT
+from hyperloom_common.tests.fs_modes import setgid_dir, umasked
 
 VLLM = "https://github.com/vllm-project/vllm"
 CONFIG, SCHEDULER = b"max_num_seqs = 128\n", b"policy = 'fcfs'\n"
@@ -44,10 +45,18 @@ def installed(tmp_path):
 
 @pytest.fixture
 def base(tmp_path, installed, monkeypatch):
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source")
     base.build(["vllm"])
     return base
+
+
+@pytest.fixture
+def worktree(tmp_path, base):
+    """Session ``s1``'s worktree of the base, synced to head ``c0`` with no patches."""
+    worktree = base.worktree("s1", tmp_path / "s1")
+    worktree.sync("c0", [])
+    return worktree
 
 
 def test_the_base_holds_the_installed_sources_at_their_upstream_paths(base):
@@ -62,30 +71,18 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.lstat().st_mode)
 
 
-def _shared_session(tmp_path: Path) -> Path:
-    session = tmp_path / "session"
-    session.mkdir()
-    session.chmod(0o2775)
-    if not session.stat().st_mode & stat.S_ISGID:
-        pytest.skip("this filesystem does not keep the setgid bit for the test user")
-    return session
-
-
 @pytest.mark.parametrize("mask", [0o002, 0o022], ids=["umask-002", "umask-022"])
 def test_below_shared_storage_the_base_shares_only_objects_and_refs(tmp_path, installed, monkeypatch, mask):
     """Whatever the umask: the base ``2755`` and its git directory ``3775``, the config, ``info/exclude`` and the linked
     paths ``0644`` (read by the next account, written by none), ``info`` and ``hooks`` ``2755``; the objects, refs,
     reflogs and a worktree's admin directory the group's, and the worktree's git runs."""
-    session = _shared_session(tmp_path)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    session = setgid_dir(tmp_path / "session")
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(session / "source")
     common = base.path / ".git"
-    previous = os.umask(mask)
-    try:
+    with umasked(mask):
         base.build(["vllm"])
         worktree = base.worktree("s1", session / "s1")
-    finally:
-        os.umask(previous)
 
     assert (_mode(base.path), _mode(common)) == (0o2755, 0o3775)
     owner_s = ("config", "info", "hooks", "info/exclude", worktree_module.LINKED_PATHS)
@@ -103,8 +100,8 @@ def test_below_shared_storage_the_base_shares_only_objects_and_refs(tmp_path, in
 
 
 def test_git_on_a_shared_base_whose_config_the_group_can_write_runs_nothing(tmp_path, installed, monkeypatch):
-    session = _shared_session(tmp_path)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    session = setgid_dir(tmp_path / "session")
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(session / "source")
     base.build(["vllm"])
     (base.path / ".git" / "config").chmod(0o664)
@@ -122,8 +119,8 @@ def _refusing_git(*argv: object, **kwargs: object) -> NoReturn:
 def test_below_shared_storage_a_base_not_laid_out_shared_starts_no_git(tmp_path, installed, monkeypatch, swap):
     """What another account of the group could put at the base's path below shared storage: a repository whose objects
     are not the group's, or a tree whose ``.git`` names one elsewhere. Neither is the session's base, and no git runs."""
-    session = _shared_session(tmp_path)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    session = setgid_dir(tmp_path / "session")
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(session / "source")
     base.build(["vllm"])
     base.worktree("s0", session / "s0")
@@ -149,22 +146,17 @@ def test_below_shared_storage_a_base_not_laid_out_shared_starts_no_git(tmp_path,
 def test_off_shared_storage_nothing_in_the_base_is_the_group_s_to_write(tmp_path, installed, monkeypatch):
     """Off shared storage the umask decides, but git's directory is never the group's: under ``002`` the config,
     ``info`` and its ``exclude`` keep group write off."""
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source")
-    previous = os.umask(0o002)
-    try:
+    with umasked(0o002):
         base.build(["vllm"])
-    finally:
-        os.umask(previous)
 
     common = base.path / ".git"
     assert {_mode(common / name) for name in ("config", "info/exclude", worktree_module.LINKED_PATHS)} == {0o644}
     assert not _mode(common) & 0o022 and not _mode(common / "info") & 0o022
 
 
-def test_a_change_in_a_worktree_is_a_patch_the_toolbox_applies_to_the_installed_package(tmp_path, base, installed):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_change_in_a_worktree_is_a_patch_the_toolbox_applies_to_the_installed_package(tmp_path, installed, worktree):
     (worktree.path / "vllm" / "config.py").write_bytes(b"max_num_seqs = 256\n")
     (worktree.path / "vllm" / "lpm.py").write_bytes(b"policy = 'lpm'\n")
 
@@ -177,9 +169,7 @@ def test_a_change_in_a_worktree_is_a_patch_the_toolbox_applies_to_the_installed_
     assert sorted(entry.path for entry in root.entries) == ["config.py", "lpm.py"]
 
 
-def test_a_diff_from_a_commit_holds_what_was_committed_since_without_touching_the_worktree_s_index(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_diff_from_a_commit_holds_what_was_committed_since_without_touching_the_worktree_s_index(worktree):
     root = worktree.commit()
     (worktree.path / "vllm" / "config.py").write_bytes(b"max_num_seqs = 256\n")
     subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qam", "keep"], cwd=worktree.path)
@@ -196,9 +186,7 @@ def test_a_diff_from_a_commit_holds_what_was_committed_since_without_touching_th
     assert subprocess.run(status, cwd=worktree.path, capture_output=True).stdout == before
 
 
-def test_a_sync_drops_the_edits_and_lays_the_head_patches_over_the_installed_sources(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_sync_drops_the_edits_and_lays_the_head_patches_over_the_installed_sources(worktree):
     (worktree.path / "vllm" / "config.py").write_bytes(b"max_num_seqs = 256\n")
     landed = worktree.diff("vllm").encode()
     (worktree.path / "vllm" / "scheduler.py").write_bytes(b"policy = 'unfinished'\n")
@@ -211,9 +199,7 @@ def test_a_sync_drops_the_edits_and_lays_the_head_patches_over_the_installed_sou
     assert worktree.diff("vllm") == ""
 
 
-def test_a_sync_to_the_same_head_only_drops_the_edits(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_sync_to_the_same_head_only_drops_the_edits(worktree):
     (worktree.path / "vllm" / "config.py").write_bytes(b"max_num_seqs = 512\n")
 
     worktree.sync("c0", [])
@@ -235,7 +221,7 @@ def test_a_diff_from_a_commit_holds_new_files_under_a_nested_package_and_leaves_
     (package / "srt").mkdir(parents=True)
     (package / "srt" / "a.py").write_bytes(b"x = 1\n")
     installed = PackageBase("sglang", package, None, None)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source")
     base.build(["sglang"])
     worktree = base.worktree("s1", tmp_path / "s1")
@@ -275,7 +261,7 @@ def _native_base(tmp_path, monkeypatch):
         (checkout / AOT / path).write_bytes(text)
     tree = NativeTree(SourceRoot(AOT, checkout / AOT), SGLANG, "2" * 40)
     installed = PackageBase("sgl_kernel", package, None, None)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source", native={"sgl_kernel": tree})
     base.build(["sgl_kernel"])
     return base
@@ -318,7 +304,7 @@ def test_a_native_tree_inside_the_framework_s_tree_is_the_native_component_s_alo
         "sgl_kernel": PackageBase("sgl_kernel", kernel, None, None),
     }
     tree = NativeTree(SourceRoot(AOT, sglang / "kernels" / "aot"), SGLANG, "2" * 40)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda layout: installed[layout.import_name])
+    monkeypatch.setattr(worktree_module, "locate_source", lambda layout: installed[layout.import_name])
     base = SourceBase(tmp_path / "source", native={"sgl_kernel": tree})
     base.build(["sglang", "sgl_kernel"])
     worktree = base.worktree("s1", tmp_path / "s1")
@@ -338,7 +324,7 @@ def test_a_worktree_links_the_installed_package_s_compiled_extensions_without_tr
     (installed.path / "_C.abi3.so").write_bytes(b"\x7fELF ext")
     (installed.path / "attn").mkdir()
     (installed.path / "attn" / "_fa_C.cpython-312-x86_64-linux-gnu.so").write_bytes(b"\x7fELF fa")
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source")
     base.build(["vllm"])
     worktree = base.worktree("s1", tmp_path / "s1")
@@ -395,7 +381,7 @@ def hostile_home(tmp_path, monkeypatch):
 def test_the_operator_s_git_config_changes_nothing_a_worktree_builds_or_patches(
     tmp_path, installed, monkeypatch, hostile_home
 ):
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source")
     base.build(["vllm"])
     worktree = base.worktree("s1", tmp_path / "s1")
@@ -419,7 +405,7 @@ def test_a_framework_the_host_does_not_have_installed_has_no_source_change_kept(
     def absent(_layout):
         raise UnsupportedComponentError("package vllm is not installed in this image")
 
-    monkeypatch.setattr(worktree_module, "locate_installed_package", absent)
+    monkeypatch.setattr(worktree_module, "locate_source", absent)
 
     assert "package vllm is not installed in this image" in source_unkept("vllm", replace(ROOT, components=()))
 
@@ -537,7 +523,7 @@ def test_a_wheel_neither_the_image_nor_its_repository_resolves_names_no_upstream
         raise worktree_module.urllib.error.URLError("no route to host")
 
     monkeypatch.setattr(worktree_module.urllib.request, "urlopen", unreachable)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: wheel)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: wheel)
 
     assert installed_upstream(wheel) is None
     assert "names no upstream commit a checkout holds" in source_unkept("vllm", replace(ROOT, components=()))
@@ -547,7 +533,7 @@ def test_the_base_and_each_worktree_are_the_group_s_to_write_whatever_the_umask(
     with open("/proc/self/status", encoding="ascii") as status:
         umask = next(int(line.split()[1], 8) for line in status if line.startswith("Umask:"))
     assert umask & 0o020, "the test needs a umask that keeps group write off what a plain create makes"
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     tmp_path.chmod(0o2775)  # the session directory: storage set up to be shared
     branches = tmp_path / "MB-branches"
     branches.mkdir()
@@ -617,9 +603,7 @@ def _as_another_accounts(*trees: Path) -> None:
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="a repository of another owner needs root to chown")
-def test_a_worktree_another_account_wrote_is_synced_and_diffed_with_no_program_of_it_run(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_worktree_another_account_wrote_is_synced_and_diffed_with_no_program_of_it_run(tmp_path, base, worktree):
     ran = tmp_path / "ran"
     _plant_programs(base.path / ".git", worktree.path, ran)
     # Another account wrote the worktree, its gitfile included; the source base, its admin directories among it, is
@@ -637,9 +621,7 @@ def test_a_worktree_another_account_wrote_is_synced_and_diffed_with_no_program_o
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="a repository of another owner needs root to chown")
-def test_a_worktree_whose_admin_directory_another_account_made_runs_no_git_at_all(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_worktree_whose_admin_directory_another_account_made_runs_no_git_at_all(tmp_path, base, worktree):
     ran = tmp_path / "ran"
     _plant_programs(base.path / ".git", worktree.path, ran)
     _as_another_accounts(base.path / ".git" / "worktrees" / "s1")
@@ -652,9 +634,7 @@ def test_a_worktree_whose_admin_directory_another_account_made_runs_no_git_at_al
     assert ran.exists(), "plain git runs what the repository's config names, so the plant is live"
 
 
-def test_no_program_a_sandbox_writes_into_the_worktree_s_repository_runs_as_the_app(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_no_program_a_sandbox_writes_into_the_worktree_s_repository_runs_as_the_app(tmp_path, base, worktree):
     root = worktree.commit()
     ran = tmp_path / "ran"
     _plant_programs(base.path / ".git", worktree.path, ran)
@@ -672,9 +652,9 @@ def test_no_program_a_sandbox_writes_into_the_worktree_s_repository_runs_as_the_
     assert (worktree.path / "vllm" / "config.py").read_bytes() == b"max_num_seqs = 256\n"
 
 
-def test_a_repository_made_a_partial_clone_by_its_config_fetches_nothing_behind_the_app_s_command(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_repository_made_a_partial_clone_by_its_config_fetches_nothing_behind_the_app_s_command(
+    tmp_path, base, worktree
+):
     ran = tmp_path / "ran"
     transport = tmp_path / "transport"
     transport.write_text(f"#!/bin/sh\necho ran >> {ran}\nexit 1\n")
@@ -723,7 +703,7 @@ def test_a_worktree_another_account_of_the_group_made_is_synced_and_diffed_with_
     tmp_path, installed, monkeypatch
 ):
     tmp_path.chmod(0o2775)  # the session directory: storage set up to be shared, so the base is the group's
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     base = SourceBase(tmp_path / "source")
     base.build(["vllm"])
     worktree = base.worktree("s1", tmp_path / "s1")
@@ -753,9 +733,7 @@ def _plain_git(cwd: Path, *argv: str, stdin: str | None = None) -> str:
     return done.stdout
 
 
-def test_a_signed_head_the_worktree_was_synced_to_starts_no_signature_program(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_signed_head_the_worktree_was_synced_to_starts_no_signature_program(tmp_path, base, worktree):
     ran = tmp_path / "ran"
     synced = _plain_git(worktree.path, "rev-parse", "refs/worktree/hyperloom/synced").strip()
     content = _plain_git(worktree.path, "rev-parse", f"{synced}^{{tree}}").strip()
@@ -774,9 +752,7 @@ def test_a_signed_head_the_worktree_was_synced_to_starts_no_signature_program(tm
     assert ran.exists(), "plain git runs the signature program, so the plant is live"
 
 
-def test_a_submodule_the_installed_branch_holds_is_not_recursed_into_by_a_sync(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_submodule_the_installed_branch_holds_is_not_recursed_into_by_a_sync(tmp_path, base, worktree):
     ran = tmp_path / "ran"
     source = tmp_path / "subsource"
     _plain_git(tmp_path, "init", "-q", str(source))
@@ -805,9 +781,7 @@ def test_a_submodule_the_installed_branch_holds_is_not_recursed_into_by_a_sync(t
     assert ran.exists(), "plain git recurses into the submodule and runs its smudge, so the plant is live"
 
 
-def test_a_repository_nested_in_the_worktree_runs_nothing_as_the_change_is_read(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_repository_nested_in_the_worktree_runs_nothing_as_the_change_is_read(tmp_path, worktree):
     root = worktree.commit()
     ran = tmp_path / "ran"
     # The agent commits a repository of its own inside the package, then gives it a filter and a local change.
@@ -854,9 +828,7 @@ def test_a_repository_nested_in_the_worktree_runs_nothing_as_the_change_is_read(
     assert ran.exists(), "plain git's add checks the nested repository with its own filter, so the plant is live"
 
 
-def test_a_command_that_needs_a_driver_program_fails_naming_what_the_app_did_not_run(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_command_that_needs_a_driver_program_fails_naming_what_the_app_did_not_run(tmp_path, base, worktree):
     ran = tmp_path / "ran"
     program = _recording_filter(tmp_path, ran)
     with (base.path / ".git" / "config").open("a") as config:
@@ -900,10 +872,8 @@ _PLANTED_WHERE = pytest.mark.parametrize(
 
 @_PLANTED_WHERE
 def test_a_gitfile_pointed_at_an_admin_directory_outside_the_source_base_runs_no_git(
-    tmp_path, base, in_worktree, refusal
+    tmp_path, in_worktree, refusal, worktree
 ):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
     ran = tmp_path / "ran"
     where = worktree.path if in_worktree else tmp_path / "agent-home"
     where.mkdir(exist_ok=True)
@@ -1003,12 +973,10 @@ def test_a_filter_driver_git_cannot_be_told_to_blank_refuses_the_command(tmp_pat
 
 
 def test_a_symlink_the_agent_flips_on_the_way_to_the_admin_directory_after_the_check_reaches_no_git(
-    tmp_path, base, monkeypatch
+    tmp_path, base, monkeypatch, worktree
 ):
     """The agent names the admin directory through a symlink in the worktree, at the real one while it is checked and
     at a repository of its own, laid out in the worktree, when git runs: git is given the path the check resolved."""
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
     ran = tmp_path / "ran"
     wt = worktree.path
     own = wt / ".agent" / "src"
@@ -1065,9 +1033,7 @@ def test_a_gitfile_naming_another_worktree_s_admin_directory_runs_no_git(tmp_pat
     assert "+max_num_seqs = 256" in theirs.diff("vllm")
 
 
-def test_a_gitfile_naming_a_directory_of_the_source_base_that_is_no_worktree_s_runs_no_git(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_a_gitfile_naming_a_directory_of_the_source_base_that_is_no_worktree_s_runs_no_git(base, worktree):
     git = base.path / ".git"
     elsewhere = git / "elsewhere" / "s1"
     shutil.copytree(git / "worktrees" / "s1", elsewhere)
@@ -1103,9 +1069,7 @@ def test_a_worktree_whose_gitfile_names_a_planted_admin_directory_shows_none(
     assert refusal in caplog.text
 
 
-def test_an_untracked_repository_the_agent_nested_in_the_worktree_does_not_outlive_a_sync(tmp_path, base):
-    worktree = base.worktree("s1", tmp_path / "s1")
-    worktree.sync("c0", [])
+def test_an_untracked_repository_the_agent_nested_in_the_worktree_does_not_outlive_a_sync(tmp_path, worktree):
     nested = worktree.path / "vllm" / "scratch"
     _plain_git(tmp_path, "init", "-q", str(nested))
     (nested / "g.txt").write_text("a\n")
@@ -1133,3 +1097,42 @@ def test_a_directory_the_agent_made_a_symlink_makes_no_link_outside_the_worktree
         base.worktree("s1", tmp_path / "s1")
 
     assert list(outside.iterdir()) == []
+
+
+def _timing_out(step: str, times: int, monkeypatch) -> list[list[str]]:
+    """Make the first ``times`` runs of ``git <step>`` time out as a killed one does, leaving the index locked."""
+    real, timed_out = subprocess.run, []
+
+    def run(argv, *args, **kwargs):
+        if step in argv and len(timed_out) < times:
+            timed_out.append(list(argv))
+            (Path(kwargs["cwd"]) / ".git" / "index.lock").write_bytes(b"")
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return timed_out
+
+
+@pytest.mark.parametrize("step", ["add", "commit"])
+def test_a_whole_tree_step_of_the_build_that_times_out_is_run_again(tmp_path, installed, monkeypatch, caplog, step):
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
+    timed_out = _timing_out(step, worktree_module.WHOLE_TREE_ATTEMPTS - 1, monkeypatch)
+    base = SourceBase(tmp_path / "source")
+    with caplog.at_level(logging.WARNING, logger=worktree_module.__name__):
+        base.build(["vllm"])
+    assert len(timed_out) == worktree_module.WHOLE_TREE_ATTEMPTS - 1
+    assert "running it again" in caplog.text
+    assert not (base.path / ".git" / "index.lock").exists()
+    listed = subprocess.run(
+        ["git", "-C", str(base.path), "ls-tree", "-r", "--name-only", "installed"], capture_output=True, check=True
+    )
+    assert listed.stdout.decode().split() == ["vllm/config.py", "vllm/scheduler.py"]
+
+
+def test_a_whole_tree_step_that_times_out_every_time_fails_naming_the_step(tmp_path, installed, monkeypatch):
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
+    timed_out = _timing_out("add", worktree_module.WHOLE_TREE_ATTEMPTS + 1, monkeypatch)
+    with pytest.raises(worktree_module.WorktreeError, match=r"git add in .* did not finish in 300 s, 3 times"):
+        SourceBase(tmp_path / "source").build(["vllm"])
+    assert len(timed_out) == worktree_module.WHOLE_TREE_ATTEMPTS

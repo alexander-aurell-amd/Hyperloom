@@ -20,6 +20,14 @@ import pytest
 from hyperloom.common.benchmark_config import BenchmarkPoint
 from hyperloom.orchestrator.actions.executors.explore_prefilter import inferasim_anchors as ia
 from hyperloom.orchestrator.actions.executors.explore_prefilter import inferasim_bridge as ib
+from hyperloom.orchestrator.tests._fixtures import MI325X_CARD, MI355X_CARD, publish_card
+
+
+@pytest.fixture(autouse=True)
+def _a_part_to_price(monkeypatch):
+    """A projection is priced for a named part; a test about the session GPU unsets this one."""
+    monkeypatch.setenv(ib.ENV_GPU_ARCH, "mi355x")
+    monkeypatch.delenv(ib.ENV_HBM_GB, raising=False)
 
 
 def _point_spec(bench: dict, **kwargs) -> ib.ServingSpec:
@@ -398,7 +406,7 @@ def test_benchmark_mode_calibrates_against_the_anchor(tmp_path, monkeypatch):
 # ── reading a materialized config on its own ─────────────────────────────────
 
 
-def test_ambient_env_is_ignored_when_asked(monkeypatch):
+def test_the_spec_reads_the_point_alone(monkeypatch):
     """Comparing two materialized configs must not let an exported CONC flatten them."""
     monkeypatch.setenv("CONC", "8")
     monkeypatch.setenv("TP", "1")
@@ -407,10 +415,8 @@ def test_ambient_env_is_ignored_when_asked(monkeypatch):
         "model": "/models/gpt-oss-120b",
         "envs": {"TP": 8, "CONC": 128, "EXTRA_VLLM_ARGS": "--kv-cache-dtype fp8"},
     }
-    ambient = _point_spec(bench)
-    alone = _point_spec(bench, ambient=False)
-    assert (ambient.tp, ambient.conc) == (1, 8)
-    assert (alone.tp, alone.conc, alone.kv_cache_dtype) == (8, 128, "fp8")
+    spec = _point_spec(bench)
+    assert (spec.tp, spec.conc, spec.kv_cache_dtype) == (8, 128, "fp8")
 
 
 # ── harvest on a miss, fail closed otherwise ─────────────────────────────────
@@ -436,7 +442,10 @@ def test_harvest_command_measures_the_candidates_regime(tmp_path, monkeypatch):
     spec = _spec(
         framework="mori-sglang",
         ep=8,
-        extra_server_args="--attention-backend aiter --tp-size 8 --max-running-requests 128",
+        extra_server_args=(
+            "--attention-backend aiter --tp-size 8 --attn-dp-size 8 "
+            "--attention-data-parallel-size=8 --max-running-requests 128"
+        ),
     )
     cmd = ia.harvest_command(spec, "/store/a.json")
     assert cmd is not None
@@ -450,6 +459,9 @@ def test_harvest_command_measures_the_candidates_regime(tmp_path, monkeypatch):
     server_args = next(c for c in cmd if c.startswith("--server-args="))
     assert "--attention-backend aiter" in server_args
     assert "--tp-size" not in server_args  # the harvest picks its own width
+    assert "dp-size" not in server_args
+    assert "attention-data-parallel-size" not in server_args
+    assert "--max-running-requests 128" in server_args
 
 
 @pytest.mark.parametrize(
@@ -724,28 +736,41 @@ def test_a_measured_anchor_from_another_image_conflicts(tmp_path):
 
 
 def test_gpu_arch_is_canonical(monkeypatch):
-    monkeypatch.delenv(ib.ENV_GPU_ARCH, raising=False)
-    assert ib.gpu_arch() == "mi355x"
+    monkeypatch.delenv(ib.ENV_GPU_ARCH)
+    assert ib.gpu_arch() == ""
     assert ib.gpu_arch("AMD Instinct MI300X") == "mi300x"
-    assert ib.recipe_from_spec(_spec())["gpu_arch"] == "mi355x"
+    assert ib.recipe_from_spec(_spec())["gpu_arch"] == ""
+
+
+def test_a_projection_with_no_part_to_price_is_refused(monkeypatch):
+    monkeypatch.delenv(ib.ENV_GPU_ARCH)
+    with pytest.raises(ib.InferasimBridgeError, match=ib.ENV_GPU_ARCH):
+        ib._build_argv(_spec(), "w.yaml", mode=ib.MODE_SIMULATE, estimator_name=ib.ESTIMATOR_ANALYTICAL)
 
 
 def test_the_projection_is_priced_for_the_session_gpu(monkeypatch):
-    monkeypatch.delenv(ib.ENV_GPU_ARCH, raising=False)
-    monkeypatch.delenv(ib.ENV_HBM_GB, raising=False)
-    spec = _spec(gpu="MI300X")
-    assert ib.recipe_from_spec(spec)["gpu_arch"] == "mi300x"
+    monkeypatch.delenv(ib.ENV_GPU_ARCH)
+    publish_card(monkeypatch, MI325X_CARD)
+    spec = _spec(gpu="MI325X")
+    assert ib.recipe_from_spec(spec)["gpu_arch"] == "mi325x"
     argv = ib._build_argv(spec, "w.yaml", mode=ib.MODE_SIMULATE, estimator_name=ib.ESTIMATOR_ANALYTICAL)
-    assert argv[argv.index("--gpu-arch") + 1] == "mi300x"
-    assert argv[argv.index("--hbm-capacity-gb") + 1] == "192.0"
+    assert argv[argv.index("--gpu-arch") + 1] == "mi325x"
+    assert argv[argv.index("--hbm-capacity-gb") + 1] == "256.0"
 
 
-def test_hbm_comes_from_the_shared_hardware_table(monkeypatch):
-    from hyperloom.inference_optimizer.roofline_ceiling import HW_SPECS
+@pytest.mark.parametrize(("card", "hbm_gb"), [(MI355X_CARD, "288.0"), (None, None)])
+def test_hbm_is_the_session_cards_memory(monkeypatch, card, hbm_gb):
+    if card is not None:
+        publish_card(monkeypatch, card)
+    argv = ib._build_argv(_spec(), "w.yaml", mode=ib.MODE_SIMULATE, estimator_name=ib.ESTIMATOR_ANALYTICAL)
+    assert (argv[argv.index("--hbm-capacity-gb") + 1] if "--hbm-capacity-gb" in argv else None) == hbm_gb
 
-    monkeypatch.delenv(ib.ENV_HBM_GB, raising=False)
-    argv = ib._build_argv(_spec(gpu="MI308X"), "w.yaml", mode=ib.MODE_SIMULATE, estimator_name=ib.ESTIMATOR_ANALYTICAL)
-    assert argv[argv.index("--hbm-capacity-gb") + 1] == str(HW_SPECS["mi308x"]["hbm_gb"])
+
+def test_an_operator_hbm_capacity_outranks_the_card(monkeypatch):
+    publish_card(monkeypatch, MI355X_CARD)
+    monkeypatch.setenv(ib.ENV_HBM_GB, "192")
+    argv = ib._build_argv(_spec(), "w.yaml", mode=ib.MODE_SIMULATE, estimator_name=ib.ESTIMATOR_ANALYTICAL)
+    assert argv[argv.index("--hbm-capacity-gb") + 1] == "192"
 
 
 def test_the_arch_override_only_names_an_unknown_session_gpu(monkeypatch):
@@ -775,7 +800,7 @@ def test_launches_that_differ_in_an_env_lever_keep_separate_anchors(anchor_store
             "model": "/models/gpt-oss-120b",
             "envs": {"TP": "8", "CONC": "64", "SGLANG_USE_AITER": aiter, "RESULT_DIR": "/out"},
         }
-        return _point_spec(bench, ambient=False)
+        return _point_spec(bench)
 
     on, off = spec("1"), spec("0")
     assert on.launch and on.launch != off.launch

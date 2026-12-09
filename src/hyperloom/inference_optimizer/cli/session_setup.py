@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Session setup shared by fresh and resumed launches: framework, operator paths, partition shape, lock and budget."""
+"""Session setup shared by fresh and resumed launches: card, framework, operator paths, partition shape, lock, budget."""
 
 from __future__ import annotations
 
@@ -14,22 +14,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hyperloom_common import gpu_card
+from hyperloom_common.amd_smi import AmdSmiError
+from hyperloom_common.gpu_card import GpuCard
 from hyperloom.common.gpu_partition import PartitionModel
 from hyperloom.common.perf_metric import agentx_enabled as _agentx_enabled
+from hyperloom_common.visible_devices import effective_devices
 
 from .. import framework_registry
-from ..gpu_types import require_board_framework
 from ..session.lock import SessionAlreadyRunning, SessionLock
-from .launch_shape import _refuse_multinode_partition_shape
 from .parser import DEFAULT_MAX_HOURS
 
 if TYPE_CHECKING:
     from hyperloom.orchestrator.state.shared_state import SharedState
-
-
-def _normalise_framework_name(value: str | None) -> str:
-    """Normalize a framework string for equality checks."""
-    return str(value or "").strip().lower().replace("_", "-")
 
 
 _XDIT_MODEL_NAME_ATTR = "xdit_model_name"
@@ -37,7 +34,13 @@ _XDIT_MODEL_NAME_ENV = "XDIT_MODEL_NAME"
 
 
 def _apply_operator_supplied_paths(args: Any, framework: str) -> None:
-    """Publish ``--framework-path`` / ``--benchmark-scripts-dir`` as env."""
+    """Publish ``--framework-path`` / ``--benchmark-scripts-dir`` / ``--xdit-model-name`` as env; a flag beats an
+    exported value. The framework tree, however it was named, is published under every name a resolver reads."""
+    from hyperloom.inference_optimizer.framework_paths import (
+        point_session_framework_root,
+        resolve_session_framework_root,
+    )
+
     fatal: list[str] = []
     for flag, value, env_name in (
         ("--framework-path", getattr(args, "framework_path", None), "FRAMEWORK_REPO_PATH"),
@@ -49,24 +52,29 @@ def _apply_operator_supplied_paths(args: Any, framework: str) -> None:
     ):
         raw = str(value or "").strip()
         # An exported-but-empty var is not a choice, it is an unset one; treating it as set would let a stray `export
-        # FRAMEWORK_REPO_PATH=` silently swallow the flag.
+        # FRAMEWORK_REPO_PATH=` satisfy the custom requirement below.
         already = os.environ.get(env_name, "").strip()
         if raw:
             path = Path(raw).expanduser()
             if not path.is_dir():
                 fatal.append(f"{flag}={raw!r} is not a directory")
                 continue
-            if not already:
+            if env_name == "FRAMEWORK_REPO_PATH":
+                # The resolvers rank <FW>_REPO_PATH / <FW>_DIR first, so a stale export of either would win.
+                point_session_framework_root(str(path.resolve()), framework)
+            else:
                 os.environ[env_name] = str(path.resolve())
         elif framework == "custom" and not already:
             fatal.append(f"{flag} is required for --framework custom (or export {env_name})")
+    if root := resolve_session_framework_root():
+        point_session_framework_root(root.rstrip("/"), framework)
 
     if framework == "xdit":
         xdit_name = str(getattr(args, _XDIT_MODEL_NAME_ATTR, None) or "").strip()
         already_xdit = os.environ.get(_XDIT_MODEL_NAME_ENV, "").strip()
-        if xdit_name and not already_xdit:
+        if xdit_name:
             os.environ[_XDIT_MODEL_NAME_ENV] = xdit_name
-        elif not xdit_name and not already_xdit:
+        elif not already_xdit:
             fatal.append(
                 "--xdit-model-name is required for xDiT runs. "
                 "Pass the HuggingFace repo ID, e.g. 'black-forest-labs/FLUX.2-dev'."
@@ -79,12 +87,15 @@ def _apply_operator_supplied_paths(args: Any, framework: str) -> None:
 
 
 def _restore_operator_supplied_paths_from_state(args: Any, state: SharedState) -> None:
-    """Re-export the session paths persisted on ``state`` when this resume omitted them."""
+    """Re-export the session paths persisted on ``state`` when this resume omitted them.
+
+    The recorded framework root also beats an exported one: the shell a session resumes from may hold another tree.
+    """
     from hyperloom.inference_optimizer.framework_paths import point_session_framework_root
 
     cli_repo = str(getattr(args, "framework_path", None) or "").strip()
     cli_scripts = str(getattr(args, "benchmark_scripts_dir", None) or "").strip()
-    if not cli_repo and not os.environ.get("FRAMEWORK_REPO_PATH", "").strip():
+    if not cli_repo:
         archived = str(getattr(state, "framework_repo_path", "") or "").strip()
         if archived:
             point_session_framework_root(archived, state.framework)
@@ -101,12 +112,64 @@ def _restore_operator_supplied_paths_from_state(args: Any, state: SharedState) -
             os.environ[_XDIT_MODEL_NAME_ENV] = archived
 
 
+def read_session_card() -> GpuCard | None:
+    """The card this session runs on: the first one, with a WARN when its cards are not one kind."""
+    try:
+        cards = _visible_cards(gpu_card.read_cards())
+    except AmdSmiError as exc:
+        print(f"GPU card        : none read ({exc})")
+        return None
+    if not cards:
+        print("GPU card        : none (the device masks leave this process no GPU)")
+        return None
+    try:
+        card = gpu_card.one_kind(cards)
+    except ValueError as exc:
+        card = cards[0]
+        print(f"WARN: {exc}; the session takes the first", file=sys.stderr)
+    print(f"GPU card        : {card.describe()}")
+    return card
+
+
+def _visible_cards(cards: list[GpuCard]) -> list[GpuCard]:
+    """The cards the device masks leave this process (:func:`effective_devices`), named by ROCm number or UUID. Exits 2
+    on a mask naming a card the machine does not have."""
+    devices = effective_devices(os.environ)
+    if devices is None:
+        return cards
+    uuids = gpu_card.rocr_uuids() if any(not token.isdigit() for token in devices) else []
+    try:
+        return [cards[int(t)] if t.isdigit() else cards[uuids.index(t.lower())] for t in devices]
+    except (IndexError, ValueError):
+        mask = ",".join(devices)
+        print(f"ERROR: the visible-device mask {mask!r} names a GPU this machine does not have", file=sys.stderr)
+        sys.exit(2)
+
+
+def _session_label(given: str, card: GpuCard | None) -> str:
+    """The name the session files its results under: the card's model designation, else the one given, else the card's
+    arch. The card's own name wins so that recipes and KB rows match the hardware; a given name it overrides, or one
+    the card has no name to check against, is said with a WARN."""
+    named = gpu_card.board_label(card.name) if card else ""
+    if named and given and given != named:
+        print(
+            f"WARN: the GPU type is given as {given!r}, but the card is {named!r} ({card.name}); using {named!r}",
+            file=sys.stderr,
+        )
+    elif card and given and not named:
+        print(
+            f"WARN: the card reports no model name ({card.describe()}), so the given GPU type {given!r} is not "
+            "checked against it",
+            file=sys.stderr,
+        )
+    return named or given or (card.gfx if card else "")
+
+
 def _require_custom_entrypoint(framework: str, gpu_type: str | None = None) -> None:
-    """Fail at launch when the framework is not validated on the board, or a custom one has no entrypoint."""
-    require_board_framework(gpu_type or "", framework)
+    """Fail at launch when a custom framework has no entrypoint."""
     if str(framework or "").strip().lower() != "custom":
         return
-    from hyperloom.orchestrator.actions.executors._workload_envs import (
+    from hyperloom.orchestrator.actions.executors.workload._framework_runtime import (
         apply_scriptable_runtime_defaults,
     )
     from hyperloom.orchestrator.actions.executors.explore_prefilter.declared_levers import (
@@ -135,8 +198,11 @@ def _require_custom_entrypoint(framework: str, gpu_type: str | None = None) -> N
 
 
 def _persist_operator_supplied_paths(state: SharedState) -> None:
-    """Mirror the live custom-workload env back onto ``state`` for the next resume."""
-    state.framework_repo_path = os.environ.get("FRAMEWORK_REPO_PATH", "").strip()
+    """Mirror the live custom-workload env back onto ``state`` for the next resume: the framework tree as the
+    resolver names it, so the recorded root is the one this session patches."""
+    from hyperloom.inference_optimizer.framework_paths import resolve_session_framework_root
+
+    state.framework_repo_path = resolve_session_framework_root()
     state.bypass_scripts_dir = os.environ.get("HYPERLOOM_BYPASS_SCRIPTS_DIR", "").strip()
     state.xdit_model_name = os.environ.get(_XDIT_MODEL_NAME_ENV, "").strip()
 
@@ -151,42 +217,6 @@ def _registered_framework_or_exit(requested: str, *, hint: str) -> str:
         )
         sys.exit(2)
     return framework
-
-
-def _enforce_expected_framework(framework: str) -> None:
-    """Fail fast when a launcher-pinned expected framework is violated."""
-    actual = _normalise_framework_name(framework)
-    wanted = _normalise_framework_name(
-        os.environ.get("INFERENCE_OPTIMIZER_EXPECTED_FRAMEWORK", "") or os.environ.get("EXPECTED_FRAMEWORK", "")
-    )
-    if not wanted:
-        return
-    if wanted != actual:
-        print(
-            "ERROR: framework mismatch: "
-            f"EXPECTED_FRAMEWORK={wanted!r} but resolved framework={actual!r}. "
-            "Refusing to launch because this would run a different backend "
-            "than the operator requested.",
-            file=sys.stderr,
-        )
-        raise SystemExit(2)
-
-
-def _apply_atom_auto_tighten(args: argparse.Namespace) -> None:
-    """Validate atom-specific CLI knobs: the ``--nodes>=2`` fail-fast guard (IR-8)."""
-    if int(getattr(args, "nodes", 1) or 1) >= 2:
-        print(
-            "ERROR: --framework atom does not support multi-node "
-            "(--nodes >= 2). atom multi-node TP wiring is deferred; "
-            "drop to --nodes 1 or pick --framework sglang/vllm.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    print(
-        "  framework=atom: no auto-disable applied (framework-agent + "
-        "profile / roofline / TraceLens all wired for atom); "
-        "--nodes>=2 guard active — see SKILL.md IR-8"
-    )
 
 
 # Exit code for "another optimizer already owns this session".
@@ -253,14 +283,12 @@ def _export_partition_shape(
     request: PartitionRequest,
     *,
     framework: str | None = None,
-    gpu_type: str | None = None,
-    nodes: int = 1,
     model: PartitionModel = PartitionModel(),
 ) -> dict[str, Any]:
     """Validate the session's compute-partition shape and publish it."""
     declared_mode, streams_per_partition = request.declared_mode, request.streams_per_partition
     from hyperloom.common.gpu_partition import PartitionError, parse_mode
-    from hyperloom.orchestrator.actions.executors._partition_shape import (
+    from hyperloom.orchestrator.actions.executors.gpu._partition_shape import (
         DEFAULT_STREAMS_PER_PARTITION,
         PARTITION_COUNT_ENV,
         PARTITION_CU_ENV,
@@ -301,10 +329,6 @@ def _export_partition_shape(
         )
         sys.exit(2)
 
-    if nodes >= 2:
-        _refuse_multinode_partition_shape(nodes, mode)
-        return {}
-
     fanout, fanout_detail = _partition_fanout_supported(framework)
     if (mode or streams_named) and not fanout:
         print(f"WARN: {fanout_detail}.", file=sys.stderr)
@@ -312,7 +336,6 @@ def _export_partition_shape(
     verdict = validate_session_shape(
         declared_mode=mode,
         streams=streams,
-        gpu_type=gpu_type,
         model=model,
         # The footprint refusal is arithmetic about streams sharing a partition.
         fanout_expected=fanout or bool(mode) or streams_named,

@@ -21,6 +21,7 @@ from hyperloom_multibranch.contracts.blackboard.peers import IntentLayer
 from hyperloom_multibranch.contracts.blackboard.records import REPLAY_TARGET, BlackboardSnapshot, Probation, TestRecord
 from hyperloom_multibranch.contracts.blackboard.vocab import BranchDriver, CommitOrigin, LineageKind
 from hyperloom_multibranch.blackboard.families import Mechanism, family_of
+from hyperloom_common.env import EnvValueError
 from hyperloom_common.io import WriteOptions, atomic_write_text
 from hyperloom_common.tests.shared_accounts import other_accounts
 from hyperloom_multibranch.blackboard.local import files
@@ -44,6 +45,7 @@ from hyperloom_multibranch.blackboard.rsi.family_stats import direction_family
 from hyperloom_multibranch.blackboard.rsi.tests.trees import HOUR, LATE_BLOOMER, branch, tree
 from hyperloom_multibranch.blackboard.tests.factories import profile
 from hyperloom_multibranch.blackboard.tests.sessions import METRIC
+from hyperloom_common.tests.fs_modes import setgid_dir, umasked
 
 
 def test_the_tree_holds_each_branch_with_its_commits_tests_cost_and_times(snapshot: BlackboardSnapshot) -> None:
@@ -251,17 +253,6 @@ def test_each_branch_keeps_who_drove_it_and_a_tree_written_before_reads_as_all_s
     assert all(branch.driver is BranchDriver.SPECIALIST for branch in tree_from_document(document).branches)
 
 
-def test_a_baseline_read_from_the_prelude_childs_run_counts_as_one_sample_and_paces_by_it(
-    snapshot: BlackboardSnapshot,
-) -> None:
-    assert snapshot.baseline is not None
-    child_run = dataclasses.replace(snapshot.baseline, request_ids=(), source="prelude-child:r1", wall_seconds=5288.0)
-
-    searched = tree_from_snapshot(dataclasses.replace(snapshot, baselines=(child_run,)), METRIC)
-
-    assert (searched.noise.samples, searched.longest_root_test_seconds) == (1, 5288.0)
-
-
 @pytest.mark.parametrize(("merge_node", "environment"), [("node-1", SINGLE_HOST), ("node-2", "hosted")])
 def test_hosted_measurement_on_one_node_is_a_single_host(
     snapshot: BlackboardSnapshot, merge_node: str, environment: str
@@ -395,6 +386,9 @@ def test_a_write_only_session_reads_no_archive_and_still_archives_into_it(
 
     assert TreeArchive.read_from_env(env) is None and written is not None
     assert TreeArchive.read_from_env({**env, WRITE_ONLY_ENV: "0"}) is not None
+    assert TreeArchive.read_from_env({**env, WRITE_ONLY_ENV: "true"}) is None
+    with pytest.raises(EnvValueError, match=WRITE_ONLY_ENV):
+        TreeArchive.read_from_env({**env, WRITE_ONLY_ENV: "ture"})
     assert archive_session(snapshot, METRIC, written).status == ARCHIVED
     assert [item.session_id for item in written.load()] == ["sess-1"]
 
@@ -414,11 +408,8 @@ def test_an_archived_tree_is_readable_by_every_account_of_the_deployment_s_group
 
 @pytest.fixture(params=[0o022, 0o077], ids=["umask-022", "umask-077"])
 def any_umask(request: pytest.FixtureRequest) -> Iterator[None]:
-    previous = os.umask(request.param)
-    try:
+    with umasked(request.param):
         yield
-    finally:
-        os.umask(previous)
 
 
 @pytest.mark.usefixtures("any_umask")
@@ -427,10 +418,7 @@ def test_an_archived_tree_in_a_setgid_folder_others_can_write_is_still_the_group
 ) -> None:
     # a deployment's trees folder made 2777: not storage set up to be shared, yet every session of the group reads it
     archive = TreeArchive(tmp_path / "archive")
-    archive.root.mkdir(parents=True)
-    archive.root.chmod(0o2777)
-    if not archive.root.stat().st_mode & stat.S_ISGID:
-        pytest.skip("this filesystem does not keep the setgid bit for the test user")
+    setgid_dir(archive.root, 0o2777)
 
     archive.put(tree_from_snapshot(snapshot, METRIC))
     session_file = archive.root / "session.txt"

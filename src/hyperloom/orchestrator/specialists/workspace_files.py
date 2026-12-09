@@ -13,40 +13,16 @@ from typing import Any
 
 from hyperloom_common.fs_utils import append_text_nofollow
 from hyperloom_common.io import JsonFormat, WriteOptions, atomic_write_json
-from hyperloom.common.env_safety import BENCHMARK_SECRET_ENV_NAMES, redact_secret_values
+from hyperloom.common.env_safety import redact_secret_values
+from hyperloom_common.credential_names import CONTROL_PLANE_CREDENTIAL_ENV_NAMES
 from hyperloom_common.timeutil import now_iso
 
 from ..state.retest_view import scrub
 
 
-_SECRET_ENV_NAMES: tuple[str, ...] = tuple(
-    sorted(
-        {
-            *BENCHMARK_SECRET_ENV_NAMES,
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_CUSTOM_HEADERS",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAW_API_KEY",
-            "GITHUB_TOKEN",
-            "HF_TOKEN",
-            "HF_TOKEN_2",
-            "HYPERLOOM_GIT_TOKEN",
-            "HYPERLOOM_PR_CI_GH_TOKEN",
-            "LLM_API_KEY",
-            "LLM_GATEWAY_KEY",
-            "OPENAI_API_KEY",
-            "OPENAI_CUSTOM_HEADERS",
-            "SAFE_API_KEY",
-        }
-    )
-)
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?P<key>\b(?:"
-    + "|".join(re.escape(name) for name in _SECRET_ENV_NAMES)
+    + "|".join(re.escape(name) for name in sorted(CONTROL_PLANE_CREDENTIAL_ENV_NAMES))
     + r")\b)(?P<sep>\s*(?:=|:)\s*)(?P<quote>['\"]?)(?!\[REDACTED\])"
     + r"(?P<value>[^\s,'\"\]}]+)(?P=quote)",
     re.IGNORECASE,
@@ -156,7 +132,6 @@ def write_heartbeat(
     workspace: Path | None,
     *,
     turn: int,
-    max_turns: int,
     status: str,
 ) -> None:
     """Atomically write the workspace ``heartbeat.json``.
@@ -167,7 +142,6 @@ def write_heartbeat(
     Args:
         workspace (Path | None): The per-task workspace directory.
         turn (int): The current turn index.
-        max_turns (int): The configured turn budget.
         status (str): A short lifecycle status string.
     """
     path = heartbeat_path(workspace)
@@ -177,7 +151,6 @@ def write_heartbeat(
         "ts": now_iso(),
         "ts_unix": time.time(),
         "turn": turn,
-        "max_turns": max_turns,
         "status": status,
     }
     atomic_write_json(path, payload, fmt=JsonFormat(indent=None), options=WriteOptions())

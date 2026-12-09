@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from hyperloom_common.coerce import to_str_list
@@ -55,14 +56,14 @@ def parse_removal_specs(remove_args: Any) -> list[tuple[str, str | None]]:
         i = 0
         while i < len(spec_tokens):
             tok = spec_tokens[i]
-            if not tok.startswith("--"):
+            if not is_flag(tok):
                 i += 1
                 continue
             if "=" in tok:
                 flag, _, value = tok.partition("=")
                 parsed.append((flag, value))
                 i += 1
-            elif i + 1 < len(spec_tokens) and not spec_tokens[i + 1].startswith("--"):
+            elif i + 1 < len(spec_tokens) and is_flag_value(tok, spec_tokens[i + 1]):
                 parsed.append((tok, spec_tokens[i + 1]))
                 i += 2
             else:
@@ -72,7 +73,7 @@ def parse_removal_specs(remove_args: Any) -> list[tuple[str, str | None]]:
 
 
 def removal_option_names(remove_args: Any) -> list[str]:
-    """The bare long option names a removal spec names, in order, each one once.
+    """The bare option names a removal spec names, in order, each one once, spelled as the server spells them.
 
     Only for a consumer whose contract is option names, such as an AgentX point's ``launch_overrides.remove_args``:
     the value a spec is scoped to is dropped here, so this must not stand in for a removal composed against
@@ -86,18 +87,26 @@ def removal_option_names(remove_args: Any) -> list[str]:
 
 
 def _removed_token_count(tokens: list[str], index: int, removals: set[tuple[str, str | None]]) -> int:
-    """Count the tokens at *index* that *removals* deletes; 0 when the token survives."""
+    """Count the tokens at *index* that *removals* deletes; 0 when the token survives.
+
+    A flag removed by name goes with every value after it, as the launch composer groups them (``--cuda-graph-bs 1 2 4``);
+    one removed with a value goes only where that value follows it.
+    """
     tok = tokens[index]
-    if not tok.startswith("--"):
+    if not is_flag(tok):
         return 0
     flag, sep, value = tok.partition("=")
     drops_flag = (flag, None) in removals
     if sep and (drops_flag or (flag, value) in removals):
         return 1
-    if index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
-        if drops_flag or (flag, tokens[index + 1]) in removals:
-            return 2
-    return 1 if drops_flag else 0
+    if drops_flag:
+        end = index + 1
+        while end < len(tokens) and is_flag_value(flag, tokens[end]):
+            end += 1
+        return end - index
+    if index + 1 < len(tokens) and (flag, tokens[index + 1]) in removals:
+        return 2
+    return 0
 
 
 def remove_server_args(server_args: str | None, remove_args: Any) -> str:
@@ -282,9 +291,48 @@ def is_flag(token: str) -> bool:
     return token.startswith("-") and not token[1:2].isdigit() and token.strip("-") != ""
 
 
+def is_flag_value(flag: str, token: str) -> bool:
+    """Whether ``token``, following ``flag``, is its value rather than a flag of its own.
+
+    A boolean long flag must not take the short flag after it: llama.cpp's ``--jinja -md`` keeps ``-md`` and its path.
+    vLLM reads a dotted flag's next word as its value even when it begins with ``-``.
+    """
+    if token.startswith("--"):
+        return False
+    return "." in flag or not is_flag(token)
+
+
 def canonical_flag_name(flag: str) -> str:
     """``flag`` with no leading dashes, lowercase and underscores as dashes: one key per argparse destination."""
     return flag.lstrip("-").lower().replace("_", "-")
+
+
+# SGLang 1.0 rejects ``--disable-cuda-graph`` at argument parsing; the two flags below switch the graphs off.
+SGLANG_DISABLE_GRAPH_FLAGS = ("--disable-decode-cuda-graph", "--disable-prefill-cuda-graph")
+_SGLANG_LEGACY_DISABLE_GRAPH_FLAG = "--disable-cuda-graph"
+
+
+def sglang_graph_disabled(flags: Iterable[str]) -> bool:
+    """True when ``flags`` leave SGLang no cuda graph: the legacy flag, or both split flags."""
+    names = {canonical_flag_name(flag) for flag in flags}
+    if canonical_flag_name(_SGLANG_LEGACY_DISABLE_GRAPH_FLAG) in names:
+        return True
+    return {canonical_flag_name(flag) for flag in SGLANG_DISABLE_GRAPH_FLAGS} <= names
+
+
+# SGLang 1.0 rejects ``--enable-dp-attention`` at argument parsing; DP attention is ``--attn-dp-size <n>``.
+SGLANG_ATTENTION_DP_FLAGS = ("--attn-dp-size", "--attention-data-parallel-size")
+DP_ATTENTION_SWITCH = "--enable-dp-attention"
+_ATTENTION_DP_NAMES = frozenset(canonical_flag_name(flag) for flag in SGLANG_ATTENTION_DP_FLAGS)
+
+
+def attention_dp_size(occurrences: list[tuple[str, str]]) -> int | None:
+    """The attention data-parallel size ``occurrences`` set, as the last spelling gives it; ``None`` when they set none
+    or a value that is no count."""
+    value = last_alias_value(occurrences, _ATTENTION_DP_NAMES)
+    if value is None or not value.isdigit():
+        return None
+    return int(value)
 
 
 def flag_occurrences(server_args: str | None) -> list[tuple[str, str]]:
@@ -308,6 +356,47 @@ def argv_flag_occurrences(tokens: Sequence[str]) -> list[tuple[str, str]]:
             value = tokens[index + 1]
         occurrences.append((canonical_flag_name(name), value))
     return occurrences
+
+
+@dataclass(frozen=True)
+class OptionOccurrence:
+    """One place an argv names ``option``: the ``spelling`` it wrote and the ``values`` that follow it, in order."""
+
+    option: str
+    spelling: str
+    values: tuple[str, ...]
+
+    @property
+    def abbreviated(self) -> bool:
+        """Whether the spelling names the option by a prefix of its name rather than by the whole name."""
+        return canonical_flag_name(self.spelling) != canonical_flag_name(self.option)
+
+
+def option_occurrences(words: Sequence[str], options: Collection[str]) -> list[OptionOccurrence]:
+    """Each place ``words`` names one of the long ``options``, as an argparse parser that allows abbreviations reads it.
+
+    ``_`` and ``-`` are alike and ``--option=value`` is ``--option value``; a word that is no option's whole name names,
+    by prefix, every option it begins (argparse refuses one that begins several). An option's values are the words up
+    to the next ``--`` word.
+    """
+    canonical = {canonical_flag_name(option): option for option in options}
+    found: list[OptionOccurrence] = []
+    named: list[tuple[str, str, list[str]]] = []
+    for word in words:
+        if not word.startswith("--"):
+            for _, _, values in named:
+                values.append(word)
+            continue
+        found.extend(OptionOccurrence(option, spelling, tuple(values)) for option, spelling, values in named)
+        spelling, assigned, value = word.partition("=")
+        name = canonical_flag_name(spelling)
+        if name in canonical:
+            matched = [canonical[name]]
+        else:
+            matched = [option for spelled, option in canonical.items() if name and spelled.startswith(name)]
+        named = [(option, spelling, [value] if assigned else []) for option in matched]
+    found.extend(OptionOccurrence(option, spelling, tuple(values)) for option, spelling, values in named)
+    return found
 
 
 def last_alias_value(occurrences: list[tuple[str, str]], aliases: frozenset[str]) -> str | None:
@@ -369,16 +458,22 @@ def normalize_argv(argv: Sequence[str]) -> tuple[str, ...]:
 
 
 __all__ = [
+    "DP_ATTENTION_SWITCH",
+    "OptionOccurrence",
+    "SGLANG_ATTENTION_DP_FLAGS",
     "SPECULATIVE_CONFIG_FLAG",
     "SPECULATIVE_CONFIG_KEY_PREFIX",
     "argv_flag_occurrences",
+    "attention_dp_size",
     "canonical_flag_name",
     "compact_json_server_args",
     "flag_occurrences",
     "is_flag",
+    "is_flag_value",
     "json_object",
     "last_alias_value",
     "normalize_argv",
+    "option_occurrences",
     "parse_removal_specs",
     "removal_option_names",
     "remove_server_args",

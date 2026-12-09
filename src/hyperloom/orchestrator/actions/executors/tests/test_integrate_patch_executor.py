@@ -14,31 +14,34 @@ from typing import Any
 import pytest
 
 from hyperloom.orchestrator.tests._helpers import (
-    git_commit_all,
     init_git_repo,
     integrate_extra,
     patch_integrate_patch_roots,
 )
 
 from hyperloom.orchestrator.actions.executors import _setup_replay as sr_mod
-from hyperloom.orchestrator.actions.executors import _patch_sources as patch_sources
+from hyperloom.orchestrator.actions.executors.patching import _patch_sources as patch_sources
 from hyperloom.orchestrator.actions.executors._accuracy_gate import framework_run_eval_envs
-from hyperloom.orchestrator.actions.executors._integrate_results import _PatchBench
-from hyperloom.orchestrator.actions.executors._patch_git import _git_apply, _git_apply_reverse
-from hyperloom.orchestrator.actions.executors._patch_sources import _resolve_framework_root, _resolve_patch_paths
-from hyperloom.orchestrator.actions.executors._integrate_enablement_gate import _is_git_tree
-from hyperloom.orchestrator.actions.executors._nogit_patch import _apply_patch_no_git
-from hyperloom.orchestrator.actions.executors._integrate_vocabulary import RESULT_BENCHED
+from hyperloom.orchestrator.actions.executors.integrate._integrate_results import _PatchBench
+from hyperloom.orchestrator.actions.executors.patching._patch_git import _git_apply, _git_apply_reverse
+from hyperloom.orchestrator.actions.executors.patching._patch_sources import (
+    _resolve_framework_root,
+    _resolve_patch_paths,
+)
+from hyperloom.orchestrator.actions.executors.integrate._integrate_enablement_gate import _is_git_tree
+from hyperloom.orchestrator.actions.executors.patching._nogit_patch import _apply_patch_no_git
+from hyperloom.orchestrator.actions.executors.integrate._integrate_vocabulary import RESULT_BENCHED
 from hyperloom.orchestrator.actions.executors.integrate_patch import IntegratePatchExecutor
 from hyperloom.common.bringup import LadderStage
 from hyperloom.orchestrator.loop.sub_agent_runner import RunnerContext
 from hyperloom.orchestrator.rehearsal import boot_log_for
 from hyperloom.orchestrator.state.shared_state import EnablementRound
 from hyperloom.orchestrator.state.task_registry import Task
-from hyperloom.orchestrator.actions.executors import _integrate_bench as integrate_bench
-from hyperloom.orchestrator.actions.executors import _integrate_resolve as integrate_resolve
-from hyperloom.orchestrator.actions.executors import _integrate_apply as integrate_apply
-from hyperloom.orchestrator.actions.executors import _integrate_results as integrate_results
+from hyperloom.orchestrator.tests._fixtures import MI355X_CARD, publish_card
+from hyperloom.orchestrator.actions.executors.integrate import _integrate_bench as integrate_bench
+from hyperloom.orchestrator.actions.executors.integrate import _integrate_resolve as integrate_resolve
+from hyperloom.orchestrator.actions.executors.integrate import _integrate_apply as integrate_apply
+from hyperloom.orchestrator.actions.executors.integrate import _integrate_results as integrate_results
 
 
 _VALID_PATCH = """\
@@ -126,19 +129,14 @@ def _integrate_patch_test_framework_roots(monkeypatch, tmp_path):
 def _stub_external_integrate_operations(monkeypatch):
     from types import SimpleNamespace
 
-    from hyperloom.agents.framework.sources import github
-    from hyperloom.orchestrator.actions.executors import _multi_node_env, _ray_serving
     from hyperloom.orchestrator.enablement.recipe import keep_probe
     from hyperloom.orchestrator.enablement.runtime import adapters
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("external integration operations must be stubbed by the test")
 
-    monkeypatch.setattr(_multi_node_env, "is_multi_node", lambda: False)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     monkeypatch.setattr(integrate_bench, "run_grid", forbidden)
     monkeypatch.setattr(integrate_resolve, "materialize_candidate_patches", forbidden)
-    monkeypatch.setattr(github, "pr_patches", forbidden)
     monkeypatch.setattr(
         adapters,
         "get_adapter",
@@ -326,7 +324,7 @@ def _root_resolution_repos(tmp_path: Path, monkeypatch):
     init_git_repo(session)
 
     monkeypatch.setattr(
-        "hyperloom.orchestrator.actions.executors._patch_sources.resolve_kernel_search_roots",
+        "hyperloom.orchestrator.actions.executors.patching._patch_sources.resolve_kernel_search_roots",
         lambda: [str(unrelated), str(session)],
     )
     monkeypatch.setenv("FRAMEWORK_REPO_PATH", str(session))
@@ -390,7 +388,7 @@ def test_session_framework_root_is_named_not_guessed(tmp_path: Path, monkeypatch
     scriptable = _scriptable_frameworks()
     assert scriptable, "no scriptable framework registered to exercise the prefixed path"
     prefix = scriptable[0].upper()
-    monkeypatch.delenv("FRAMEWORK", raising=False)
+    monkeypatch.setenv("FRAMEWORK", scriptable[0])
 
     session = tmp_path / "session-checkout"
     session.mkdir()
@@ -466,7 +464,6 @@ async def test_same_executor_second_early_return_does_not_reuse_runtime(tmp_path
 
     from hyperloom.agents.framework import isolation
     from hyperloom.orchestrator.enablement.runtime import adapters
-    from hyperloom.common.failure_signature import classify_failure
     from hyperloom.orchestrator.enablement.runtime.stack_actions import (
         EnablementStackAction,
         FrameworkRuntime,
@@ -497,16 +494,13 @@ async def test_same_executor_second_early_return_does_not_reuse_runtime(tmp_path
         "get_adapter",
         lambda _framework: SimpleNamespace(
             build_stack_action=lambda _request: EnablementStackAction(
-                kind="runtime_candidate",
                 framework="vllm",
-                gap_id="gap.enablement.missing_model_arch",
                 capability="missing_model_arch",
             ),
             provision=provision,
             probe=lambda *_args: True,
         ),
     )
-    monkeypatch.setattr(integrate_apply, "_candidate_mutation_roots", lambda **_kwargs: [])
     monkeypatch.setattr(patch_sources, "_resolve_framework_root", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(sr_mod, "run_setup_commands", forbidden)
     executor = IntegratePatchExecutor(session_dir=session)
@@ -515,7 +509,6 @@ async def test_same_executor_second_early_return_does_not_reuse_runtime(tmp_path
         phase="ENABLEMENT",
         current_best={},
         enablement=EnablementRound(),
-        get_specialist_patch_verdict=lambda _subject: "approve",
         save=lambda _path: saved.append(json.loads(json.dumps(state.pending_integrate))),
     )
     ctx = _make_ctx(
@@ -523,9 +516,6 @@ async def test_same_executor_second_early_return_does_not_reuse_runtime(tmp_path
         {
             "specialist_task_id": "spec-first",
             "enablement": True,
-            "enablement_failure_signature": classify_failure(
-                "ValueError: Model architectures ['DeepseekV4ForCausalLM'] are not supported for now."
-            ).to_dict(),
             "extra_envs": {"VLLM_USE_AITER": "1"},
             "apply_only": True,
         },
@@ -559,12 +549,11 @@ async def test_same_executor_second_early_return_does_not_reuse_runtime(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, {"status": "failed", "error_class": "diff_unavailable"}])
 async def test_upstream_resolve_threads_attempt_and_preserves_fetch_failure(tmp_path, monkeypatch, failure):
-    from hyperloom.orchestrator.actions.executors._patch_source_pr import PrMaterialization
+    from hyperloom.orchestrator.actions.executors.patching._patch_source_pr import PrMaterialization
     from hyperloom.orchestrator.state.shared_state import SharedState
 
     captured = []
     state = SharedState(current_best={"tput": 200.0, "extra_server_args": "--live"})
-    state.record_specialist_patch_verdict("candidate", "approve")
     root = tmp_path / "framework"
     root.mkdir()
 
@@ -659,52 +648,6 @@ async def test_executor_missing_target_preflight_short_circuits(tmp_path: Path):
     assert "advisory" in result
     # Nothing was applied or reverted; the tree is untouched.
     assert result["patches_applied"] == []
-    assert (repo / "src.py").read_text().endswith("return 1\n")
-
-
-@pytest.mark.asyncio
-async def test_executor_multi_node_skips_neutrally(tmp_path: Path, monkeypatch):
-    """Multi-node: the executor must SKIP neutrally (status='skipped', NOT
-    'failed') without applying to the sandbox — a sandbox-only apply would not
-    affect pod-side serving. A neutral skip lets the session keep running
-    every other action (the Coordinator only records integrate_patch results
-    whose status == 'kept', so a skip rolls no failure tally)."""
-    from hyperloom.orchestrator.actions.executors import (
-        _multi_node_env as mne,
-    )
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: True)
-
-    session_dir = tmp_path / "session"
-    session_dir.mkdir()
-    repo = tmp_path / "framework"
-    init_git_repo(repo)
-    _write_specialist_workspace(
-        session_dir,
-        "t-spec-mn",
-        patch_contents=[_VALID_PATCH],
-    )
-
-    executor = IntegratePatchExecutor(session_dir=session_dir)
-    ctx = _make_ctx(
-        "t-int-mn",
-        {
-            "specialist_task_id": "t-spec-mn",
-            "framework_source_root": str(repo),
-            "apply_only": True,
-        },
-    )
-    result = await executor(ctx)
-
-    # Neutral skip — explicitly NOT a failure (no error_class), and NOT a KEEP
-    # (so the Coordinator records nothing and the session continues).
-    assert result["status"] == "skipped"
-    assert result["status"] != "failed"
-    assert result["status"] != "kept"
-    assert "error_class" not in result
-    assert result["skipped_reason"] == "multi_node_unsupported"
-    assert result["patches_applied"] == []
-    # The sandbox framework tree must be untouched — no silent apply.
     assert (repo / "src.py").read_text().endswith("return 1\n")
 
 
@@ -850,6 +793,7 @@ async def test_executor_rejects_inapplicable_aiter_model_config(
     """A non-runnable model-config seed must never reach the E2E benchmark."""
     from hyperloom.orchestrator.state.shared_state import SharedState
 
+    publish_card(monkeypatch, MI355X_CARD)
     session_dir = tmp_path / "session"
     workspace = session_dir / "runs" / "specialist" / "t-spec-placeholder"
     workspace.mkdir(parents=True)
@@ -882,8 +826,7 @@ async def test_executor_rejects_inapplicable_aiter_model_config(
 
     executor = IntegratePatchExecutor(session_dir=session_dir)
     monkeypatch.setattr(executor, "_bench_patch", _should_not_benchmark)
-    state = SharedState(gpu_type="mi355x")
-    state.record_specialist_patch_verdict("t-spec-placeholder", "approve")
+    state = SharedState()
     task = Task(
         task_id="t-int-placeholder",
         kind="integrate_patch",
@@ -903,7 +846,8 @@ async def test_executor_rejects_inapplicable_aiter_model_config(
 
 
 @pytest.mark.asyncio
-async def test_executor_accepts_runtime_ready_aiter_model_config(tmp_path: Path):
+async def test_executor_accepts_runtime_ready_aiter_model_config(tmp_path: Path, monkeypatch):
+    publish_card(monkeypatch, MI355X_CARD)
     session_dir = tmp_path / "session"
     workspace = session_dir / "runs" / "specialist" / "t-spec-tuned"
     workspace.mkdir(parents=True)
@@ -937,7 +881,6 @@ async def test_executor_accepts_runtime_ready_aiter_model_config(tmp_path: Path)
             "t-int-tuned",
             {
                 "specialist_task_id": "t-spec-tuned",
-                "gpu_type": "mi355x",
                 "apply_only": True,
             },
         )
@@ -945,6 +888,21 @@ async def test_executor_accepts_runtime_ready_aiter_model_config(tmp_path: Path)
 
     assert result["status"] == "applied_no_bench"
     assert target.read_text(encoding="utf-8") == artifact.read_text(encoding="utf-8")
+
+
+def test_an_aiter_model_config_is_not_checked_without_a_session_card(tmp_path: Path):
+    from hyperloom.orchestrator.actions.executors.patching._patch_artifacts import (
+        _ArtifactSpec,
+        _validate_aiter_gemm_artifacts,
+    )
+
+    artifact = tmp_path / "a8w8_blockscale_tuned_gemm_qwen3_14b.csv"
+    artifact.write_text("gfx,cu_num,us,kernelName\ngfx942,304,0,placeholder\n", encoding="utf-8")
+    target = tmp_path / "fw" / "aiter" / "configs" / "model_configs" / artifact.name
+    spec = _ArtifactSpec(source=artifact, target=target, rel_target=artifact.name, root=tmp_path, kind="model_config")
+
+    assert _validate_aiter_gemm_artifacts([spec], card=None) == []
+    assert _validate_aiter_gemm_artifacts([spec], card=MI355X_CARD)[0]["error"] == "no_target_gpu_rows"
 
 
 @pytest.mark.asyncio
@@ -1017,7 +975,7 @@ def _persist_observation(session_dir: Path, slot: str, log_text: str) -> str:
 
     out = session_dir / slot
     out.mkdir(parents=True, exist_ok=True)
-    verdict = observe_bringup(server_log=log_text, server_elapsed_sec=5.0, session_dir=session_dir)
+    verdict = observe_bringup(server_log=log_text, session_dir=session_dir)
     return write_boot_observation(verdict.observation, session_dir=session_dir, output_dir=out, attempt=0)
 
 
@@ -1105,12 +1063,8 @@ async def test_enablement_keeps_when_server_boots(tmp_path: Path, monkeypatch):
 
 
 _KEEP_RECORD_KEYS = (
-    "enablement_roots",
-    "enablement_source_snapshots",
     "enablement_environment_closure",
     "enablement_installed_versions_at_keep",
-    "enablement_levers_without_readers",
-    "enablement_build_extensions_not_carried",
 )
 
 
@@ -1119,7 +1073,7 @@ async def test_a_keep_whose_materialized_config_is_gone_records_no_keep_evidence
     """The KEEP records are read against the config the graded launch read.
 
     Filling them in from the coordinator's own environment instead describes a
-    launch that may never have happened; left absent, the decision refuses them.
+    launch that may never have happened.
     """
     result, _repo = await _run_enablement_integrate(
         tmp_path, monkeypatch, booted=True, bench_materialized_config=str(tmp_path / "gone.yaml")
@@ -1160,12 +1114,16 @@ async def test_a_keep_whose_materialized_config_is_unreadable_records_no_keep_ev
 async def test_a_value_error_inside_the_keep_capture_is_not_read_as_an_unreadable_config(tmp_path: Path, monkeypatch):
     """Only an unreadable config ends as "kept, no records"; a defect elsewhere in the capture raises."""
 
-    def _defect(*_args, **_kwargs):
-        raise ValueError("a defect in the capture, not an unreadable config")
+    from hyperloom.orchestrator.enablement.recipe import keep_probe
 
-    from hyperloom.orchestrator.enablement.recipe import keep_records
+    probe = keep_probe.probe_keep_environment
 
-    monkeypatch.setattr(keep_records, "levers_without_readers", _defect)
+    def _defect(*args, **kwargs):
+        if "materialized_config" in kwargs:
+            raise ValueError("a defect in the capture, not an unreadable config")
+        return probe(*args, **kwargs)
+
+    monkeypatch.setattr(keep_probe, "probe_keep_environment", _defect)
 
     with pytest.raises(ValueError, match="a defect in the capture"):
         await _run_enablement_integrate(tmp_path, monkeypatch, booted=True)
@@ -1695,7 +1653,6 @@ async def _round_exiting_after_setup(tmp_path: Path, monkeypatch, *, arrange, pa
         phase="ENABLEMENT",
         enablement=EnablementRound(setup_executions=list(ledger or [])),
         save=lambda _dir: None,
-        get_specialist_patch_verdict=lambda _subject: "approve",
     )
     task = Task(
         task_id="t-int-ledger",
@@ -1724,7 +1681,7 @@ def _assert_ledger_survived(ledger):
 
 
 def _fake_spec(repo: Path):
-    from hyperloom.orchestrator.actions.executors._patch_artifacts import _ArtifactSpec
+    from hyperloom.orchestrator.actions.executors.patching._patch_artifacts import _ArtifactSpec
 
     return _ArtifactSpec(
         source=repo / "src.py",
@@ -1790,144 +1747,6 @@ async def test_a_round_continues_the_durable_ledger_seq(tmp_path: Path, monkeypa
     assert [(row["seq"], row["round_task_id"], row["source"]) for row in ledger[2:]] == [
         (8, "t-spec-ledger", "inherited")
     ]
-
-
-@pytest.mark.asyncio
-async def test_base_sha_is_captured_before_the_setup_commands_run(tmp_path: Path, monkeypatch):
-    """The capture point, not the stored value, is what the recipe rests on.
-
-    A setup command installs into the same tree the patches land in, so a HEAD
-    read after it -- or at the KEEP -- can name a commit the round itself
-    produced, and every recorded patch would then replay onto its own result.
-    """
-    from types import SimpleNamespace
-
-    from hyperloom.orchestrator.state._shared_state.enablement_round import EnablementRound
-
-    session_dir = tmp_path / "session"
-    session_dir.mkdir()
-    repo = tmp_path / "framework"
-    init_git_repo(repo)
-    _write_specialist_workspace(session_dir, "t-spec-order", patch_contents=[_BAD_PATCH])
-    pre_setup = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-
-    def _installing_commits(commands, *, cwd, log_dir, ledger):
-        # What an install into the framework checkout does to its HEAD.
-        (repo / "installed.py").write_text("x = 1\n", encoding="utf-8")
-        git_commit_all(repo, "install")
-        return [cmd for cmd, _source in commands]
-
-    monkeypatch.setattr(sr_mod, "run_setup_commands", _installing_commits)
-    monkeypatch.setattr(patch_sources, "resolve_session_framework_root", lambda: str(repo))
-
-    shared_state = SimpleNamespace(
-        phase="ENABLEMENT",
-        enablement=EnablementRound(),
-        save=lambda _dir: None,
-        get_specialist_patch_verdict=lambda _subject: "approve",
-    )
-    task = Task(
-        task_id="t-int-order",
-        kind="integrate_patch",
-        state="queued",
-        params={
-            "specialist_task_id": "t-spec-order",
-            "framework_source_root": str(repo),
-            "enablement": True,
-            "enablement_setup_commands": ["pip install -U transformers"],
-        },
-        idempotency_key="t-int-order",
-        requires_lanes=tuple(),
-    )
-    ctx = RunnerContext(task=task, lease=None, extra={"shared_state": shared_state})
-    await IntegratePatchExecutor(session_dir=session_dir)(ctx)
-
-    after_setup = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-    assert after_setup != pre_setup
-    assert shared_state.enablement.base_sha_by_root[str(repo)] == pre_setup
-
-
-@pytest.mark.asyncio
-async def test_base_sha_of_an_explicit_root_predates_the_setup_commands(tmp_path: Path, monkeypatch):
-    """The declared root is a different tree from the session's, and setup hits it.
-
-    Nothing names that tree until the stash, which is after the setup commands,
-    so its recorded base commit was whatever those commands had already left.
-    """
-    from types import SimpleNamespace
-
-    from hyperloom.orchestrator.state._shared_state.enablement_round import EnablementRound
-
-    session_dir = tmp_path / "session"
-    session_dir.mkdir()
-    session_root = tmp_path / "repo"
-    explicit_root = tmp_path / "framework"
-    init_git_repo(session_root)
-    init_git_repo(explicit_root)
-    assert session_root.resolve() != explicit_root.resolve()
-    _write_specialist_workspace(session_dir, "t-spec-explicit", patch_contents=[_BAD_PATCH])
-    pre_setup = subprocess.run(
-        ["git", "-C", str(explicit_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-
-    def _installing_commits(commands, *, cwd, log_dir, ledger):
-        (explicit_root / "installed.py").write_text("x = 1\n", encoding="utf-8")
-        git_commit_all(explicit_root, "install")
-        return [cmd for cmd, _source in commands]
-
-    monkeypatch.setattr(sr_mod, "run_setup_commands", _installing_commits)
-    monkeypatch.setattr(patch_sources, "resolve_session_framework_root", lambda: str(session_root))
-
-    shared_state = SimpleNamespace(
-        phase="ENABLEMENT",
-        enablement=EnablementRound(),
-        save=lambda _dir: None,
-        get_specialist_patch_verdict=lambda _subject: "approve",
-    )
-    task = Task(
-        task_id="t-int-explicit",
-        kind="integrate_patch",
-        state="queued",
-        params={
-            "specialist_task_id": "t-spec-explicit",
-            "framework_source_root": str(explicit_root),
-            "enablement": True,
-            "enablement_setup_commands": ["pip install -U transformers"],
-        },
-        idempotency_key="t-int-explicit",
-        requires_lanes=tuple(),
-    )
-    ctx = RunnerContext(task=task, lease=None, extra={"shared_state": shared_state})
-    await IntegratePatchExecutor(session_dir=session_dir)(ctx)
-
-    after_setup = subprocess.run(
-        ["git", "-C", str(explicit_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-    assert after_setup != pre_setup
-    assert shared_state.enablement.base_sha_by_root[str(explicit_root)] == pre_setup
-    assert set(shared_state.enablement.base_sha_by_root) == {str(session_root), str(explicit_root)}
-
-
-def test_candidate_roots_cover_the_patch_and_artifact_bindings(tmp_path: Path, monkeypatch):
-    """Every tree the round could touch is named before any of them is touched."""
-    from hyperloom.orchestrator.actions.executors import _patch_sources as patch_sources
-
-    primary = tmp_path / "primary"
-    other = tmp_path / "second"
-    primary.mkdir()
-    other.mkdir()
-    monkeypatch.setattr(patch_sources, "resolve_session_framework_root", lambda: str(primary))
-    monkeypatch.setattr(patch_sources, "_resolve_artifact_target", lambda _t: (other / "a.csv", "a.csv", other))
-
-    roots = patch_sources._candidate_mutation_roots(
-        params={"artifacts": [{"source": "s", "target": "a.csv"}]},
-        done_payload={"patch_roots": {"/p/1.patch": str(tmp_path / "third")}},
-    )
-    assert roots == [str(primary), str(tmp_path / "third"), str(other)]
 
 
 @pytest.mark.asyncio
@@ -2037,59 +1856,15 @@ def test_apply_patch_no_git_rejects_path_traversal_before_apply(
     ids=["enablement", "framework_authoring", "framework_candidate", "explore_bare", "explore_specialist"],
 )
 def test_derive_lane(params, lane):
-    from hyperloom.orchestrator.actions.executors._integrate_refusals import _derive_lane
+    from hyperloom.orchestrator.actions.executors.integrate._integrate_refusals import _derive_lane
 
     assert _derive_lane(params) == lane
 
 
 @pytest.mark.asyncio
-async def test_bench_patch_holds_and_closes_serving_lease(tmp_path: Path):
-    """phase-3 §3.1: the patch benchmark forwards a serving lease to run_grid
-    and closes it, so it serializes on the whole-machine serving_slot instead
-    of colliding with a concurrent GPU-specialist server (the observed
-    ``reverted_smoke_fail`` root cause)."""
-    from unittest.mock import MagicMock, patch
-
-    from hyperloom.orchestrator.actions.executors import _ray_serving
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
-
-    session_dir = tmp_path / "session"
-    session_dir.mkdir()
-    config_path = tmp_path / "baseline.yaml"
-    config_path.write_text("benchmark: {}\n", encoding="utf-8")
-
-    executor = IntegratePatchExecutor(session_dir=session_dir)
-    captured: dict[str, Any] = {}
-
-    async def fake_run_grid(*args, **kwargs):
-        captured["serving_lease"] = kwargs["launch"].serving_lease
-        return [VariantResult(name="v", extra_server_args="", extra_envs={}, status="succeeded")]
-
-    lease = MagicMock()
-    with (
-        patch.object(integrate_bench, "run_grid", new=fake_run_grid),
-        patch.object(integrate_bench, "prepare_grid_benchmark_config", return_value=config_path),
-        patch.object(_ray_serving, "maybe_serving_lease", return_value=lease),
-    ):
-        await executor._bench_patch(
-            _PatchBench(
-                params={"config_path": str(config_path)},
-                output_root=tmp_path / "out",
-                specialist_task_id="task-abcd1234",
-            ),
-            extra_server_args_applied="",
-            extra_envs_applied={},
-        )
-
-    assert captured["serving_lease"] is lease
-    lease.close.assert_called_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["succeeded", "failed"])
 async def test_bench_patch_preserves_measurement_and_protocol(tmp_path: Path, monkeypatch, status: str):
-    from hyperloom.orchestrator.actions.executors import _ray_serving
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
+    from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult
 
     config_path = tmp_path / "baseline.yaml"
     config_path.write_text("benchmark: {}\n", encoding="utf-8")
@@ -2131,7 +1906,6 @@ async def test_bench_patch_preserves_measurement_and_protocol(tmp_path: Path, mo
 
     monkeypatch.setattr(integrate_bench, "run_grid", fake_run_grid)
     monkeypatch.setattr(integrate_bench, "prepare_grid_benchmark_config", lambda *_args, **_kwargs: config_path)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     executor = IntegratePatchExecutor(session_dir=tmp_path)
     bench, gate = await executor._bench_patch(
         _PatchBench(
@@ -2210,8 +1984,7 @@ async def test_executor_grades_real_patch_bench(
 ):
     from types import SimpleNamespace
 
-    from hyperloom.orchestrator.actions.executors import _ray_serving
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
+    from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult
 
     monkeypatch.delenv("HYPERLOOM_AGENTX", raising=False)
     monkeypatch.delenv("HYPERLOOM_PERF_METRIC", raising=False)
@@ -2260,7 +2033,6 @@ async def test_executor_grades_real_patch_bench(
 
     monkeypatch.setattr(integrate_bench, "run_grid", fake_run_grid)
     monkeypatch.setattr(integrate_bench, "prepare_grid_benchmark_config", lambda *_args, **_kwargs: config_path)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     state = SimpleNamespace(
         phase="FRAMEWORK_AGENT",
         enablement=EnablementRound(),
@@ -2277,7 +2049,6 @@ async def test_executor_grades_real_patch_bench(
             "workload_identity": "agentx-workload",
         },
         baseline_accuracy=0.9,
-        get_specialist_patch_verdict=lambda _sid: "approve",
         save=lambda _path: None,
     )
     if missing:
@@ -2369,8 +2140,6 @@ async def test_executor_rebinds_base_from_live_current_best(tmp_path: Path, monk
         },
         baseline_tput=1083.0,
         baseline_accuracy=0.95,
-        specialist_patch_verdicts={"t-spec-toctou": "approve"},
-        get_specialist_patch_verdict=lambda sid: "approve",
         save=lambda _path: None,
     )
 
@@ -2446,7 +2215,7 @@ async def test_bench_patch_captures_effective_config(
     """The bench keeps the base layer off the variant and reports the config it launched, not a re-derivation."""
     from unittest.mock import patch
 
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
+    from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult
 
     session_dir = tmp_path / "session"
     session_dir.mkdir()
@@ -2557,7 +2326,7 @@ async def test_executor_refuses_an_unvetted_blob_without_invoking_git(tmp_path: 
         raise AssertionError("git apply was reached with an unvetted patch")
 
     monkeypatch.setattr(
-        "hyperloom.orchestrator.actions.executors._integrate_apply._git_apply_collect_feedback",
+        "hyperloom.orchestrator.actions.executors.integrate._integrate_apply._git_apply_collect_feedback",
         _explode,
     )
 
@@ -2595,8 +2364,7 @@ async def test_mlperf_integrate_patch_is_gated_on_inline_accuracy(tmp_path: Path
     """
     from types import SimpleNamespace
 
-    from hyperloom.orchestrator.actions.executors import _ray_serving
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
+    from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult
 
     monkeypatch.setenv("HYPERLOOM_AGENTX", "1")
     monkeypatch.setenv("HYPERLOOM_AGENTIC_BACKEND", "mlperf")
@@ -2629,7 +2397,6 @@ async def test_mlperf_integrate_patch_is_gated_on_inline_accuracy(tmp_path: Path
 
     monkeypatch.setattr(integrate_bench, "run_grid", fake_run_grid)
     monkeypatch.setattr(integrate_bench, "prepare_grid_benchmark_config", lambda *_args, **_kwargs: config_path)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     state = SimpleNamespace(
         phase="FRAMEWORK_AGENT",
         enablement=EnablementRound(),
@@ -2638,7 +2405,6 @@ async def test_mlperf_integrate_patch_is_gated_on_inline_accuracy(tmp_path: Path
         agentx_backend="mlperf",
         current_best={"tput": 100.0, "duration_seconds": 3500.0, "request_error_rate": 0.0},
         baseline_accuracy=0.72,
-        get_specialist_patch_verdict=lambda _sid: "approve",
         save=lambda _path: None,
     )
     executor = IntegratePatchExecutor(session_dir=session_dir)
@@ -2678,7 +2444,6 @@ async def test_unreadable_head_refuses_before_the_operator_work_is_stashed(tmp_p
     # that the stash survives reaches this path; the read alone is stubbed.
     monkeypatch.setattr(integrate_apply, "_git_head_sha", lambda _root: "")
     state = SharedState()
-    state.record_specialist_patch_verdict("t-spec-head", "approve")
     ctx = _make_ctx(
         "t-int-head",
         {"specialist_task_id": "t-spec-head", "framework_source_root": str(repo), "apply_only": True},
@@ -2710,8 +2475,7 @@ async def test_a_scriptable_source_patch_over_the_latency_budget_is_reverted(
     """The lane decides; leaving an over-budget patch for the lift to refuse would keep it live on disk."""
     from types import SimpleNamespace
 
-    from hyperloom.orchestrator.actions.executors import _ray_serving
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
+    from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult
 
     monkeypatch.delenv("HYPERLOOM_AGENTX", raising=False)
     monkeypatch.delenv("HYPERLOOM_PERF_METRIC", raising=False)
@@ -2738,7 +2502,6 @@ async def test_a_scriptable_source_patch_over_the_latency_budget_is_reverted(
 
     monkeypatch.setattr(integrate_bench, "run_grid", fake_run_grid)
     monkeypatch.setattr(integrate_bench, "prepare_grid_benchmark_config", lambda *_args, **_kwargs: config_path)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     state = SimpleNamespace(
         phase="FRAMEWORK_AGENT",
         enablement=EnablementRound(),
@@ -2747,7 +2510,6 @@ async def test_a_scriptable_source_patch_over_the_latency_budget_is_reverted(
         latency_budget_ms=250.0,
         current_best={"tput": 100.0},
         baseline_accuracy=0.0,
-        get_specialist_patch_verdict=lambda _sid: "approve",
         save=lambda _path: None,
     )
     executor = IntegratePatchExecutor(session_dir=session_dir)
@@ -2773,7 +2535,7 @@ async def test_a_scriptable_source_patch_over_the_latency_budget_is_reverted(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior_ledger", [[], [{"seq": 1, "round_task_id": "t-earlier"}]])
 async def test_the_closure_baseline_is_read_before_the_first_setup_command(tmp_path: Path, monkeypatch, prior_ledger):
-    """The setup script checks what changed against this reading, so it must predate every install."""
+    """The reading must predate every install."""
     from types import SimpleNamespace
 
     from hyperloom.orchestrator.enablement.recipe import keep_probe
@@ -2799,7 +2561,6 @@ async def test_the_closure_baseline_is_read_before_the_first_setup_command(tmp_p
         phase="ENABLEMENT",
         enablement=EnablementRound(setup_executions=list(prior_ledger)),
         save=lambda _dir: None,
-        get_specialist_patch_verdict=lambda _subject: "approve",
     )
     params = {
         "specialist_task_id": "t-spec-base",
@@ -2840,8 +2601,7 @@ async def test_a_source_patch_over_the_power_budget_is_reverted(
 ):
     from types import SimpleNamespace
 
-    from hyperloom.orchestrator.actions.executors import _ray_serving
-    from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult
+    from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult
 
     monkeypatch.delenv("HYPERLOOM_AGENTX", raising=False)
     monkeypatch.delenv("HYPERLOOM_PERF_METRIC", raising=False)
@@ -2868,7 +2628,6 @@ async def test_a_source_patch_over_the_power_budget_is_reverted(
 
     monkeypatch.setattr(integrate_bench, "run_grid", fake_run_grid)
     monkeypatch.setattr(integrate_bench, "prepare_grid_benchmark_config", lambda *_args, **_kwargs: config_path)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     state = SimpleNamespace(
         phase="FRAMEWORK_AGENT",
         enablement=EnablementRound(),
@@ -2877,7 +2636,6 @@ async def test_a_source_patch_over_the_power_budget_is_reverted(
         power_budget_w=700.0,
         current_best={"tput": 100.0},
         baseline_accuracy=0.0,
-        get_specialist_patch_verdict=lambda _sid: "approve",
         save=lambda _path: None,
     )
     executor = IntegratePatchExecutor(session_dir=session_dir)

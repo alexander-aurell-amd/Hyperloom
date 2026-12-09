@@ -98,13 +98,17 @@ async def test_a_dispatch_tag_beyond_the_primary_domain_adds_that_domains_focus(
         task_id="t1",
         kind="specialist",
         state="queued",
-        params={"domain": "serving_specialist", "tags": ["serving_specialist", "comm_specialist"], "mode": "research"},
+        params={
+            "domain": "research_scout_specialist",
+            "tags": ["research_scout_specialist", "static_recon_specialist"],
+            "mode": "research",
+        },
         idempotency_key="t1",
         requires_lanes=tuple(),
     )
     prep = await _runner(session_dir=tmp_path)._prepare(RunnerContext(task=task, lease=None, extra={}))
-    assert prep.system_prompt.count("### Domain focus — serving_specialist") == 1
-    assert "### Domain focus — comm_specialist" in prep.system_prompt
+    assert prep.system_prompt.count("### Domain focus — research_scout_specialist") == 1
+    assert "### Domain focus — static_recon_specialist" in prep.system_prompt
 
 
 def test_classify_succeeded():
@@ -167,7 +171,7 @@ def test_resolve_workspace_session_dir(tmp_path):
 
 def test_write_helpers_noop_none_workspace():
     workspace_files.append_transcript(None, 0, {"k": "v"})
-    workspace_files.write_heartbeat(None, turn=0, max_turns=1, status="x")
+    workspace_files.write_heartbeat(None, turn=0, status="x")
     workspace_files.write_specialist_done(None, {"a": 1})
 
 
@@ -198,7 +202,7 @@ def test_append_transcript_redacts_nested_metadata(tmp_path):
 
 
 def test_write_heartbeat(tmp_path):
-    workspace_files.write_heartbeat(tmp_path, turn=3, max_turns=10, status="working")
+    workspace_files.write_heartbeat(tmp_path, turn=3, status="working")
     payload = json.loads((tmp_path / "heartbeat.json").read_text(encoding="utf-8"))
     assert payload["turn"] == 3 and payload["status"] == "working"
 
@@ -234,6 +238,28 @@ def _finalize(r, tmp_path, payload, params=None):
     ctx = SimpleNamespace(task=SimpleNamespace(task_id="t1", params=dict(params or {})), extra={})
     result = r._finalize(ctx=ctx, prep=prep, sub_result=SpecialistSubprocessResult(done_payload=payload))
     return result, json.loads((tmp_path / "specialist_done.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("params", "kept"),
+    [
+        ({"no_source_changes": True}, False),
+        ({}, True),
+        # An enablement round is no exception: the rows it records are benched later like any other round's.
+        ({"no_source_changes": True, "enablement": True}, False),
+    ],
+    ids=["under the flag", "without the flag", "an enablement round"],
+)
+def test_a_proposal_naming_a_session_file_is_dropped_under_no_source_changes(tmp_path, params, kept):
+    session = tmp_path / "session"
+    proposal = {"name": "templated", "extra_args": f"--chat-template {session / 'runs' / 'template.jinja'}"}
+    payload = {"proposal_set": [dict(proposal), {"name": "plain", "extra_args": "--max-num-seqs 64"}], "summary": "s"}
+
+    _result, done = _finalize(_runner(session_dir=session), tmp_path, payload, params)
+
+    names = [p["name"] for p in done["proposal_set"]]
+    assert names == (["templated", "plain"] if kept else ["plain"])
+    assert ("proposals_naming_session_file" in done) is not kept
 
 
 def _vetted_by_finalize(tmp_path, monkeypatch, sub_result, **prep):
@@ -314,38 +340,6 @@ def test_a_specialist_keeps_only_citations_of_experiences_its_dispatch_showed(tm
     assert written["experience_citations"] == [{**cite, "stance": "adapt"}]
 
 
-def test_finalize_strips_forbidden_fields_before_the_critic_can_see_them(tmp_path):
-    """The Critic is told to reject a proposal_set carrying self-reported gain
-    fields, which costs the round every idea in it. Dropping them makes that
-    verdict unreachable; the audit note still records what was there."""
-    result, written = _finalize(
-        _runner(),
-        tmp_path,
-        {
-            "proposal_set": [{"name": "v1", "reason": "why", "expected_gain": 8.0, "score": 2}],
-            "summary": "s",
-        },
-    )
-
-    proposal = written["proposal_set"][0]
-    assert "expected_gain" not in proposal
-    assert "score" not in proposal
-    assert proposal["name"] == "v1" and proposal["reason"] == "why"
-    joined = "\n".join(result.notes)
-    assert "patch_safety_forbidden_fields" in joined
-    assert "expected_gain" in joined and "score" in joined
-
-
-def test_finalize_keeps_the_round_level_confidence_the_audit_records(tmp_path):
-    _, written = _finalize(
-        _runner(),
-        tmp_path,
-        {"proposal_set": [{"name": "v1"}], "confidence": 0.6},
-    )
-
-    assert written["confidence"] == 0.6
-
-
 @pytest.mark.asyncio
 async def test_patch_vetting_runs_off_the_event_loop_thread(tmp_path, monkeypatch):
     """``run`` wraps ``_finalize`` in ``to_thread``; vetting must not freeze the loop."""
@@ -378,13 +372,12 @@ async def test_patch_vetting_runs_off_the_event_loop_thread(tmp_path, monkeypatc
             poll_interval_seconds=0.2,
         ),
         session_dir=tmp_path / "session",
-        default_max_turns=2,
     )
     task = Task(
         task_id="t1",
         kind="specialist",
         state="queued",
-        params={"domain": "serving_specialist", "framework": "sglang", "gap_canonical_id": "gap-1", "max_turns": 1},
+        params={"domain": "serving_specialist", "framework": "sglang", "gap_canonical_id": "gap-1"},
         idempotency_key="t1",
         requires_lanes=tuple(),
     )
@@ -564,7 +557,6 @@ def test_record_subprocess_run_emits_one_ledger_row_per_turn(tmp_path):
         workspace=tmp_path,
         system_prompt="sys",
         user_prompt="usr",
-        max_turns=2,
     )
     ctx = SimpleNamespace(task=SimpleNamespace(task_id="t1", params={}), extra={})
     traced: list[int] = []

@@ -14,11 +14,7 @@ import sys
 
 import pytest
 
-from hyperloom.orchestrator.roles import (
-    MockBackend,
-    MockCriticBackend,
-    ScriptedPlan,
-)
+from hyperloom.orchestrator.tests.mock_backend import MockBackend, ScriptedPlan
 from hyperloom.orchestrator.loop.coordinator import Coordinator
 from hyperloom.inference_optimizer.protocol.intent import Intent, IntentType
 from hyperloom.orchestrator.state.shared_state import SharedState
@@ -39,7 +35,6 @@ def _backends_full() -> dict[str, object]:
     silent = ScriptedPlan(turns=[], default_intent=_heartbeat())
     return {
         "orchestration": MockBackend(silent, name="orch"),
-        "critic": MockCriticBackend(),
     }
 
 
@@ -265,7 +260,7 @@ async def test_pruned_family_survives_coordinator_restart(session_dir):
             "orchestration",
             Intent(
                 type=IntentType.PRUNE_BRANCH,
-                payload={"family": "target_analysis", "reason": "expensive"},
+                payload={"family": "baseline", "reason": "expensive"},
             ),
         )
     finally:
@@ -274,18 +269,14 @@ async def test_pruned_family_survives_coordinator_restart(session_dir):
     # Fresh Coordinator must still observe the prune after restart.
     c2 = Coordinator(session_dir, backends=_backends_full())
     try:
-        assert c2.shared_state.is_pruned("target_analysis")
-        # Prune is advisory: a proposal the phase allows still reaches the pending queue.
+        assert c2.shared_state.is_pruned("baseline")
+        # Prune is advisory: a delegate the phase allows still queues its task.
         await c2.router.handle_intent(
-            "orchestration",
-            Intent(
-                type=IntentType.PROPOSE_ACTION,
-                payload={"action_name": "target_analysis", "predicted_gain_pct": 5.0},
-            ),
+            "orchestration", Intent(type=IntentType.DELEGATE, payload={"action_name": "baseline"})
         )
-        assert c2.state.pending_proposals
+        assert [t.kind for t in await c2.tasks.queued()] == ["baseline"]
         obs = await c2.bus.tail(topic="observation")
-        assert any(m.payload.get("kind") == "proposal_pruned_advisory" for m in obs)
+        assert any(m.payload.get("kind") == "delegate_pruned_advisory" for m in obs)
     finally:
         await c2.stop()
 
@@ -302,7 +293,7 @@ def test_a_new_state_persists_no_reference_launch():
     assert not _REFERENCE_FIELDS.keys() & SharedState(session_id="t").to_dict().keys()
 
 
-def test_a_state_with_a_recorded_base_drops_its_reference_fields_on_resume():
+def test_a_key_the_state_does_not_declare_is_dropped_on_load():
     raw = {**SharedState(session_id="seeded", base_launch_digest="sha256:abc").to_dict(), **_REFERENCE_FIELDS}
 
     restored = SharedState.from_dict(raw)
@@ -311,36 +302,13 @@ def test_a_state_with_a_recorded_base_drops_its_reference_fields_on_resume():
     assert not _REFERENCE_FIELDS.keys() & restored.to_dict().keys()
 
 
-@pytest.mark.parametrize("name", sorted(_REFERENCE_FIELDS))
-def test_a_session_whose_server_base_lived_in_state_is_refused_by_its_measurement_epoch(name):
-    from hyperloom.inference_optimizer.cli.bootstrap import measurement_state_is_stale
-
-    raw = SharedState(session_id="old").to_dict()
-    del raw["base_launch_digest"]
-    del raw["measurement_epoch"]
-    raw[name] = _REFERENCE_FIELDS[name]
-
-    restored = SharedState.from_dict(raw)
-
-    assert name not in restored.to_dict()
-    assert "epoch 0" in measurement_state_is_stale(restored)
-
-
-def test_a_state_written_before_base_launch_digest_without_a_reference_launch_resumes_with_none_recorded():
-    raw = {**SharedState(session_id="old").to_dict(), **dict.fromkeys(_REFERENCE_FIELDS, "")}
-    del raw["base_launch_digest"]
-
-    restored = SharedState.from_dict(raw)
-
-    assert restored.base_launch_digest == ""
-
-
 def test_save_renders_current_setting_sh(tmp_path, monkeypatch):
-    """save() emits a current_setting.sh that re-feeds as a --reference-script launch file."""
-    monkeypatch.setenv("FRAMEWORK", "vllm")
+    """save() emits a current_setting.sh, for the framework the session records, that re-feeds as a
+    --reference-script launch file."""
+    monkeypatch.setenv("FRAMEWORK", "sglang")
     sd = tmp_path / "session"
     sd.mkdir()
-    s = SharedState(session_id="t", model_name="m", model_path="/x/m")
+    s = SharedState(session_id="t", model_name="m", model_path="/x/m", framework="vllm")
     s.current_best = {
         "extra_server_args": "--block-size 128 --attention-backend TRITON_ATTN",
         "extra_envs": {"VLLM_ROCM_USE_AITER": "1"},

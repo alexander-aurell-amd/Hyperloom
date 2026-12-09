@@ -37,7 +37,6 @@ _SECRET = "sk-do-not-leak-this-value"
 # The operator-facing sandbox contract, spelled out rather than imported: a rename of the variable or of an accepted
 # value is a breaking change for every deployment that set it, so it has to fail here.
 _SANDBOX_MODE_ENV = "HYPERLOOM_CODEX_SANDBOX_MODE"
-_LEGACY_EXTERNAL_SANDBOX_ENV = "HYPERLOOM_CODEX_EXTERNAL_SANDBOX"
 _WRITABLE_ROOTS = (Path("/tmp/out"),)
 
 
@@ -353,24 +352,16 @@ def test_resolved_provider_config_references_existing_env_for_derived_header_sec
     assert not any(_SECRET in override for override in resolved.overrides)
 
 
-def test_resolved_provider_config_uses_derived_anthropic_headers_without_exposing_values():
-    """An Anthropic-derived endpoint retains its env-backed gateway header."""
+def test_an_anthropic_side_endpoint_is_not_a_codex_gateway():
+    """The OpenAI side reads only its own variables: an Anthropic endpoint and its headers are never borrowed."""
     env = {
         "OPENAI_API_KEY": _SECRET,
         "ANTHROPIC_BASE_URL": "https://gateway.example/api/v1/llm-proxy/Anthropic",
         "ANTHROPIC_CUSTOM_HEADERS": "Ocp-Apim-Subscription-Key: ${OPENAI_API_KEY}",
     }
 
-    resolved = cs.resolve_codex_provider_config(env=env)
-
-    assert (
-        _override_value(
-            resolved.overrides,
-            "model_providers.hyperloom.env_http_headers.Ocp-Apim-Subscription-Key",
-        )
-        == '"OPENAI_API_KEY"'
-    )
-    assert not any(_SECRET in override for override in resolved.overrides)
+    with pytest.raises(cs.CodexSessionUnavailableError, match="OPENAI_BASE_URL is not set"):
+        cs.resolve_codex_provider_config(env=env)
 
 
 def test_provider_overrides_reject_a_header_codex_cannot_express():
@@ -391,7 +382,7 @@ def test_provider_overrides_require_a_credential():
     ``LLM_GATEWAY_KEY`` is retired, so a host carrying only that name counts as
     uncredentialed rather than as a gateway deployment.
     """
-    with pytest.raises(cs.CodexSessionUnavailableError, match="credential is missing"):
+    with pytest.raises(cs.CodexSessionUnavailableError, match="OPENAI_API_KEY"):
         cs.resolve_codex_provider_config(
             env={
                 "OPENAI_BASE_URL": "https://gateway.example/Unified/v1",
@@ -462,24 +453,6 @@ def test_resolve_codex_sandbox_mode_reads_the_operator_variable():
 def test_resolve_codex_sandbox_mode_allows_bypass_with_mode_opt_in():
     """Explicit bypass in the deployment environment permits full access."""
     assert cs.resolve_codex_sandbox_mode(env={_SANDBOX_MODE_ENV: "bypass"}) == "bypass"
-
-
-def test_resolve_codex_sandbox_mode_ignores_retired_external_sandbox_env():
-    """The removed confirmation env must not influence sandbox policy."""
-    assert cs.resolve_codex_sandbox_mode(env={_LEGACY_EXTERNAL_SANDBOX_ENV: "1"}) == "workspace-write"
-
-
-def test_resolve_codex_sandbox_mode_bypass_without_retired_external_sandbox_env():
-    """Bypass succeeds with only the operator mode opt-in after EXTERNAL_SANDBOX removal."""
-    assert (
-        cs.resolve_codex_sandbox_mode(
-            env={
-                _SANDBOX_MODE_ENV: "bypass",
-                _LEGACY_EXTERNAL_SANDBOX_ENV: "",
-            }
-        )
-        == "bypass"
-    )
 
 
 def test_resolve_codex_sandbox_mode_requires_the_environment_mode_opt_in_for_bypass():
@@ -812,6 +785,25 @@ def test_codex_session_withholds_the_shell_tool_when_configured(tmp_path, monkey
 
     overrides = record["config"].kwargs["config_overrides"]
     assert _override_value(overrides, "features.shell_tool") == "false"
+
+
+@pytest.mark.parametrize(("configured", "sent"), [("max", "xhigh"), ("low", "low"), ("", None)])
+def test_codex_session_runs_at_the_configured_reasoning_effort(tmp_path, monkeypatch, configured, sent):
+    """``HYPERLOOM_REASONING_EFFORT`` reaches Codex as the gateway can name it; unset leaves Codex's own default."""
+    record = _install_fake_sdk(monkeypatch)
+    _use_gateway_env(monkeypatch)
+    monkeypatch.setenv("HYPERLOOM_REASONING_EFFORT", configured)
+    asyncio.run(
+        cs.run_codex_turn(
+            request=cs.CodexTurnRequest(prompt="p", timeout_sec=30.0),
+            config=cs.CodexSessionConfig(cwd=tmp_path, model="m"),
+            developer_instructions="i",
+        )
+    )
+
+    overrides = record["config"].kwargs["config_overrides"]
+    efforts = [o for o in overrides if o.startswith("model_reasoning_effort=")]
+    assert efforts == ([] if sent is None else [f'model_reasoning_effort="{sent}"'])
 
 
 def test_codex_session_opens_a_new_thread_after_a_timed_out_turn(tmp_path, monkeypatch):

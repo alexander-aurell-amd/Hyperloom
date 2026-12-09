@@ -136,7 +136,8 @@ def _run_setup(
     runner = _write(
         tmp_path / "runner.sh",
         (f"{before}\n" if before else "") + f"source {shlex.quote(library.as_posix())}\n"
-        "rocm-smi() { printf 'test MI300X\\n'; }\n"
+        "rocm-smi() { :; }\n"
+        "amd-smi() { printf 'MARKET_NAME: AMD Instinct MI300X\\nTARGET_GRAPHICS_VERSION: gfx942\\n'; }\n"
         "rocminfo() { printf 'gfx942\\n'; }\n"
         "check_torch_rocm_shared_libs() { :; }\n"
         "check_rocm_toolchain_alignment() { :; }\n"
@@ -147,9 +148,7 @@ def _run_setup(
         "download_rocm_profiler_hotfix_libs() { die 'MUTATION: download'; }\n"
         "main\n",
     )
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith(("ANTHROPIC_", "OPENAI_", "DEEPSEEK_"))
-    }
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("ANTHROPIC_", "OPENAI_"))}
     for key in (
         "VIRTUAL_ENV",
         "FRAMEWORK_ENV",

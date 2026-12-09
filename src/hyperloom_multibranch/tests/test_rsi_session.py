@@ -114,7 +114,7 @@ WORKLOAD_ARGS = [
 ]  # fmt: skip
 #: The settings :data:`~hyperloom_multibranch.tests.test_skeleton.SETTINGS` holds, as the command line spells them.
 SESSION_ARGS = [
-    "--max-hours", "0.5", "--max-branches", "3", "--max-k-per-branch", "2", "--max-parallel-tests", "8",
+    "--max-hours", "0.5", "--max-branches", "3", "--max-k-per-branch", "2", "--max-parallel-tests", "2",
     "--judge-interval-sec", "600",
 ]  # fmt: skip
 STALLED = "stalled past the bar"
@@ -155,7 +155,7 @@ class PlaybookJudge(ScriptedCompletion):
         self.calls.append((system, user))
         state = _judge_state(user)
         if state["opening"]:
-            return self._answer({"open": self.opening, "open_k": 2, "branches": [], "stop": []})
+            return self._answer({"open": self.opening, "branches": [], "stop": []})
         stops = [
             {"branch": row["branch"], "reason": STALLED if _candidate(row) else INSISTED}
             for row in state["branches"]
@@ -163,7 +163,7 @@ class PlaybookJudge(ScriptedCompletion):
             and "stopped" not in row
             and (_candidate(row) or row["branch"] in self.insist)
         ]
-        refill = {"open": self.refill, "open_k": 2, "focus": list(self.focus), "branches": [], "stop": stops}
+        refill = {"open": self.refill, "focus": list(self.focus), "branches": [], "stop": stops}
         return self._answer(refill)
 
     def _answer(self, document: dict[str, object]) -> CompletionReply:
@@ -501,13 +501,14 @@ async def test_with_too_little_of_explore_left_for_a_first_commit_every_refill_t
 
 
 def _focused_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, judge: PlaybookJudge) -> Stage:
-    """A session on the root's profile of ``moe_gemm`` and ``attention`` with room for four branches, whose branches
-    test on without a commit, under a champion whose stall bar no branch reaches."""
+    """A session on the root's profile of ``moe_gemm`` and ``attention`` with room for four branches and one test at a
+    time, so its judge may open one branch alone, whose branches test on without a commit, under a champion whose
+    stall bar no branch reaches."""
 
     archive = _archive(tmp_path, monkeypatch)
     _crowned(archive, Playbook("no-stall", replaced(H0, stall_tests=20).numbers, parent=H0.label))
     stage = _stage(tmp_path)
-    stage.settings = replace(SETTINGS, caps=RosterCaps(4, 2, 8), judge_interval_seconds=200.0)
+    stage.settings = replace(SETTINGS, caps=RosterCaps(4, 2, 1), judge_interval_seconds=200.0)
     stage.toolbox_type = ProfilingToolbox
     stage.judge = judge
     stage.scripts = dict.fromkeys(("b01", "b02", "b03", "b04"), FLAT)
@@ -537,15 +538,13 @@ async def test_refills_the_judge_names_no_focus_for_take_the_open_areas_in_turn_
 
 
 class UnanalysedToolbox(ProfilingToolbox):
-    """The profiling toolbox whose TraceLens analysis ends at once and leaves no op shares, as a degraded report does."""
+    """The profiling toolbox whose trace digest ends at once and leaves no op shares, as a degraded report does."""
 
     async def submit_analysis(
         self, branch: str, tool: str, params: Mapping[str, Any], profile_request_id: str = ""
     ) -> str:
         commit = self.requests[profile_request_id].parent_commit
-        pointer = ToolResultPointer(
-            branch, "tracelens-1", "/a", "trace analysed, no op shares", commit, profile_request_id
-        )
+        pointer = ToolResultPointer(branch, "trace-1", "/a", "trace analysed, no op shares", commit, profile_request_id)
         await self.blackboard.notify_tool_result(pointer)
         return pointer.job_id
 

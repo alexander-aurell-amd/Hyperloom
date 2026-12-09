@@ -1,36 +1,51 @@
 """The image the current machine runs.
 
 The image digest has no file or environment variable the platform fills in, so it comes
-from the caller (the pod status read through the Kubernetes API) or from two environment
-variables the operator sets.
+from two environment variables the operator or the hosting layer sets. A local session
+whose launcher sets neither runs on the identity of its software stack instead
+(:func:`pin_session_image`, :mod:`hyperloom.measure.stack_identity`), which it writes into
+the same two variables as it starts, so every later reader of the image reads it.
 """
 
 from __future__ import annotations
 
 import os
-import re
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
-from typing import Mapping
+from enum import Enum
+from typing import TYPE_CHECKING
 
 from hyperloom.measure.docs import PREFIXED_SHA256_RE
 
+if TYPE_CHECKING:
+    from hyperloom.measure.stack_identity import StackIdentity
+
 __all__ = [
+    "IMAGE_DIGEST_VAR",
+    "IMAGE_REF_VAR",
     "ActiveImage",
     "ImagePinError",
+    "ImageSource",
+    "PinnedImage",
     "active_image",
-    "image_from_pod_status",
+    "pin_session_image",
 ]
 
 IMAGE_REF_VAR = "HYPERLOOM_ACTIVE_IMAGE_REF"
 IMAGE_DIGEST_VAR = "HYPERLOOM_ACTIVE_IMAGE_DIGEST"
 
 _ZERO_DIGEST = "sha256:" + "0" * 64
-_DIGEST_IN_ID_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
-_ID_SCHEMES = ("docker-pullable://", "docker://", "containerd://")
 
 
 class ImagePinError(ValueError):
     """The active image cannot be named by a real digest."""
+
+
+class ImageSource(str, Enum):
+    """Where the image a machine runs is named from: the launcher's two variables, or its software stack."""
+
+    DECLARED = "declared"
+    STACK = "stack"
 
 
 @dataclass(frozen=True)
@@ -39,6 +54,29 @@ class ActiveImage:
 
     ref: str
     digest: str
+
+    @property
+    def source(self) -> ImageSource:
+        """Whether a launcher named the image, or its stack's identity stands in for one: a stack's reference is in a
+        form no registry serves (:data:`~hyperloom.measure.stack_identity.STACK_REF_PREFIX`)."""
+
+        from hyperloom.measure.stack_identity import STACK_REF_PREFIX
+
+        return ImageSource.STACK if self.ref.startswith(STACK_REF_PREFIX) else ImageSource.DECLARED
+
+    def env(self) -> dict[str, str]:
+        """The variables that name this image to a process started with them."""
+
+        return {IMAGE_REF_VAR: self.ref, IMAGE_DIGEST_VAR: self.digest}
+
+
+@dataclass(frozen=True)
+class PinnedImage:
+    """The image a session pinned as it started, and the stack whose identity stands in for it, ``None`` when the
+    launcher named it."""
+
+    image: ActiveImage
+    stack: StackIdentity | None
 
 
 def _image(ref: str, digest: str) -> ActiveImage:
@@ -52,8 +90,8 @@ def _image(ref: str, digest: str) -> ActiveImage:
 def active_image(env: Mapping[str, str] | None = None) -> ActiveImage:
     """The image from ``HYPERLOOM_ACTIVE_IMAGE_REF`` and ``HYPERLOOM_ACTIVE_IMAGE_DIGEST``.
 
-    Nothing inside a SaFE container states its own image digest, so the operator (or the
-    launcher, from ``image_from_pod_status``) sets both. Missing or malformed values raise.
+    Nothing inside a SaFE container states its own image digest, so the operator or the
+    hosting layer sets both. Missing or malformed values raise.
     """
 
     env = os.environ if env is None else env
@@ -63,26 +101,27 @@ def active_image(env: Mapping[str, str] | None = None) -> ActiveImage:
     return _image(env[IMAGE_REF_VAR], env[IMAGE_DIGEST_VAR])
 
 
-def image_from_pod_status(pod: Mapping[str, object], container: str) -> ActiveImage:
-    """The image a container runs, from a pod object read through the Kubernetes API.
+def pin_session_image(framework: str, environ: MutableMapping[str, str]) -> PinnedImage:
+    """Pin the image a local session of ``framework`` runs on in ``environ``: the one its launcher names, when it sets
+    either variable (:func:`active_image`, which refuses one without the other), else the identity of this machine's
+    software stack (:func:`~hyperloom.measure.stack_identity.stack_identity`), written into both variables. Raises
+    :class:`ImagePinError` when the named image cannot be pinned or the stack cannot be identified. Blocks.
 
-    Uses ``status.containerStatuses[].imageID``, the digest the runtime resolved; the
-    spec's tag is not enough.
+    Only a session measured on this machine's cards may run on its stack: a hosted sandbox runs another image, which
+    its launcher names.
     """
 
-    status = pod.get("status")
-    statuses = status.get("containerStatuses") if isinstance(status, Mapping) else None
-    for entry in statuses if isinstance(statuses, list) else []:
-        if isinstance(entry, Mapping) and entry.get("name") == container:
-            return _image_from_status(entry, container)
-    raise ImagePinError(f"the pod status has no container {container!r}: the pod is not running yet")
+    from hyperloom.measure.stack_identity import StackProbeError, stack_identity
 
-
-def _image_from_status(entry: Mapping[str, object], container: str) -> ActiveImage:
-    image_id = str(entry.get("imageID") or "")
-    for scheme in _ID_SCHEMES:
-        image_id = image_id.removeprefix(scheme)
-    match = _DIGEST_IN_ID_RE.search(image_id)
-    if match is None:
-        raise ImagePinError(f"the imageID of container {container!r} carries no sha256 digest")
-    return _image(str(entry.get("image") or image_id.rsplit("@", 1)[0]), match.group(1))
+    if any(environ.get(var) for var in (IMAGE_REF_VAR, IMAGE_DIGEST_VAR)):
+        return PinnedImage(active_image(environ), None)
+    try:
+        stack = stack_identity(framework)
+    except StackProbeError as exc:
+        raise ImagePinError(
+            f"{IMAGE_REF_VAR} and {IMAGE_DIGEST_VAR} are not set and this machine's software stack cannot be"
+            f" identified in their place: {exc}"
+        ) from exc
+    image = ActiveImage(ref=stack.ref, digest=stack.digest)
+    environ.update(image.env())
+    return PinnedImage(image, stack)

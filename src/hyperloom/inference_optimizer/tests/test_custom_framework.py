@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 import yaml
@@ -46,7 +47,7 @@ class TestEntrypointAndCheckout:
 
     def test_the_lone_script_in_the_directory_is_the_entrypoint(self, tmp_path, monkeypatch):
         """What an operator with one script for one machine actually has."""
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         scripts = tmp_path / "scripts"
         scripts.mkdir()
@@ -54,11 +55,11 @@ class TestEntrypointAndCheckout:
         monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(scripts))
 
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert bench["benchmark_script"] == str(scripts / "run_whatever.sh")
 
     def test_the_runner_suffixed_script_wins_over_a_sibling(self, tmp_path, monkeypatch):
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         scripts = tmp_path / "scripts"
         scripts.mkdir()
@@ -67,12 +68,12 @@ class TestEntrypointAndCheckout:
         monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(scripts))
 
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert bench["benchmark_script"] == str(scripts / "custom_mi355x.sh")
 
     def test_a_family_board_resolves_its_own_name_not_the_family_one(self, tmp_path, monkeypatch):
         """The suffix is the board itself: mi325x is not folded into mi300x."""
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         scripts = tmp_path / "scripts"
         scripts.mkdir()
@@ -81,12 +82,12 @@ class TestEntrypointAndCheckout:
         monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(scripts))
 
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi325x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi325x", explicit_benchmark_script=False)
         assert bench["benchmark_script"] == str(scripts / "custom_mi325x.sh")
 
     def test_an_ambiguous_directory_picks_nothing(self, tmp_path, monkeypatch):
         """Two unnamed scripts is a question, not a default; let it surface."""
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         scripts = tmp_path / "scripts"
         scripts.mkdir()
@@ -95,11 +96,26 @@ class TestEntrypointAndCheckout:
         monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(scripts))
 
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        assert "benchmark_script" not in bench
+
+    def test_a_machine_nothing_names_picks_no_board_suffixed_script(self, tmp_path, monkeypatch):
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
+
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        (scripts / "custom_mi355x.sh").write_text("#!/bin/sh\n")
+        (scripts / "other.sh").write_text("#!/bin/sh\n")
+        monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(scripts))
+        monkeypatch.delenv("GPU_TYPE", raising=False)
+        monkeypatch.delenv("RUNNER_TYPE", raising=False)
+
+        bench, envs = self._bench(), {}
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type=None, explicit_benchmark_script=False)
         assert "benchmark_script" not in bench
 
     def test_an_explicit_script_is_never_overwritten(self, tmp_path, monkeypatch):
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         scripts = tmp_path / "scripts"
         scripts.mkdir()
@@ -107,12 +123,12 @@ class TestEntrypointAndCheckout:
         monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(scripts))
 
         bench = {"framework": "custom", "benchmark_script": "/chosen/by/operator.sh"}
-        we.apply_scriptable_runtime_defaults(bench, {}, gpu_type="mi355x", explicit_benchmark_script=True)
+        fr.apply_scriptable_runtime_defaults(bench, {}, gpu_type="mi355x", explicit_benchmark_script=True)
         assert bench["benchmark_script"] == "/chosen/by/operator.sh"
 
     def test_the_checkout_reaches_the_orchestrator_env(self, tmp_path, monkeypatch):
         """PolicyGate reads os.environ; a path only in the YAML is invisible."""
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         repo = tmp_path / "my-framework"
         repo.mkdir()
@@ -124,53 +140,53 @@ class TestEntrypointAndCheckout:
         monkeypatch.setenv("FRAMEWORK_REPO_PATH", str(repo))
 
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert envs["CUSTOM_REPO_PATH"] == str(repo)
         assert envs["CUSTOM_DIR"] == str(repo)
         assert os.environ.get("CUSTOM_REPO_PATH") == str(repo)
-        # The generic name has to travel in the config, not just os.environ: a Ray worker inherits the raylet's
-        # environment from whenever it booted, and a stale checkout there wins over anything published afterwards.
+        # The generic name has to travel in the config, not just os.environ: a child process that inherits a stale
+        # checkout from its parent would otherwise keep that path over anything published afterwards.
         assert envs["FRAMEWORK_REPO_PATH"] == str(repo)
 
     def test_extra_env_pins_reach_the_benchmark_config(self, monkeypatch):
         """The operator's only channel for their own knobs has to land in envs."""
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         monkeypatch.setenv("INFERENCE_OPTIMIZER_EXTRA_ENV", '{"MYFW_STEPS": "50", "MYFW_CKPT": "/w/x.pt"}')
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert envs["MYFW_STEPS"] == "50"
         assert envs["MYFW_CKPT"] == "/w/x.pt"
 
     def test_a_config_value_outranks_an_extra_env_pin(self, monkeypatch):
         """setdefault, not overwrite: a variant's override still has to win."""
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         monkeypatch.setenv("INFERENCE_OPTIMIZER_EXTRA_ENV", '{"MYFW_STEPS": "50"}')
         bench, envs = self._bench(), {"MYFW_STEPS": "4"}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert envs["MYFW_STEPS"] == "4"
 
     def test_an_unparseable_pin_does_not_take_the_run_down(self, monkeypatch):
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         monkeypatch.setenv("INFERENCE_OPTIMIZER_EXTRA_ENV", "{not json")
         bench, envs = self._bench(), {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert envs == {}
 
     def test_extra_env_pins_stay_out_of_other_frameworks(self, monkeypatch):
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         monkeypatch.setenv("INFERENCE_OPTIMIZER_EXTRA_ENV", '{"MYFW_STEPS": "50"}')
         envs: dict = {}
-        we.apply_scriptable_runtime_defaults(
+        fr.apply_scriptable_runtime_defaults(
             {"framework": "xdit"}, envs, gpu_type="mi355x", explicit_benchmark_script=False
         )
         assert "MYFW_STEPS" not in envs
 
     def test_the_helpers_stay_inert_for_other_frameworks(self, tmp_path, monkeypatch):
-        from hyperloom.orchestrator.actions.executors import _workload_envs as we
+        from hyperloom.orchestrator.actions.executors.workload import _framework_runtime as fr
 
         scripts = tmp_path / "scripts"
         scripts.mkdir()
@@ -179,7 +195,7 @@ class TestEntrypointAndCheckout:
 
         bench = {"framework": "xdit"}
         envs: dict = {}
-        we.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
+        fr.apply_scriptable_runtime_defaults(bench, envs, gpu_type="mi355x", explicit_benchmark_script=False)
         assert "CUSTOM_REPO_PATH" not in envs
         assert "custom_mi355x.sh" not in str(bench.get("benchmark_script") or "")
 
@@ -188,13 +204,15 @@ class TestMeasurementContract:
     """What replaces the hand-written blacklists for an operator's workload."""
 
     def _grid(self, payload):
-        from hyperloom.orchestrator.actions.executors.explore import _grid_variants_from_payload
+        from hyperloom.orchestrator.actions.executors.explore_prefilter.grid_payload import grid_variants_from_payload
 
-        return _grid_variants_from_payload(payload)
+        return grid_variants_from_payload(payload)
 
     def test_overwriting_a_pinned_env_is_dropped(self):
         """Same output, different measurement: the quality gate cannot see it."""
-        from hyperloom.orchestrator.actions.executors.explore import filter_operator_pinned_envs
+        from hyperloom.orchestrator.actions.executors.explore_prefilter.launch_filters import (
+            filter_operator_pinned_envs,
+        )
 
         grid = self._grid([{"name": "halve_repeats", "extra_envs": {"MYFW_REPEATS": "1"}}])
         kept, dropped = filter_operator_pinned_envs(grid, {"MYFW_REPEATS": 3})
@@ -202,7 +220,9 @@ class TestMeasurementContract:
         assert "MYFW_REPEATS" in dropped[0][1]
 
     def test_adding_an_unpinned_env_is_the_point_of_exploring(self):
-        from hyperloom.orchestrator.actions.executors.explore import filter_operator_pinned_envs
+        from hyperloom.orchestrator.actions.executors.explore_prefilter.launch_filters import (
+            filter_operator_pinned_envs,
+        )
 
         grid = self._grid([{"name": "new_knob", "extra_envs": {"MYFW_CACHE": "1"}}])
         kept, dropped = filter_operator_pinned_envs(grid, {"MYFW_REPEATS": 3})
@@ -210,14 +230,18 @@ class TestMeasurementContract:
         assert dropped == []
 
     def test_the_key_match_ignores_case(self):
-        from hyperloom.orchestrator.actions.executors.explore import filter_operator_pinned_envs
+        from hyperloom.orchestrator.actions.executors.explore_prefilter.launch_filters import (
+            filter_operator_pinned_envs,
+        )
 
         grid = self._grid([{"name": "lower", "extra_envs": {"myfw_repeats": "1"}}])
         kept, _ = filter_operator_pinned_envs(grid, {"MYFW_REPEATS": 3})
         assert kept == []
 
     def test_a_baseline_that_pins_nothing_constrains_nothing(self):
-        from hyperloom.orchestrator.actions.executors.explore import filter_operator_pinned_envs
+        from hyperloom.orchestrator.actions.executors.explore_prefilter.launch_filters import (
+            filter_operator_pinned_envs,
+        )
 
         grid = self._grid([{"name": "anything", "extra_envs": {"MYFW_X": "1"}}])
         kept, dropped = filter_operator_pinned_envs(grid, {})
@@ -225,7 +249,9 @@ class TestMeasurementContract:
 
     def test_a_config_replay_carries_the_pinned_values_by_construction(self):
         """It reproduces a measured config; reading that as an edit strands it."""
-        from hyperloom.orchestrator.actions.executors.explore import filter_operator_pinned_envs
+        from hyperloom.orchestrator.actions.executors.explore_prefilter.launch_filters import (
+            filter_operator_pinned_envs,
+        )
 
         grid = self._grid(
             [
@@ -270,6 +296,7 @@ class TestMeasurementContract:
         assert [gv.name for gv in rnd.grid] == expected
 
 
+@pytest.mark.usefixtures("process_environ")
 class TestLaunchValidation:
     def _args(self, **kw):
         from argparse import Namespace
@@ -342,26 +369,50 @@ class TestLaunchValidation:
             _apply_operator_supplied_paths(args, "xdit")
         assert exc.value.code == 2
 
-    def test_an_exported_env_outranks_the_flag(self, monkeypatch, tmp_path):
-        """Matches every other path override in the loop."""
+    @pytest.mark.parametrize("stale_env", ["FRAMEWORK_REPO_PATH", "SGLANG_REPO_PATH", "SGLANG_DIR"])
+    def test_the_flag_outranks_a_stale_export(self, monkeypatch, tmp_path, stale_env):
+        """The tree the session patches is the one the flag names, whatever alias a stale export used."""
         from hyperloom.inference_optimizer.cli.session_setup import _apply_operator_supplied_paths
+        from hyperloom.inference_optimizer.framework_paths import (
+            resolve_framework_tree,
+            resolve_session_framework_root,
+        )
 
-        repo = tmp_path / "fw"
-        repo.mkdir()
-        monkeypatch.setenv("FRAMEWORK_REPO_PATH", "/already/exported")
-        monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", "/already/exported")
+        old, repo, scripts = tmp_path / "old", tmp_path / "fw", tmp_path / "sc"
+        for path in (old, repo, scripts):
+            path.mkdir()
+        for name in ("FRAMEWORK_REPO_PATH", "SGLANG_REPO_PATH", "SGLANG_DIR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(stale_env, str(old))
+        monkeypatch.setenv("HYPERLOOM_BYPASS_SCRIPTS_DIR", str(old))
+        monkeypatch.setenv("FRAMEWORK", "sglang")
         args = self._args()
         args.framework_path = str(repo)
+        args.benchmark_scripts_dir = str(scripts)
 
-        _apply_operator_supplied_paths(args, "custom")
-        assert os.environ["FRAMEWORK_REPO_PATH"] == "/already/exported"
+        _apply_operator_supplied_paths(args, "sglang")
+        assert Path(resolve_session_framework_root()) == repo.resolve()
+        assert Path(resolve_framework_tree("sglang")) == repo.resolve()
+        assert os.environ["FRAMEWORK_REPO_PATH"] == str(repo.resolve())
+        assert os.environ["HYPERLOOM_BYPASS_SCRIPTS_DIR"] == str(scripts.resolve())
 
-    def test_an_exported_xdit_model_name_outranks_the_flag(self, monkeypatch):
-        """XDIT_MODEL_NAME follows the same env-wins rule as the path overrides."""
+    def test_a_prefixed_export_is_published_under_the_generic_name_too(self, monkeypatch, tmp_path):
+        """Native builds and the compile layout read only ``FRAMEWORK_REPO_PATH``."""
         from hyperloom.inference_optimizer.cli.session_setup import _apply_operator_supplied_paths
 
-        monkeypatch.setenv("XDIT_MODEL_NAME", "black-forest-labs/FLUX.2-dev")
-        _apply_operator_supplied_paths(self._args(xdit_model_name="stale/override"), "xdit")
+        for name in ("FRAMEWORK_REPO_PATH", "LLAMACPP_REPO_PATH", "LLAMACPP_DIR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("LLAMACPP_REPO_PATH", str(tmp_path))
+        monkeypatch.setenv("FRAMEWORK", "llamacpp")
+
+        _apply_operator_supplied_paths(self._args(), "llamacpp")
+        assert os.environ["FRAMEWORK_REPO_PATH"] == os.environ["LLAMACPP_DIR"] == str(tmp_path)
+
+    def test_the_xdit_model_name_flag_outranks_an_export(self, monkeypatch):
+        from hyperloom.inference_optimizer.cli.session_setup import _apply_operator_supplied_paths
+
+        monkeypatch.setenv("XDIT_MODEL_NAME", "stale/model")
+        _apply_operator_supplied_paths(self._args(xdit_model_name="black-forest-labs/FLUX.2-dev"), "xdit")
         assert os.environ["XDIT_MODEL_NAME"] == "black-forest-labs/FLUX.2-dev"
 
 
@@ -420,6 +471,7 @@ class TestEntrypointFailFast:
         _require_custom_entrypoint("xdit", gpu_type="mi300x")
 
 
+@pytest.mark.usefixtures("process_environ")
 class TestResumeReappliesOperatorPaths:
     def _args(self, **kw):
         from argparse import Namespace

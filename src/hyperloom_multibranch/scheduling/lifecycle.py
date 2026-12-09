@@ -7,8 +7,8 @@ PRELUDE roots the session and measures its baseline (:mod:`.prelude`); EXPLORE t
 test and one CLOSE grace are left before the deadline. EXPLORE and CLOSE score the branches with the frontier's
 defaults for the session's budget. Once the baseline is established, a session with an RSI archive plays the
 scheduling playbook ``--playbook`` asks for, the champion of the pool beside it or a playbook on trial, as the session's id draws under
-``auto``, recorded under ``playbook`` in ``policy_versions``. The FINAL candidates are fixed while every branch still stands,
-then exploration ends and FINAL validates them. With the review on, a session whose component agents are given a map pauses before their branches open until a person approves it (:mod:`.review`); the pause moves the
+``auto``, recorded under ``playbook`` in ``policy_versions``. EXPLORE ends exploration itself, the specialist branches first
+(:meth:`Explorer.run <hyperloom_multibranch.scheduling.explore.Explorer.run>`); the FINAL candidates are read after that and FINAL validates them. With the review on, a session whose component agents are given a map pauses before their branches open until a person approves it (:mod:`.review`); the pause moves the
 deadline, and EXPLORE's end, by its length. A map a mapping branch makes is reviewed in EXPLORE, while the clock runs,
 and its shares open only with ``--agent-share-minutes`` left before their cutoff. A failed PRELUDE, a run asked to stop once its component agents' directions are mapped,
 a map a person rejected, an EXPLORE that ran out of cards to measure on, a stop signal, the session deadline
@@ -19,14 +19,9 @@ unwinding of the cancelled phases and CLOSE share it. An unhandled error brings 
 starts, and so does a first signal that arrives during CLOSE; CLOSE is cut short if it still runs then. A second signal,
 whenever it arrives, cuts the unwinding and CLOSE short at once. A CLOSE cut short releases what the session holds,
 closing the toolbox within its own short bound and killing every registered process, and writes the report.
-A session that ended before FINAL, killed with its machine before CLOSE included, is read back by
-:func:`~hyperloom_multibranch.scheduling.resumption.persisted_run` and taken up again by :meth:`Session.finish`, which
-runs FINAL and CLOSE alone on a budget that is already spent, carrying the stop reason that session ended with: the
-roster and the branches are the ones that session persisted, and only its report, dashboard and breakdown are written
-again. One that ended before PRELUDE recorded its baseline
-(:func:`recorded_baseline`) has no candidate: the finish withdraws its unfinished tests and CLOSE reports why nothing was
-chosen. One whose PRELUDE recorded its baseline can be continued instead, without PRELUDE, by :meth:`Session.resume`
-(:mod:`~hyperloom_multibranch.scheduling.resumption`).
+A session that ended before FINAL, killed with its machine before CLOSE included, is taken up again by
+:meth:`Session.finish` (FINAL and CLOSE alone) or, once PRELUDE recorded its baseline, continued by
+:meth:`Session.resume` (:mod:`~hyperloom_multibranch.scheduling.resumption`).
 """
 
 from __future__ import annotations
@@ -35,16 +30,16 @@ import asyncio
 import contextlib
 import logging
 import math
+import os
 from collections.abc import Awaitable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from hyperloom.common.outside_facts.image_check import ImageCheckReport, run_image_check
 from hyperloom.common.outside_facts.rule_pack import rule_pack_identity
 from hyperloom.measure.compile import LocalBlobStore
-from hyperloom.measure.versions import socket_versions
+from hyperloom.measure.runner.native.server_options import inventory_path, read_inventory
 from hyperloom_multibranch.contracts.fork import ShareRequest
 from hyperloom_multibranch.contracts.blackboard import INTEGRATION_BRANCH, Role, Writer
 from hyperloom_multibranch.contracts.blackboard.records import LineageEvent, ManifestFingerprint
@@ -67,7 +62,8 @@ from hyperloom_multibranch.blackboard.rsi.playbook import (
     drawn_challenger,
     session_playbook,
 )
-from hyperloom_multibranch.blackboard.rsi.session import FRONTIER_LOG, archived_history
+from hyperloom_multibranch.blackboard.rsi.archive import longest_root_test_seconds
+from hyperloom_multibranch.blackboard.rsi.session import archived_history
 from hyperloom_multibranch.scheduling.agent_map import SharedMap
 from hyperloom_multibranch.scheduling.agent_plans import (
     AGENT_SOURCES_UNREAD,
@@ -92,21 +88,32 @@ from hyperloom_multibranch.scheduling.budget import explore_gpu_seconds
 from hyperloom_multibranch.scheduling.checkpoint_tally import CheckpointScope
 from hyperloom_multibranch.scheduling.close import CloseReport, Closer
 from hyperloom_multibranch.scheduling.context import SchedulerContext
-from hyperloom_multibranch.scheduling.dashboard import SessionDashboard
 from hyperloom_multibranch.scheduling.decisions import Decision, DecisionKind, DecisionLog, downtime_until
 from hyperloom_multibranch.scheduling.events import IntegrationProfiler, SessionEvents
 from hyperloom_multibranch.scheduling.explore import Explorer, ExploreWindow, Steering
+from hyperloom_multibranch.blackboard.knowledge.breakdown import claw_session_id, leg_claw_session_id
 from hyperloom_multibranch.scheduling.exports import CloseAuthoring, ExportServices, ExportSources, SessionExports
-from hyperloom_multibranch.scheduling.final import FinalCandidates, FinalSelector, session_candidates
+from hyperloom_multibranch.scheduling.final import (
+    ConcSweep,
+    FinalCandidates,
+    FinalSelector,
+    SweepPlan,
+    session_candidates,
+    sweep_tests_at_once,
+)
 from hyperloom_multibranch.scheduling.forks import ForkDesk
 from hyperloom_multibranch.scheduling.integrator import BundlingIntegrator, Integrator, LlmPatchResolver, MergeRecords
 from hyperloom_multibranch.scheduling.judge import GRACE_KEY, Judge, session_grace
-from hyperloom_multibranch.scheduling.judge_prompt import JUDGE_PROMPT_VERSION, PLAYBOOK_JUDGE_PROMPT_VERSION
+from hyperloom_multibranch.scheduling.judge_prompt import (
+    AGENTX_JUDGE_PROMPT_VERSION,
+    AGENTX_PLAYBOOK_JUDGE_PROMPT_VERSION,
+    JUDGE_PROMPT_VERSION,
+    PLAYBOOK_JUDGE_PROMPT_VERSION,
+)
 from hyperloom_multibranch.scheduling.launch_isolation import LaunchIsolation
 from hyperloom_multibranch.scheduling.llm import recorded
 from hyperloom_multibranch.scheduling.manifest import (
     CodeVersion,
-    ImageCheckSummary,
     SessionManifest,
     code_version,
     read_manifest,
@@ -121,6 +128,7 @@ from hyperloom_multibranch.scheduling.prelude import (
     WarmStartSource,
 )
 from hyperloom_multibranch.scheduling.reference import copy_references
+from hyperloom_multibranch.toolbox.quality_reference import session_quality_reference
 from hyperloom_multibranch.scheduling.review import (
     MADE_BY_USER,
     POLL_SECONDS,
@@ -137,7 +145,7 @@ from hyperloom_multibranch.scheduling.review import (
 )
 from hyperloom_multibranch.scheduling.root_shares import RootShares, ShareSources, root_shares
 from hyperloom_multibranch.scheduling.requests import SessionChecks, SessionTests
-from hyperloom_multibranch.scheduling.resumption import recorded_baseline
+from hyperloom_multibranch.scheduling.resumption import ResumeDeadline, recorded_baseline
 from hyperloom_multibranch.scheduling.roster import QUOTA_POLICY_VERSION, Roster, final_quota
 from hyperloom_multibranch.scheduling.settings import PlaybookMode, RunSettings
 from hyperloom_multibranch.scheduling.stops import (
@@ -182,14 +190,25 @@ POLICY_VERSIONS = {
     "scheduling": policy_version(SCHEDULING_POLICY),
 }
 #: The ``policy_versions`` key of the judge prompt's version: :data:`PLAYBOOK_JUDGE_PROMPT_VERSION` in a session that
-#: plays a scheduling playbook, :data:`JUDGE_PROMPT_VERSION` in one that plays none.
+#: plays a scheduling playbook, :data:`JUDGE_PROMPT_VERSION` in one that plays none, and their AgentX versions in an
+#: AgentX session; a scriptable session is judged with the InferenceX prompts.
 JUDGE_PROMPT_KEY = "judge_prompt"
+#: The judge prompt's version by whether the session plays a playbook and by its workload's kind.
+_JUDGE_PROMPT_VERSIONS = {
+    (False, WorkloadKind.INFERENCEX): JUDGE_PROMPT_VERSION,
+    (True, WorkloadKind.INFERENCEX): PLAYBOOK_JUDGE_PROMPT_VERSION,
+    (False, WorkloadKind.AGENTX): AGENTX_JUDGE_PROMPT_VERSION,
+    (True, WorkloadKind.AGENTX): AGENTX_PLAYBOOK_JUDGE_PROMPT_VERSION,
+    (False, WorkloadKind.SCRIPTABLE): JUDGE_PROMPT_VERSION,
+    (True, WorkloadKind.SCRIPTABLE): PLAYBOOK_JUDGE_PROMPT_VERSION,
+}
 #: The ``policy_versions`` key of the RSI lesson pool's digest as the specialists' recall read it, empty for no pool:
 #: two sessions of one build that were shown different past lessons differ here.
 LESSONS_KEY = "lessons"
 #: Seconds in a minute, the unit of the agents' time options.
 MINUTE = 60.0
 CUT_SHORT = "CLOSE was cut short after a stop signal"
+CONC_SWEEP = "conc_sweep"
 NO_CARDS_LEFT = "the toolbox has fewer usable cards than one test needs, so FINAL could not run"
 #: Why FINAL over a session that ended before its baseline was recorded chose nothing.
 NO_BASELINE = "no candidate: the session ended before PRELUDE recorded its baseline, so FINAL had nothing to validate"
@@ -202,9 +221,16 @@ class Session:
     """Wires one session's scheduler, integrator and blackboard handles onto the peers ``peer_factory`` builds."""
 
     def __init__(
-        self, settings: RunSettings, peer_factory: PeerFactory, host: SessionHost, services: SessionServices
+        self,
+        settings: RunSettings,
+        peer_factory: PeerFactory,
+        host: SessionHost,
+        services: SessionServices,
+        *,
+        test_points: int = 1,
     ) -> None:
         self._settings = settings
+        self._test_points = test_points
         self._layout, self._processes, self._clock = host.layout, host.processes, host.clock
         self._open_records()
         desk = ForkDesk(self._roster, self._decisions, self._clock)
@@ -229,6 +255,7 @@ class Session:
         self._briefs = peers.briefs
         self._base_image_digest = peers.base_image_digest
         tests = SessionTests(peers.toolbox, self._clock)
+        self._tests = tests
         checks = SessionChecks(tests, peers.gate, peers.regression)
         self._metric = settings.workload.metric
         self._budget_seconds = budget_seconds(settings.max_hours)
@@ -248,7 +275,6 @@ class Session:
         self._selector = FinalSelector(checks, settings.workload, final_quota(settings.caps).global_concurrency)
         self._signals = StopSignals()
         self._in_final = False
-        self._image_check: ImageCheckReport | None = None
         self._agent_isolation: LaunchIsolation | None = peers.isolation
         # The budget and hard stop the session's deadline is read from, which a person's review moves by its length
         # (_extend); while the review is pending the deadline does not pass.
@@ -257,8 +283,6 @@ class Session:
         self._reviewing = False
 
     def _open_records(self) -> None:
-        """The scheduler's blackboard handle, the roster, the decision log and the blob store, on the session's layout."""
-
         layout, clock = self._layout, self._clock
         self._blackboard = LocalBlackboard(layout.blackboard, Writer(Role.SCHEDULER, SCHEDULER_WRITER), clock=clock.now)
         self._roster = Roster(self._settings.caps, layout.roster, clock)
@@ -289,12 +313,10 @@ class Session:
             settings.agent_share_minutes,
             settings.inferencex_commit,
             settings.agentx_early_stop,
-            make_before_break=settings.make_before_break,
+            test_points=self._test_points,
         )
 
     def _map_calls(self) -> MapCalls:
-        """What a mapping branch's map session calls back: :meth:`_map_start` and :meth:`_map_split`."""
-
         from hyperloom_multibranch.specialist.map_session import MapCalls
 
         return MapCalls(self._map_start, self._map_split)
@@ -324,12 +346,14 @@ class Session:
             self._open_integration,
             self._integrator.replay_champion,
             profiler.profile_root,
+            session_quality_reference(self._layout.toolbox, self._settings.workload.kind),
         )
         return Prelude(self._context, prelude_services, warm_start=warm_start)
 
     def _build_integrator(self, repo: ExperimentRepo, checks: SessionChecks, services: SessionServices) -> Integrator:
         """The integrator, writing as itself to the blackboard and the merge log, with the LLM patch resolver whose
-        spend the scheduler records."""
+        spend the scheduler records and the option inventory the peers laid in the toolbox directory, when they
+        laid one."""
 
         merger = LocalBlackboard(
             self._layout.blackboard, Writer(Role.INTEGRATOR, INTEGRATOR_WRITER), clock=self._clock.now
@@ -341,7 +365,11 @@ class Session:
         )
         records = MergeRecords(merger, DecisionLog(self._layout.merges, self._clock))
         integrator = BundlingIntegrator if self._settings.workload.bundles_merges else Integrator
-        return integrator(records, repo, checks, resolver, self._clock)
+        built = integrator(records, repo, checks, resolver, self._clock)
+        laid = inventory_path(self._layout.toolbox)
+        if laid is not None:
+            built.options = read_inventory(laid)
+        return built
 
     def _open_llm_roles(self, services: SessionServices) -> None:
         """The judge, and the playbook author and the curator CLOSE asks, each recording its spend on the blackboard."""
@@ -358,10 +386,7 @@ class Session:
         ``explore_cap`` (a :data:`~.budget.ExploreCap`, a hosted run's grant's) says, when it is given.
 
         The scheduler records itself before the first phase, so the directory says the session is running from the
-        start and a recovery over it is refused while it is. The image check then compares the rule pack's outside
-        facts with this environment, off the event loop; its summary goes into the manifest and CLOSE attaches the
-        whole report. Under ``HYPERLOOM_IMAGE_CHECK=strict`` a failing fact raises :class:`ImageCheckFailed` here,
-        before the manifest is written and before any phase or CLOSE runs. How the peers isolate the agents and tests
+        start and a recovery over it is refused while it is. How the peers isolate the agents and tests
         they launch goes into the manifest and the report. The reference material the run was given is copied in before
         the manifest, so the manifest the session writes describes a directory that already holds it.
         """
@@ -369,10 +394,8 @@ class Session:
         budget = SessionBudget.from_hours(self._settings.max_hours, self._clock.now())
         self._explore_cap = explore_cap
         self._processes.record_scheduler()
-        image_check = await asyncio.to_thread(run_image_check)
-        self._image_check = image_check
         await asyncio.to_thread(copy_references, self._settings.references, self._layout.reference)
-        self._write_manifest(budget, await asyncio.to_thread(code_version), image_check)
+        self._write_manifest(budget, await asyncio.to_thread(code_version))
         hard_stop = HardStop(budget, self._clock)
         aborted = SessionOutcome(SessionStopReason.ABORTED, None, None, "")
         return await self._run_and_close(self._phases(budget), aborted, budget, hard_stop)
@@ -380,7 +403,8 @@ class Session:
     async def finish(self, ended: SessionStopReason, *, restart: bool = False) -> SessionOutcome:
         """Run FINAL and CLOSE over the directory a session that ended for ``ended`` before FINAL left behind, and
         report as that session would have; the manifest and the blackboard that session wrote are this one's input, so
-        this opens no session of its own and only its report, dashboard and breakdown are written again. It ends for
+        this opens no session of its own and only its report and breakdown are written again, and the manifest,
+        which names the Claw session this leg runs under (:meth:`_write_leg_manifest`). It ends for
         ``ended`` however FINAL goes: the session did not run its course, and a FINAL run after the fact does not
         make it so; except that for the ``restart`` of a hosted run, which its host starts again after a preemption, a
         FINAL that chose ends it for ``finished_after_restart`` when ``ended`` is not in :data:`COMPLETED_REASONS`.
@@ -395,7 +419,9 @@ class Session:
 
         landed = await recorded_baseline(self._blackboard) is not None
         candidates = await self._final_candidates() if landed else None
-        self._agent_isolation = read_manifest(self._layout.manifest).agent_isolation
+        manifest = read_manifest(self._layout.manifest)
+        self._agent_isolation = manifest.agent_isolation
+        self._write_leg_manifest(manifest)
         total = budget_seconds(self._settings.max_hours)
         budget = SessionBudget(self._clock.now() - total, total)
         self._in_final = True
@@ -404,13 +430,40 @@ class Session:
         work = self._no_final(ended) if candidates is None else self._final_phases(candidates, ended, restart)
         return await self._run_and_close(work, ending, budget, hard_stop)
 
+    async def conc_sweep(self, plan: SweepPlan, deadline_unix: float | None = None) -> dict[str, Any]:
+        """Sweep the closed session's root, and the commit FINAL chose where ``plan`` names one, over ``plan``'s points
+        on this session's toolbox, which takes up and withdraws what an earlier run left in its log first; a stop signal
+        ends the sweep, and the toolbox is released however it ends."""
+
+        baseline = await self._blackboard.baseline()
+        longest = longest_root_test_seconds(await self._blackboard.snapshot()) or 0.0
+        sweep = ConcSweep(
+            plan,
+            baseline.root_commit,
+            self._layout,
+            self._settings.workload,
+            self._tests,
+            sweep_tests_at_once(self._settings),
+            longest,
+            deadline_unix,
+        )
+        self._signals.install()
+        try:
+            await self._toolbox.start()
+            await self._toolbox.withdraw_all(CONC_SWEEP)
+            await self._toolbox.set_policy(final_quota(self._settings.caps))
+            return await sweep.run(self._signals.wait())
+        finally:
+            self._signals.uninstall()
+            await self._stopper.release(TOOLBOX_CLOSE_SECONDS)
+
     async def resume(
-        self, ended: SessionStopReason, deadline: float, explore_cap: ExploreCap | None = None
+        self, ended: SessionStopReason, deadline: ResumeDeadline, explore_cap: ExploreCap | None = None
     ) -> SessionOutcome:
         """Continue the session an earlier run left here, which ended for ``ended`` before FINAL, with EXPLORE, FINAL
         and CLOSE and no PRELUDE (:meth:`Prelude.landed`), up to ``deadline``, which the manifest keeps: the caller
-        decides whether the time the session was down is given back
-        (:func:`~hyperloom_multibranch.scheduling.resumption.deadline_after_downtime`) or not, so that its budget counts
+        decides whether the time the session was down is given back and ``--extend-hours`` added
+        (:func:`~hyperloom_multibranch.scheduling.resumption.resume_deadline`) or not, so that its budget counts
         from the original start (:func:`~hyperloom_multibranch.scheduling.hosted_run.hosted_resume_deadline`). That run's tests are withdrawn and its
         open branches stopped, the roster and the integration branch open again, and EXPLORE opens new branches on the
         integration head. ``explore_cap`` is :meth:`run`'s."""
@@ -418,20 +471,36 @@ class Session:
         budget = self._resumed_budget(ended, deadline)
         self._explore_cap = explore_cap
         self._processes.record_scheduler()
-        self._image_check = await asyncio.to_thread(run_image_check)
         hard_stop = HardStop(budget, self._clock)
         aborted = SessionOutcome(SessionStopReason.ABORTED, None, None, "")
         return await self._run_and_close(self._resumed_phases(budget, ended), aborted, budget, hard_stop)
 
-    def _resumed_budget(self, ended: SessionStopReason, deadline: float) -> SessionBudget:
+    def _resumed_budget(self, ended: SessionStopReason, deadline: ResumeDeadline) -> SessionBudget:
         """The session's budget up to ``deadline``, written to the manifest and recorded as a ``resume`` phase with the
-        time the session was down."""
+        time the session was down and the seconds ``--extend-hours`` added."""
 
         manifest = read_manifest(self._layout.manifest)
         downtime = downtime_until(self._layout.decisions, self._clock.now())
-        replace(manifest, deadline=deadline).write(self._layout.manifest)
-        self._phase("resume", ended=ended.value, downtime_seconds=downtime, deadline=deadline)
-        return SessionBudget(manifest.started_at, deadline - manifest.started_at)
+        self._write_leg_manifest(replace(manifest, deadline=deadline.until))
+        self._phase(
+            "resume",
+            ended=ended.value,
+            downtime_seconds=downtime,
+            extended_seconds=deadline.extended_seconds,
+            deadline=deadline.until,
+        )
+        return SessionBudget(manifest.started_at, deadline.until - manifest.started_at)
+
+    def _write_leg_manifest(self, manifest: SessionManifest) -> None:
+        """Write ``manifest`` for the leg this process runs over the session, a ``run --resume`` or a ``final-only``,
+        naming the Claw session that leg runs under (:func:`leg_claw_session_id`), the recorded one when it is given
+        none. A leg that relabels the session, a ``final-only`` over a closed one included, logs the old and the new
+        id."""
+
+        claw = leg_claw_session_id(manifest.claw_session_id, os.environ)
+        if claw != manifest.claw_session_id:
+            logger.info("the session's Claw session id changes from %s to %s", manifest.claw_session_id, claw)
+        replace(manifest, claw_session_id=claw).write(self._layout.manifest)
 
     async def _run_and_close(
         self, work: Awaitable[SessionOutcome], ending: SessionOutcome, budget: SessionBudget, hard_stop: HardStop
@@ -569,6 +638,7 @@ class Session:
             prelude.start_commit,
             explore_end,
             budget.deadline,
+            prelude.longest_root_test,
             explore_gpu_seconds(self._settings.max_gpu_hours),
             self._settings.max_llm_usd or math.inf,
             self._settings.user_directions,
@@ -579,23 +649,18 @@ class Session:
         )
         reason = await self._explorer().run(window)
         if reason is SessionStopReason.NO_MEASUREMENT_CARDS:
-            await self._stopper.end_exploration(reason)
             return SessionOutcome(reason, None, None, NO_CARDS_LEFT)
-        candidates = await self._final_candidates()
-        await self._stopper.end_exploration(reason)
-        return await self._final(candidates, reason)
+        return await self._final(await self._final_candidates(), reason)
 
     async def _record_versions(self) -> None:
         """The policy versions the session runs, once PRELUDE settled its playbook: in the manifest, and with the
-        sockets' and the prompts' versions in the session's fingerprint on the blackboard."""
+        prompts' versions in the session's fingerprint on the blackboard."""
 
         manifest = read_manifest(self._layout.manifest)
         replace(manifest, policy_versions=self._policy_versions()).write(self._layout.manifest)
-        sockets = await asyncio.to_thread(socket_versions)
         await self._blackboard.write_manifest_fingerprint(
             ManifestFingerprint(
                 activity=self._layout.session_id,
-                sockets=sockets,
                 prompt_versions=prompt_versions(),
                 policy_versions=self._policy_versions(),
             )
@@ -843,10 +908,8 @@ class Session:
         self, candidates: FinalCandidates, ended: SessionStopReason, restart: bool
     ) -> SessionOutcome:
         """FINAL alone over ``candidates``, inside the phases coroutine, so a failure still goes through CLOSE and
-        leaves a report; for ``restart`` see :meth:`finish`.
-
-        The toolbox takes the dead session's unfinished tests up again from its submit log when it starts, and they
-        belong to branches that are over: they are withdrawn, and the quota then admits FINAL's validation alone.
+        leaves a report; for ``restart`` see :meth:`finish`. The dead session's unfinished tests belong to branches that
+        are over: they are withdrawn (:meth:`_take_up`), so the quota admits FINAL's validation alone.
         """
 
         await self._take_up(ended)
@@ -858,9 +921,9 @@ class Session:
         return outcome
 
     async def _no_final(self, ended: SessionStopReason) -> SessionOutcome:
-        """No FINAL over a session that recorded no baseline: the toolbox takes the dead session's unfinished tests up
-        again from its submit log, which re-attaches a measurement still running, and withdraws them (:meth:`_take_up`),
-        so CLOSE ends their sandboxes instead of leaving them to hold the grant's slots until they time out."""
+        """No FINAL over a session that recorded no baseline: its unfinished tests, a measurement still running
+        included, are withdrawn (:meth:`_take_up`), so CLOSE ends their sandboxes instead of leaving them to hold the
+        grant's slots until they time out."""
 
         await self._take_up(ended)
         self._decisions.record(Decision(DecisionKind.FINAL, NO_BASELINE, detail={"chosen": None}))
@@ -900,19 +963,15 @@ class Session:
         learnings, play = self._briefs.learnings, self._play
         return {
             **POLICY_VERSIONS,
-            JUDGE_PROMPT_KEY: PLAYBOOK_JUDGE_PROMPT_VERSION if play is not None else JUDGE_PROMPT_VERSION,
+            JUDGE_PROMPT_KEY: _JUDGE_PROMPT_VERSIONS[play is not None, self._settings.workload.kind],
             GRACE_KEY: str(session_grace(play)),
             LESSONS_KEY: learnings.past_revision() if learnings is not None else "",
             **(play.versions() if play is not None else {}),
         }
 
     def _scoring(self) -> FrontierScoring:
-        log = self._layout.reports / FRONTIER_LOG
         rule = self._play.stop_rule if self._play is not None else None
-        return FrontierScoring(self._blackboard, self._policy, self._history, log, rule)
-
-    def _dashboard(self, scoring: FrontierScoring) -> SessionDashboard:
-        return SessionDashboard(self._blackboard, scoring, self._toolbox, self._metric, self._layout.dashboard)
+        return FrontierScoring(self._blackboard, self._policy, self._history, rule)
 
     def _explorer(self) -> Explorer:
         scoring = self._scoring()
@@ -920,8 +979,7 @@ class Session:
             self._judge,
             self._settings.judge_interval_seconds,
             scoring,
-            self._dashboard(scoring),
-            Widening(self._toolbox, self._roster, scoring.policy, self._settings.workload.tp),
+            Widening(self._toolbox, scoring.policy),
             self._similarity,
             self._events,
             self._lifecycle,
@@ -929,17 +987,15 @@ class Session:
             self._dev_leases,
             self._play,
             self._layout.manifest,
+            self._settings.workload,
         )
-        return Explorer(self._context, self._branches, self._integrator, steering)
+        return Explorer(self._context, self._branches, self._integrator, steering, self._stopper)
 
     def _closer(self) -> Closer:
-        dashboard = self._dashboard(self._scoring())
         sources = ExportSources(
             self._blackboard,
             self._repo,
             self._blobs,
-            dashboard,
-            self._image_check,
             self._briefs.warm,
             _checkpoint_scope(self._settings),
         )
@@ -963,8 +1019,6 @@ class Session:
         await self._branches.push_quota()
 
     def _reference_dirs(self) -> dict[str, Path]:
-        """Where the session keeps each reference the run was given, by name."""
-
         return {source.name: self._layout.reference / source.name for source in self._settings.references}
 
     def _reference_leads(self, profile: SessionProfile) -> tuple[ReferenceLead, ...]:
@@ -1043,7 +1097,7 @@ class Session:
     def _phase(self, name: str, **detail: object) -> None:
         self._decisions.record(Decision(DecisionKind.PHASE, name, detail=detail))
 
-    def _write_manifest(self, budget: SessionBudget, version: CodeVersion, image_check: ImageCheckReport) -> None:
+    def _write_manifest(self, budget: SessionBudget, version: CodeVersion) -> None:
         SessionManifest(
             code_version=version,
             rule_pack=dict(rule_pack_identity()),
@@ -1053,8 +1107,8 @@ class Session:
             settings=self._settings,
             metric=self._settings.workload.metric,
             policy_versions=self._policy_versions(),
-            image_check=ImageCheckSummary(image_check.summary()),
             agent_isolation=self._agent_isolation,
+            claw_session_id=claw_session_id(os.environ),
         ).write(self._layout.manifest)
 
 

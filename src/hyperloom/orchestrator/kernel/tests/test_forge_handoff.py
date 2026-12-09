@@ -10,7 +10,9 @@ from hyperloom.inference_optimizer.session.session_paths import (
     forge_cycle_dir,
     next_forge_attempt_dir,
 )
+from hyperloom.orchestrator.kernel.campaign_baseline import RepoBaseline
 from hyperloom.orchestrator.kernel.forge_handoff import build_workload_md, write_forge_handoff
+from kernelforge.workflows.rewrite_controller import read_handoff
 
 
 class _State(SimpleNamespace):
@@ -60,16 +62,17 @@ def test_write_forge_handoff_records_context_and_absolute_evidence_paths(tmp_pat
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     raw_trace = artifacts / "trace.json"
-    analysis_md = artifacts / "analysis.md"
+    analysis_md = artifacts / "digest.md"
     candidates = artifacts / "kernel_candidates.json"
-    source_resolution = artifacts / "kernel_source_resolution.json"
-    for path in (raw_trace, analysis_md, candidates, source_resolution):
+    ops, summary = artifacts / "ops.csv", artifacts / "trace_digest.json"
+    for path in (raw_trace, analysis_md, candidates, ops, summary):
         path.write_text("{}\n", encoding="utf-8")
 
     state = _state(
         last_profile_trace=str(raw_trace),
         last_trace_analyze={
             "trace_input": str(raw_trace),
+            "steady_state_trace": str(raw_trace),
             "analysis_md_path": str(analysis_md),
             "candidates_path": str(candidates),
             "trace_health_warnings": [{"code": "partial_trace", "message": "one source was unavailable"}],
@@ -78,7 +81,7 @@ def test_write_forge_handoff_records_context_and_absolute_evidence_paths(tmp_pat
     handoff_dir = write_forge_handoff(
         state,
         handoff_dir=tmp_path / "handoff",
-        repositories=(),
+        repositories={},
         env_spec={
             "config": {
                 "server_launch_flags": "--tp 8 --mem-fraction-static 0.9",
@@ -111,7 +114,8 @@ def test_write_forge_handoff_records_context_and_absolute_evidence_paths(tmp_pat
     assert str(raw_trace.resolve()) in evidence
     assert str(analysis_md.resolve()) in evidence
     assert str(candidates.resolve()) in evidence
-    assert str(source_resolution.resolve()) in evidence
+    assert f"Op table:** `{ops.resolve()}` (available)" in evidence
+    assert f"Digest summary:** `{summary.resolve()}` (available)" in evidence
     assert "partial_trace" in evidence
     assert not (handoff_dir / raw_trace.name).exists()
 
@@ -169,15 +173,15 @@ def test_trace_evidence_runtime_findings_not_available_without_current_best() ->
     assert _section(evidence, "Exposed Memcpy") == "```text\nnot available\n```\n"
 
 
-def test_trace_evidence_reports_exposed_memcpy_from_gpu_timeline(tmp_path: Path) -> None:
+def test_trace_evidence_reports_exposed_memcpy_from_the_digest_timeline(tmp_path: Path) -> None:
+    import json
+
     from hyperloom.orchestrator.kernel.forge_handoff import build_trace_evidence_md
 
-    analysis_md = tmp_path / "analysis.md"
-    analysis_md.write_text("| Compute % | 96.0% |\n", encoding="utf-8")
-    (tmp_path / "perf_report_csvs").mkdir()
-    (tmp_path / "perf_report_csvs" / "gpu_timeline.csv").write_text(
-        "type,time ms,percent\ncomputation_time,1295.08,96.05\nexposed_memcpy_time,40.5,3.0012\n", encoding="utf-8"
-    )
+    analysis_md = tmp_path / "digest.md"
+    analysis_md.write_text("## Executive Summary\n", encoding="utf-8")
+    timeline = {"span_ms": 1350.0, "exposed_memcpy_ms": 40.5}
+    (tmp_path / "trace_digest.json").write_text(json.dumps({"timeline": timeline}), encoding="utf-8")
 
     evidence = build_trace_evidence_md(_state(last_trace_analyze={"analysis_md_path": str(analysis_md)}))
 
@@ -196,8 +200,9 @@ def _gemm_row(kernel_id: str, name: str, a: str, b: str) -> dict:
     return {
         "kernel_id": kernel_id,
         "name": name,
+        "kernel_category": "GEMM" if "gemm" in name else "MoE",
         "gpu_pct": 12.5,
-        "input_shapes": [{"shape": a, "call_num": 10}, {"shape": b, "call_num": 10}],
+        "input_shapes": [{"inputs": [a, b], "call_num": 10}],
     }
 
 
@@ -290,14 +295,14 @@ def test_write_forge_handoff_survives_missing_trace_artifacts(tmp_path: Path) ->
         },
     )
 
-    handoff_dir = write_forge_handoff(state, handoff_dir=tmp_path / "handoff", repositories=())
+    handoff_dir = write_forge_handoff(state, handoff_dir=tmp_path / "handoff", repositories={})
 
     assert (handoff_dir / "workload.md").is_file()
     assert (handoff_dir / "serving-context.md").is_file()
     evidence = (handoff_dir / "trace-evidence.md").read_text(encoding="utf-8")
     assert f"`{missing_candidates.resolve()}` (missing)" in evidence
     assert "Profile raw trace:** not provided" in evidence
-    assert "Kernel source resolution:" in evidence
+    assert "Trace digest:** not provided" in evidence
 
 
 def test_each_kernel_entry_gets_its_own_attempt_directory(tmp_path: Path) -> None:
@@ -321,3 +326,26 @@ def test_a_foreign_directory_does_not_disturb_attempt_numbering(tmp_path: Path) 
     (cycle / "attempt-not-a-number").mkdir()
 
     assert next_forge_attempt_dir(session, 0) == cycle / "attempt-1"
+
+
+def test_the_handoff_names_the_installed_package_a_snapshot_is_served_from(tmp_path: Path) -> None:
+    """A checkout is served from itself; a snapshot of an installed package from that package, which the controller
+    reads back as the tree its campaign checkout has to stand in for."""
+    checkout = tmp_path / "aiter"
+    snapshot = tmp_path / "tree_snapshots" / "vllm.campaign"
+    installed = tmp_path / "site-packages" / "vllm"
+    for directory in (checkout, snapshot, installed):
+        directory.mkdir(parents=True)
+
+    handoff_dir = write_forge_handoff(
+        _state(),
+        handoff_dir=tmp_path / "handoff",
+        repositories={
+            str(checkout): RepoBaseline(commit="a" * 40, deploy_root=checkout),
+            str(snapshot): RepoBaseline(commit="b" * 40, deploy_root=installed),
+        },
+    )
+
+    bundle = read_handoff(handoff_dir)
+    assert bundle.repositories == (checkout.resolve(), snapshot.resolve())
+    assert bundle.served_trees == {snapshot.resolve(): installed}

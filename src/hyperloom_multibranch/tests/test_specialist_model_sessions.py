@@ -44,7 +44,7 @@ def test_a_branch_s_sessions_and_its_worktree_tools_share_one_worktree_on_one_so
     package.mkdir(parents=True)
     (package / "config.py").write_bytes(b"max_num_seqs = 128\n")
     installed = PackageBase("vllm", package, None, None)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     role = role_prompt(RoleWorkload("qwen3-8b on vllm, TP 1, concurrency 64"))
     command = AgentCommand("claude", "claude", model="claude-opus-5-5")
     setup = AgentSetup(command, role, {}, object(), object(), object(), object())
@@ -97,7 +97,7 @@ def test_a_branch_whose_task_names_an_agent_runs_it_on_ports_of_its_own_in_the_s
     package.mkdir(parents=True)
     (package / "config.py").write_bytes(b"max_num_seqs = 128\n")
     installed = PackageBase("vllm", package, None, None)
-    monkeypatch.setattr(worktree_module, "locate_installed_package", lambda _layout: installed)
+    monkeypatch.setattr(worktree_module, "locate_source", lambda _layout: installed)
     setup = AgentSetup(AgentCommand("claude", "claude"), "role", {}, object(), object(), object(), object())
     base = SourceBase(tmp_path / "MB-source")
 
@@ -309,15 +309,17 @@ def test_where_bubblewrap_sandboxes_an_agent_its_sandbox_writes_its_branch_s_tre
     (tmp_path / "branch" / "session").mkdir(parents=True)
     place = BranchPlace(worktree, object(), tmp_path / "branch" / "session")
     sandboxes = LocalAgentSandboxes(object(), choose=choose)
-    lease = BranchLease("lease-1", "a1", (6,), tmp_path / "lease-1", {}, 1)
+    lease = BranchLease("lease-1", "a1", (6,), tmp_path / "lease-1", {"ROCPROFILER_QUEUE_INTERPOSITION": "0"}, 1)
 
     sandbox = sandboxes.sandbox("a1", place, worktree.path / "python", lease)
     try:
         home = place.workspace / "sandbox" / "home"
+        env = sandbox.env({})
         assert sandbox.isolation is isolation and sandbox.paths.home == home
         assert sandbox.paths.writable == (place.workspace, worktree.path, git_dir), "the agent commits in its worktree"
         assert sandbox.paths.readable == (*worktree.linked, objects, tmp_path / "tools")
-        assert sandboxes.claude_config(place) == home / ".claude" == Path(sandbox.env({})["CLAUDE_CONFIG_DIR"])
+        assert sandboxes.claude_config(place) == home / ".claude" == Path(env["CLAUDE_CONFIG_DIR"])
+        assert env["ROCPROFILER_QUEUE_INTERPOSITION"] == "0", "the agent's commands start from its lease's environment"
     finally:
         asyncio.run(sandbox.stop())
     assert len(asked) == 1, "the session asks once how its sandboxes run"

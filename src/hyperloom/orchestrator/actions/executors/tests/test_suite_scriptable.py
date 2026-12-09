@@ -20,7 +20,7 @@ from hyperloom.orchestrator.actions.executors.tests.test_suite_config import (
     _point,
     _settings,
 )
-from inference_suite import LaunchQuery, scriptable_base
+from inference_suite import LaunchQuery, SourceSnapshot, resolve_base, scriptable_base
 from inference_suite.contracts import (
     BaseLaunch,
     ConfigError,
@@ -33,6 +33,8 @@ from inference_suite.contracts import (
     WorkloadKind,
 )
 from inference_suite.frameworks import Framework, FrameworkKind, framework_facts
+from inference_suite.recipe.resolve import UnreadSource
+from inference_suite.recipe.user_file import parse_user_file
 
 
 def _script_base(framework: str, script: str | None = None) -> BaseLaunch:
@@ -50,7 +52,7 @@ def _scriptable_point(framework: str, **envs: str) -> dict:
             "runner_type": "mi355x",
             "envs": {
                 "TP": "2", "CONC": "1", "ROCR_VISIBLE_DEVICES": "4,5", "MODEL": "/elsewhere", "PATH": "/opt/venv/bin",
-                "XDIT_HEIGHT": "768", "HYPERLOOM_QUALITY_REF": "/s/ref.png", "XDIT_QUALITY_REF": "/s/ref.png", **envs,
+                "XDIT_HEIGHT": "768", "HYPERLOOM_QUALITY_REF": "/s/ref.png", **envs,
             },
             "timeout_seconds": 7200,
             "profiler": {"torch_profiler": {"enabled": False}},
@@ -70,7 +72,6 @@ def test_an_xdit_point_runs_its_base_script_with_the_point_environment_less_the_
         "PATH": "/opt/venv/bin",
         "XDIT_HEIGHT": "768",
         "HYPERLOOM_QUALITY_REF": "/s/ref.png",
-        "XDIT_QUALITY_REF": "/s/ref.png",
     }
     assert config.scriptable.quality_reference == "/s/ref.png"
     assert config.server.gpus == (4, 5) and config.server.base.digest == base.digest()
@@ -82,7 +83,7 @@ def test_an_xdit_point_runs_its_base_script_with_the_point_environment_less_the_
 def test_a_custom_point_runs_the_operator_script_its_session_froze(tmp_path: Path) -> None:
     script = tmp_path / "custom_mi355x.sh"
     script.write_text("exit 0\n")
-    point = _scriptable_point("custom", HYPERLOOM_QUALITY_REF="", XDIT_QUALITY_REF="", CUSTOM_KNOB="3")
+    point = _scriptable_point("custom", HYPERLOOM_QUALITY_REF="", CUSTOM_KNOB="3")
 
     config = suite_config(point, _script_base("custom", str(script)), _settings())
 
@@ -119,7 +120,19 @@ def test_a_scriptable_point_on_another_framework_base_is_refused() -> None:
         suite_config(_scriptable_point("xdit"), _base("sglang"), _settings())
 
 
+def _llamacpp_base() -> BaseLaunch:
+    """No recipe source knows llama.cpp, so its base is the operator's script."""
+    user_file = parse_user_file("launch.sh", b"llama-server -ngl 99 -fa on\n", framework="llamacpp")
+    snapshot = SourceSnapshot(None, 1_793_000_000, unread=UnreadSource("InferenceX", "offline"), user_file=user_file)
+    query = LaunchQuery(_MODEL_ID, "llamacpp", "mi355x", Workload.FIXED, (64,), isl=1024, osl=1024, tp=1)
+    base = resolve_base(query, snapshot, gpus=8)
+    assert isinstance(base, BaseLaunch), base
+    return base
+
+
 def _session_point(framework: Framework, tmp_path: Path) -> tuple[dict, BaseLaunch]:
+    if framework is Framework.LLAMACPP:
+        return _point(framework.value, TP="1"), _llamacpp_base()
     if framework_facts(framework).kind is FrameworkKind.SERVING:
         return _point(framework.value), _base(framework.value)
     script = None

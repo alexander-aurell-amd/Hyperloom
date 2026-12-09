@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import os
@@ -16,7 +17,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from hyperloom_common import gpu_card
 from hyperloom_common.io import atomic_write_json
+from hyperloom_common.paths import user_data_path
 from hyperloom.common.provenance import build_provenance
 from hyperloom.common.session_files import shared_options
 from hyperloom.common.url_userinfo import strip_url_userinfo
@@ -62,11 +65,11 @@ _POD_LOCAL_PREFIXES = ("/workspace", "/tmp", "/root")  # nosec B108 - path-prefi
 
 def _warn_if_dependency_escapes_user_data(env_var: str, raw: str) -> None:
     """Warn when a dependency checkout points at a pod-local, non-persistent path (erased on pod recycle); a shared checkout outside USER_DATA_PATH is legitimate and does not warn."""
-    user_data = (os.environ.get(_paths.ENV_USER_DATA_PATH) or "").strip()
+    user_data = user_data_path()
     if not user_data:
         return
     dep_path = Path(raw)
-    if _paths.is_path_within(dep_path, Path(user_data)):
+    if _paths.is_path_within(dep_path, user_data):
         return
     try:
         resolved = str(dep_path.resolve(strict=False))
@@ -140,10 +143,16 @@ def build_session_id(model_name: str = "") -> str:
     return f"{stem}_{utc_now_compact()}_{uuid.uuid4().hex[:8]}"
 
 
-def _env_digits(name: str) -> int | None:
-    """The env var as an ``int`` when it is all digits, else ``None``."""
-    raw = os.environ.get(name, "")
-    return int(raw) if raw.strip().isdigit() else None
+def _arg_int(args: argparse.Namespace | None, name: str) -> int | None:
+    """The settled ``args`` knob ``name`` as an ``int``, ``None`` when it is unset."""
+    value = getattr(args, name, None)
+    return int(value) if value else None
+
+
+def _archived_card() -> dict[str, Any] | None:
+    """The card the session started on; a resume reads its own."""
+    card = gpu_card.session_card()
+    return dataclasses.asdict(card) if card else None
 
 
 def build_manifest(
@@ -164,22 +173,21 @@ def build_manifest(
     framework = str(getattr(args, "framework", None) or os.environ.get("FRAMEWORK", ""))
     gpu_type = str(getattr(args, "gpu_type", None) or os.environ.get("GPU_TYPE", ""))
     workload: dict[str, Any] = {
-        "max_model_len": _env_digits("MAX_MODEL_LEN"),
-        "precision": str(getattr(args, "precision", None) or os.environ.get("PRECISION", "")) or None,
-        "conc": _env_digits("CONC"),
+        "max_model_len": _arg_int(args, "max_model_len"),
+        "precision": str(getattr(args, "precision", None) or "") or None,
+        "conc": _arg_int(args, "conc"),
     }
     # An agentic replay takes its request shape from the corpus, so $ISL/$OSL
-    # are inert. The Critic reads this block, so it carries the distribution.
+    # are inert, and this block carries the distribution instead.
     from hyperloom.common.perf_metric import agentx_enabled
     from hyperloom.common.benchmark_config import benchmark_config_path
 
     if agentx_enabled():
         workload.update(benchmark_mode="agentx", benchmark_config=str(benchmark_config_path() or ""))
     else:
-        isl, osl = getattr(args, "isl", None), getattr(args, "osl", None)
-        workload["isl"] = _env_digits("ISL") if isl is None else int(isl)
-        workload["osl"] = _env_digits("OSL") if osl is None else int(osl)
-    # Shared provenance builder (WP-0) so a trace consumer can pin gfx arch / EP / graph mode / server args.
+        workload["isl"] = _arg_int(args, "isl")
+        workload["osl"] = _arg_int(args, "osl")
+    # Shared provenance builder (WP-0) so a trace consumer can pin gfx arch / EP / server args.
     _prov = build_provenance(args, env=os.environ)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -194,8 +202,9 @@ def build_manifest(
         "model_name": model_name,
         "framework": framework or "sglang",
         "gpu_type": gpu_type,
-        "tp": _env_digits("TP"),
-        **{key: _prov.get(key) for key in ("gfx_arch", "ep", "graph_mode", "server_args", "server_args_hash")},
+        "gpu_card": _archived_card(),
+        "tp": _arg_int(args, "tp"),
+        **{key: _prov.get(key) for key in ("gfx_arch", "ep", "server_args", "server_args_hash")},
         "workload": workload,
         "objective": _objective_summary(args),
         "max_minutes": int((getattr(args, "max_hours", 0) or 0) * 60),
@@ -206,8 +215,7 @@ def build_manifest(
         "image": _prov["image"],
         # Snapshotted so resume-after-redeploy can detect drift.
         "stack_fingerprint": _prov.get("stack_fingerprint") or {},
-        # Workflow identity is stamped only on a fresh manifest. Resumed
-        # pre-contract sessions therefore remain honestly legacy.
+        # Workflow identity is stamped only on a fresh manifest.
         "workflow_contract_version": workflow_contract()["workflow_contract_version"],
         "workflow_contract_digest": workflow_contract_digest(),
         "workflow_flags": {

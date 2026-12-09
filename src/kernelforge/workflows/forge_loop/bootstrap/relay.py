@@ -6,8 +6,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -17,11 +15,6 @@ from hyperloom_common.timeutil import now_iso
 from kernelforge.workflows.forge_loop.bootstrap.lanes import LaneBinding
 from kernelforge.config import Config, resolve_agent_model
 from kernelforge.agent_backends.runtime import agent_runtime, agent_runtime_for
-from kernelforge.agent_backends.gateway import (
-    anthropic_environment_from_openai,
-    openai_gateway_from_anthropic,
-    resolve_openai_gateway,
-)
 from kernelforge.workflows.forge_loop.search.agent_relay import (
     AgentAvailabilitySnapshot,
     AgentProfile,
@@ -48,27 +41,26 @@ class SearchActorBuildContext:
     lane_binding: LaneBinding
     lanes: int
     program_md: str
-    specialist_definitions: dict
-    critic_enabled: bool
     usage: Any = None
     supervisor_backend: str = ""
     # This session's relay; ``None`` for a campaign without relay, whose one actor may fall back to another provider.
     relay: AgentRelayConfig | None = None
 
     def build(self, profile: AgentProfile) -> SearchActorBundle:
-        """Build and probe all profile-bound planning and implementation services."""
+        """Build and probe the profile-bound services: the canonical session, the lane factory and the Supervisor."""
         from kernelforge.workflows.forge_loop.bootstrap.lanes import (
             _make_lane_agent_factory,
+            _require_copyable_workspace,
             _require_lane_provider_capabilities,
         )
         from kernelforge.workflows.forge_loop.roles.agent import make_agent_fn
-        from kernelforge.workflows.forge_loop.roles.orchestration import make_orchestration_service
         from kernelforge.workflows.forge_loop.roles.supervisor import make_supervisor_fn
 
         actor_config = self._profile_config(profile) if self.relay is not None else self.config
         setup = replace(self.setup, session=replace(self.setup.session, agent_backend=profile.provider))
         actor_fn = make_agent_fn(actor_config, setup, usage=self.usage)
         effective_profile = self._resolved_profile(profile, actor_fn)
+        _require_copyable_workspace(self.lanes)
         _require_lane_provider_capabilities(effective_profile.provider, self.lanes)
         lane_factory = _make_lane_agent_factory(
             make_agent=make_agent_fn,
@@ -76,12 +68,6 @@ class SearchActorBuildContext:
             binding=self.lane_binding,
             setup=setup,
             usage=self.usage,
-        )
-        orchestration = make_orchestration_service(
-            config=actor_config,
-            usage=self.usage,
-            definitions=self.specialist_definitions,
-            enable_plan_critic=self.critic_enabled,
         )
         supervisor_provider = self.supervisor_backend or profile.provider
         supervisor = make_supervisor_fn(
@@ -91,7 +77,7 @@ class SearchActorBuildContext:
             usage=self.usage,
             config=self._supervisor_config(supervisor_provider, profile, actor_config),
         )
-        return SearchActorBundle(effective_profile, actor_fn, orchestration, lane_factory, supervisor)
+        return SearchActorBundle(effective_profile, actor_fn, lane_factory, supervisor)
 
     def _profile_config(self, profile: AgentProfile) -> Config:
         return config_for_profile(self.config, profile, primary_provider=self.relay.primary_profile.provider)
@@ -117,11 +103,7 @@ class SearchActorBuildContext:
         return AgentProfile(profile.profile_id, effective[0], effective[1], profile.reasoning_effort)
 
 
-def resolve_relay_policy(
-    config: Config,
-    *,
-    blockage_threshold: int = 3,
-) -> AgentRelayPolicy:
+def resolve_relay_policy(config: Config) -> AgentRelayPolicy:
     """One relay member per auto-selectable provider, the provider this campaign starts on first as primary.
 
     A provider only an explicit name reaches joins the relay only as the primary that name chose.
@@ -134,7 +116,6 @@ def resolve_relay_policy(
     return AgentRelayPolicy(
         primary_profile_id=primary,
         profiles=tuple(AgentProfileSpec(provider, provider) for provider in providers),
-        blockage_threshold=blockage_threshold,
     )
 
 
@@ -160,11 +141,7 @@ def resolve_session_relay(policy: AgentRelayPolicy | None, config: Config) -> Ag
         model = config.agent_model if member.profile_id == primary.profile_id else ""
         runtime = agent_runtime_for(strict_config, member.provider, model or resolve_agent_model(member.provider))
         profiles.append(AgentProfile(member.profile_id, member.provider, runtime.model, runtime.reasoning_effort))
-    return AgentRelayConfig(
-        primary_profile_id=primary.profile_id,
-        profiles=tuple(profiles),
-        blockage_threshold=policy.blockage_threshold,
-    )
+    return AgentRelayConfig(primary_profile_id=primary.profile_id, profiles=tuple(profiles))
 
 
 def config_for_profile(
@@ -182,29 +159,10 @@ def config_for_profile(
         agent_model=profile.model,
         # ``--agent-cli``/``FORGE_AGENT_CLI`` and the provider options belong to the primary provider.
         agent_cli=config.agent_cli if is_primary else "",
-        agent_options=dict(config.agent_options) if is_primary else _borrowed_line_options(profile.provider),
+        agent_options=dict(config.agent_options) if is_primary else {},
         agent_fallback_provider="",
         agent_precheck=precheck,
     )
-
-
-def _borrowed_line_options(provider: str) -> dict:
-    """Point a relay provider that has no gateway of its own at the other configured line.
-
-    An explicitly configured line always wins. The borrowed line is only a candidate:
-    the startup probe decides whether the gateway serves this provider's protocol.
-    """
-    from kernelforge.agent_backends.registry import get_agent_provider
-
-    if provider == "codex" and not resolve_openai_gateway().is_complete():
-        gateway = openai_gateway_from_anthropic()
-        if gateway.is_complete():
-            return {"gateway": {"base_url": gateway.base_url, "key_env": gateway.key_env, "headers": gateway.headers}}
-    if provider == "claude" and not get_agent_provider("claude").credentialed(os.environ):
-        environment = anthropic_environment_from_openai()
-        if environment:
-            return {"env": environment}
-    return {}
 
 
 def probe_agent_profiles(
@@ -250,7 +208,6 @@ def probe_agent_profile(
     provider_available, failure = _provider_is_available(get_agent_provider(profile.provider))
     model_available = False
     if provider_available:
-        borrowed = False
         try:
             strict_config = config_for_profile(
                 config,
@@ -258,13 +215,6 @@ def probe_agent_profile(
                 primary_provider=relay_config.primary_profile.provider,
                 precheck=True,
             )
-            borrowed = profile.provider != relay_config.primary_profile.provider and bool(strict_config.agent_options)
-            if borrowed:
-                print(
-                    f"  Agent profile: {profile.profile_id} has no gateway of its own; "
-                    "probing the other configured gateway on its protocol",
-                    file=sys.stderr,
-                )
             create_registered_backend(
                 agent_runtime(strict_config),
                 preflight=True,
@@ -275,8 +225,6 @@ def probe_agent_profile(
         except Exception as error:  # isolation boundary: one agent profile's strict preflight
             log.warning("Agent profile preflight failed for %s", profile.profile_id, exc_info=True)
             failure = f"{type(error).__name__}: {error}"
-            if borrowed:
-                failure = _borrowed_line_failure(profile.provider, strict_config.agent_options, failure)
     return ProfileAvailability(
         provider=profile.provider,
         model=profile.model,
@@ -452,18 +400,6 @@ def agent_relay_summary(run_state) -> dict:
             for profile_id, status in snapshot.profiles.items()
         },
     }
-
-
-def _borrowed_line_failure(provider: str, options: dict, failure: str) -> str:
-    """Name the borrowed address that failed and the variables that give the provider a line of its own."""
-    if provider == "codex":
-        address, own_line = options["gateway"]["base_url"], "OPENAI_BASE_URL and OPENAI_API_KEY"
-    else:
-        address, own_line = options["env"]["ANTHROPIC_BASE_URL"], "ANTHROPIC_BASE_URL and an Anthropic key"
-    return (
-        f"the other configured gateway did not answer on this protocol at {address}; "
-        f"set {own_line} if it routes this protocol elsewhere: {failure}"
-    )
 
 
 def _provider_is_available(registration) -> tuple[bool, str]:

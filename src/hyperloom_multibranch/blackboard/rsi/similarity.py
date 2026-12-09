@@ -6,9 +6,13 @@
 Labels match or not; sizes (parallelism, concurrency, sequence lengths) fade with their log ratio, so 1024 against 2048
 still counts two thirds. A condition either side lacks is left out rather than counted as a mismatch, except the
 workload's kind (the ``workload`` label): an AgentX trace replay is graded on interactivity, a fixed-length InferenceX
-workload on throughput, so the two share nothing whatever else matches. Conditions without the label are InferenceX, as
+workload on throughput, a scriptable framework's script (xDiT) on the images it makes per second, so no two share
+anything whatever else matches. Conditions without the label are InferenceX, as
 every session was before AgentX sessions ran. An AgentX session's conditions name its objective (the ``objective``
-label); without it, it was graded on P50 interactivity, as every AgentX session was before objectives.
+label); without it, it was graded on P50 interactivity, as every AgentX session was before objectives. A session whose
+rounds send a prompt dataset names it (the ``dataset`` label); conditions without it sent random prompts, so the two
+are compared whichever side lacks it: sessions on different prompts are less alike, and the dataset is among what
+differs.
 """
 
 from __future__ import annotations
@@ -19,10 +23,11 @@ from dataclasses import dataclass, field
 
 from hyperloom.common.agentx_objective import AgentXObjective
 from hyperloom.inference_optimizer.recipe_snapshot_constants import RecipeIdentity, recipe_canonical_id
+from hyperloom_common.kb_store import MODEL_LABEL, labels_of
 from hyperloom_multibranch.contracts.blackboard.records import SessionProfile
 from hyperloom_multibranch.contracts.toolbox import WorkloadKind
-from hyperloom_multibranch.blackboard.knowledge.experience import experience_identity
-from hyperloom_multibranch.blackboard.knowledge.warm_start import MODEL_LABEL, labels_of
+from hyperloom_multibranch.blackboard.knowledge.experience import DATASET_KEY, experience_identity
+from hyperloom_multibranch.blackboard.knowledge.workload import session_workload
 
 #: The weight of a condition that changes little on its own: a framework release, expert parallelism.
 MINOR_WEIGHT = 0.5
@@ -36,10 +41,13 @@ LABEL_WEIGHTS = {
     "framework_version": MINOR_WEIGHT,
 }
 SIZE_WEIGHTS = {"tp": 1.0, "conc": 1.0, "isl": 1.0, "osl": 1.0, "ep": MINOR_WEIGHT}
+#: What sending other prompts takes from a match, as much as a sequence length that shares nothing.
+DATASET_WEIGHT = 1.0
 WORKLOAD = "workload"
 OBJECTIVE = "objective"
 AGENTX = WorkloadKind.AGENTX.value
 INFERENCEX = WorkloadKind.INFERENCEX.value
+SCRIPTABLE = WorkloadKind.SCRIPTABLE.value
 #: Below this, a past session shares too little with this one to teach it anything: one matching GPU is not enough.
 MIN_SIMILARITY = 0.5
 # A size eight times larger or smaller no longer counts as similar.
@@ -58,11 +66,11 @@ def task_conditions(profile: SessionProfile) -> TaskConditions:
     """The conditions of a session with ``profile``."""
 
     identity = experience_identity(profile)
-    kind = AGENTX if profile.isl is None else INFERENCEX
+    kind = session_workload(profile).value
     objective = {OBJECTIVE: profile.agentx_objective.value} if kind == AGENTX else {}
     return TaskConditions(
         labels={
-            **{key: str(value) for key, value in identity.items() if key in LABEL_WEIGHTS},
+            **{key: str(value) for key, value in identity.items() if key in LABEL_WEIGHTS or key == DATASET_KEY},
             WORKLOAD: kind,
             **objective,
         },
@@ -92,7 +100,8 @@ def _label(key: str, value: str) -> str:
 
 
 def workload_kind(task: TaskConditions) -> str:
-    """``agentx`` for an AgentX trace replay, ``inferencex`` for a fixed-length InferenceX workload."""
+    """``agentx`` for an AgentX trace replay, ``inferencex`` for a fixed-length InferenceX workload, ``scriptable`` for
+    a scriptable framework's script."""
 
     return task.labels.get(WORKLOAD, INFERENCEX)
 
@@ -101,6 +110,12 @@ def agentx_objective(task: TaskConditions) -> AgentXObjective:
     """What an AgentX session with ``task`` was graded on."""
 
     return AgentXObjective(task.labels.get(OBJECTIVE, AgentXObjective.P50_INTERACTIVITY.value))
+
+
+def prompt_dataset_of(task: TaskConditions) -> str:
+    """The prompt dataset a session with ``task`` sent, as its profile recorded it; empty for random prompts."""
+
+    return task.labels.get(DATASET_KEY, "")
 
 
 def task_similarity(first: TaskConditions, second: TaskConditions) -> float:
@@ -117,11 +132,14 @@ def task_similarity(first: TaskConditions, second: TaskConditions) -> float:
         if key in first.sizes and key in second.sizes:
             total += weight
             matched += weight * _closeness(first.sizes[key], second.sizes[key])
+    if prompt_dataset_of(first) != prompt_dataset_of(second):
+        total += DATASET_WEIGHT
     return matched / total if total else 0.0
 
 
 def differing_conditions(first: TaskConditions, second: TaskConditions) -> tuple[str, ...]:
-    """The labels and the sizes both hold and do not share, labels first, as the similarity weighs them."""
+    """The labels and the sizes both hold and do not share, labels first, as the similarity weighs them; the prompt
+    dataset is among the labels whenever the two sent different prompts."""
 
     labels = [
         key
@@ -135,12 +153,15 @@ def differing_conditions(first: TaskConditions, second: TaskConditions) -> tuple
         for key in SIZE_WEIGHTS
         if key in first.sizes and key in second.sizes and first.sizes[key] != second.sizes[key]
     ]
-    return (*labels, *sizes)
+    dataset = [DATASET_KEY] if prompt_dataset_of(first) != prompt_dataset_of(second) else []
+    return (*labels, *dataset, *sizes)
 
 
 __all__ = [
     "AGENTX",
+    "DATASET_WEIGHT",
     "INFERENCEX",
+    "SCRIPTABLE",
     "LABEL_WEIGHTS",
     "MIN_SIMILARITY",
     "OBJECTIVE",
@@ -150,6 +171,7 @@ __all__ = [
     "agentx_objective",
     "differing_conditions",
     "model_name",
+    "prompt_dataset_of",
     "task_conditions",
     "task_similarity",
     "workload_kind",

@@ -349,17 +349,17 @@ class TestPartitionEnv:
         env = pms.partition_env({}, layout, device=11, streams_per_partition=2)
         assert env["ROCR_VISIBLE_DEVICES"] == "11"
 
-    def test_an_inherited_hip_mask_is_removed_not_kept(self):
+    def test_an_inherited_hip_mask_is_replaced_by_the_partitions_own(self):
         """Two masks apply in sequence, the second indexing into the first."""
         layout = pms.layout_for("CPX", cu_per_partition=32)
         env = pms.partition_env(
-            {"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "0"},
+            {"HIP_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": "3", "HSA_VISIBLE_DEVICES": "3"},
             layout,
             device=11,
             streams_per_partition=2,
         )
-        assert "HIP_VISIBLE_DEVICES" not in env
-        assert "CUDA_VISIBLE_DEVICES" not in env
+        assert (env["ROCR_VISIBLE_DEVICES"], env["HIP_VISIBLE_DEVICES"]) == ("11", "0")
+        assert "CUDA_VISIBLE_DEVICES" not in env and "HSA_VISIBLE_DEVICES" not in env
 
     def test_publishes_the_same_contract_the_optimizer_publishes(self):
         """An entrypoint written against a session's env must work here unchanged."""
@@ -449,6 +449,20 @@ class TestCardTotalGib:
     @pytest.mark.parametrize("bad", [None, 0.0, -1.0])
     def test_an_unknown_reading_stays_unknown(self, bad):
         assert pms.card_total_gib(bad, "SPX") is None
+
+
+class TestReadDeviceGib:
+    _STATIC = [
+        {
+            "gpu": 3,
+            "asic": {"target_graphics_version": "gfx950", "num_compute_units": 32},
+            "vram": {"size": {"value": 36862, "unit": "MB"}},
+        }
+    ]
+
+    def test_the_device_memory_is_read_from_amd_smi_static(self, monkeypatch):
+        monkeypatch.setattr(pms, "_amd_smi_json", lambda args, *a, **k: self._STATIC if args == ["static"] else None)
+        assert pms.read_device_gib(3) == pytest.approx(36.0, abs=0.01)
 
 
 # ----------------------------------------------------------- mode resolution

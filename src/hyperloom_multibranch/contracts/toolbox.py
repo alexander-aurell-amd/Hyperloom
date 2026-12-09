@@ -78,6 +78,7 @@ class TestWithdrawn(ToolboxError):
 REJECTION_CODES = (
     "invalid_request",  # the request breaks the contract of 3.7
     "unknown_parent",  # the parent commit is not in the experiment repository
+    "parent_not_head",  # an explore of a specialist branch names a parent commit that is not the branch's head
     # the delta does not fit the parent recipe, a patch does not apply, or it changes the root's weight precision or
     # makes the launch one the frameworks read in two ways
     "delta_not_applicable",
@@ -86,7 +87,8 @@ REJECTION_CODES = (
     "unknown_retest",  # ``retest_of`` names no accepted request
     "branch_stopped",  # the queue policy lists the branches that may submit and this one is not among them
     "speculative_context_copy_on_synthetic",  # an InferenceX candidate introduces or changes a context-copy draft
-    "speculative_decoding_pinned",  # an AgentX candidate changes the draft or simulated acceptance its parent pins
+    "speculative_decoding_pinned",  # a candidate simulates the acceptance of a draft its parent verifies, or an AgentX one changes the draft or simulated acceptance its parent pins
+    "speculative_acceptance_not_golden_on_synthetic",  # an InferenceX candidate turns a model-based draft on without forcing the acceptance InferenceX records for it
     "unsupported_kind",  # the toolbox's backend does not run this kind of test (a local backend: profile, repro), or has no cards to lease
     "profile_exists",  # a PROFILE of this commit and recipe is already queued, running or measured: ``existing_request_id``
     "empty_delta",  # an explore test whose delta changes nothing
@@ -94,6 +96,8 @@ REJECTION_CODES = (
     "upstream_label_unsupported",  # a delta moves the upstream_ref or upstream_repo of a component the parent has
     "online_tuning_unsupported",  # the candidate runs TunableOp with tuning on: its test never ends in a bounded time
     "context_below_eval",  # an accuracy test whose launch serves less context than its evaluation runs in (every request answers 400)
+    "quality_reference_missing",  # a scriptable test that compares with the quality reference before PRELUDE established it
+    "ranks_not_cards",  # the launch would start its framework on more or fewer ranks than the cards its test holds
     "attachment_too_large",  # ``put_attachment``: the data, or what a directory archive expands to, passes the cap
     "attachment_unreadable",  # ``put_attachment``: a ``dir`` attachment is not a tar archive
     "attachment_unsafe",  # ``put_attachment``: a ``dir`` archive has a path that escapes, a link, or too many entries
@@ -101,9 +105,12 @@ REJECTION_CODES = (
     "kernel_artifact_invalid",  # ``put_kernel_artifact``: the table, target or variable cannot be loaded as given
     "kernel_variable_taken",  # ``put_kernel_artifact``: the variable already loads the table of another target
     "target_required",  # ``put_kernel_artifact``: no target given and the variable is bound to none yet in this session
-    "lease_leaves_no_measurement",  # ``lease_branch_sandbox``, ``start_analysis kernel_tune``: leasing would leave fewer cards than one test needs
+    "lease_leaves_no_measurement",  # ``lease_branch_sandbox``, ``start_analysis knob_tune``: leasing would leave fewer cards than one test needs
     "lease_exists",  # ``lease_branch_sandbox``: the branch already holds a lease
     "build_after_deadline",  # the native builds the stack still needs and one test of its kind would end past the branch's deadline
+    "test_after_deadline",  # a test that needs no new build: one test of its kind would end past the branch's deadline
+    "options_unreviewed",  # a specialist's explore changes server arguments while its branch's option review leaves an unset option without a verdict
+    "option_set_by_env",  # a specialist's explore sets the environment variable the server reads an option from
 )
 
 
@@ -112,6 +119,7 @@ class WorkloadKind(str, Enum):
 
     INFERENCEX = "inferencex"  # fixed workload: the rule gate refuses a result without an accuracy score
     AGENTX = "agentx"  # accuracy is a separate ``accuracy`` test after a positive result
+    SCRIPTABLE = "scriptable"  # a server-less script (xDiT): its accuracy is its image-quality gate, read as a pass
 
 
 class CancelOutcome(str, Enum):
@@ -145,8 +153,22 @@ class BuildStatus:
 
 
 @dataclass(frozen=True)
+class BranchSlots:
+    """A branch's K, the slots of it its running tests leave and the test slots free now: a test of the branch
+    submitted now starts at once only while both are free (:attr:`start_now`)."""
+
+    k: int
+    free: int
+    free_tests: int
+
+    @property
+    def start_now(self) -> bool:
+        return self.free > 0 and self.free_tests > 0
+
+
+@dataclass(frozen=True)
 class QueueState:
-    """What the scheduler and the dashboard read: queue lengths by priority, running tests by branch, cold start time.
+    """What the scheduler reads: queue lengths by priority, running tests by branch, cold start time.
 
     ``queued_by_priority`` has a key for every priority of 0 to 4, ``running_by_branch`` only for branches with a test
     running. ``queued_by_branch`` counts what each branch has waiting, the number the backpressure limit applies to.
@@ -154,6 +176,13 @@ class QueueState:
     ``pending_build_by_branch`` counts each branch's tests that wait for native builds; they hold no card and are in
     neither ``queued`` nor ``running``, but they count against the branch's K for backpressure. ``builds`` is the
     session's ledger of the builds this toolbox ran: queued, building and done, each with its ``build_seconds``.
+    ``k_by_branch`` is the K of every branch the queue's policy names or holds a test of, and ``free_slots_by_branch``
+    the slots of that K its running tests leave (a purpose exempt from K takes none): the queue starts the branch's
+    queued tests in them. ``free_test_slots`` is how many more tests could start now: what the policy and the cards not
+    leased out run at once, less the tests running and the queued tests their branch's K does not hold back.
+    ``idle_test_slots`` is how many more tests the queue would start at once beside those running, under its global
+    concurrency lowered to what the cards and sandboxes the leases leave run, whatever waits; 0 while a lease holds
+    cards the running tests were started under, and from a toolbox that reports no queue.
     """
 
     queued_by_priority: Mapping[int, int] = field(default_factory=lambda: dict.fromkeys(_PRIORITIES, 0))
@@ -162,6 +191,15 @@ class QueueState:
     cold_start_seconds: float | None = None
     pending_build_by_branch: Mapping[str, int] = field(default_factory=dict)
     builds: tuple[BuildStatus, ...] = ()
+    k_by_branch: Mapping[str, int] = field(default_factory=dict)
+    free_slots_by_branch: Mapping[str, int] = field(default_factory=dict)
+    free_test_slots: int = 0
+    idle_test_slots: int = 0
+
+    def slots_of(self, branch: str) -> BranchSlots:
+        return BranchSlots(
+            self.k_by_branch.get(branch, 0), self.free_slots_by_branch.get(branch, 0), self.free_test_slots
+        )
 
     @property
     def queued(self) -> int:
@@ -179,7 +217,7 @@ _PRIORITIES = range(PRIORITY_HIGHEST, PRIORITY_LOWEST + 1)
 class TestProgress:
     """How far a test that has not finished has got, as the toolbox knows it; a field it cannot tell is ``None``.
 
-    A ``queued`` test has ``queued_ahead``, the waiting tests the queue prefers to it by priority and arrival (a test of
+    A ``queued`` test has ``queued_ahead``, the waiting tests whose turn the queue puts before its own (a test of
     a branch at its K is counted, though it may not start first). A ``running`` test has ``running_seconds`` since it
     left the queue and, when its live output can be read, ``last_output_seconds_ago`` (since its newest server or
     benchmark log was written) and ``last_line`` (that log's last non-empty line, cleaned and shortened). A
@@ -208,7 +246,7 @@ class MeasurementCapacity:
     reduce ``usable_cards``: quarantine only widens ``avoid_nodes`` and never blocks a test. ``known`` is ``False`` for
     a toolbox that has no card pool of its own to read (both counts are then 0 and mean nothing): the caller does not
     compare against them. ``leased_cards`` are the usable cards any lease holds (branch sandboxes, through
-    ``RealToolbox.lease_branch_sandbox``, and tool jobs such as ``kernel_tune``), which no test runs on until they are
+    ``RealToolbox.lease_branch_sandbox``, and tool jobs such as ``knob_tune``), which no test runs on until they are
     released.
     """
 
@@ -354,6 +392,7 @@ __all__ = [
     "BranchLease",
     "LeaseCharge",
     "BuildState",
+    "BranchSlots",
     "BuildStatus",
     "CancelOutcome",
     "MeasurementCapacity",

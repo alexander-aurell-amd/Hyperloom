@@ -7,17 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import os
-import signal
 import socket
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from hyperloom_kb.tests.database_fixtures import new_database, postgres_conninfo  # noqa: F401
 
 import hyperloom_kb.collect as kb_collect
 from hyperloom.inference_optimizer import experience_collect, experience_kb_service
@@ -29,16 +24,10 @@ from hyperloom.inference_optimizer.session.session_binding import session_scope
 from hyperloom.orchestrator.loop.coordinator import AdvisoryServices, Coordinator
 from hyperloom.orchestrator.phases.framework_records import _patch_material
 from hyperloom.orchestrator.phases.machine import Transition
-from hyperloom.orchestrator.roles.agent_role import default_role_registry
-from hyperloom.orchestrator.roles.mock_backend import MockBackend, MockTurn, ScriptedPlan
+from hyperloom.orchestrator.tests.mock_backend import MockBackend, MockTurn, ScriptedPlan
 from hyperloom_kb import (
-    PACKAGED_DECLARATION,
-    ExperienceHTTPService,
-    HTTPServiceConfig,
     RemoteClient,
     RemoteConfig,
-    create_http_server,
-    load_declaration,
 )
 
 _AUTHORING_REF = {"id": "exp-00000000000000000000000000000002", "purpose": "representative"}
@@ -53,15 +42,14 @@ def session_dir(tmp_path: Path):
 
 
 def _tr(reason: str) -> Transition:
-    return Transition(from_phase="FRAMEWORK_AGENT", to_phase="SWEEP", reason=reason, evidence={})
+    return Transition(from_phase="FRAMEWORK_AGENT", to_phase="CYCLE_END", reason=reason, evidence={})
 
 
 def _coordinator(session_dir: Path) -> Coordinator:
     idle = ScriptedPlan(turns=[MockTurn(intents=[])])
     return Coordinator(
         session_dir=session_dir,
-        backends={"orchestration": MockBackend(idle), "critic": MockBackend(idle)},
-        role_registry=default_role_registry(),
+        backends={"orchestration": MockBackend(idle)},
         advisory=AdvisoryServices(knowledge_plane=None),
     )
 
@@ -116,8 +104,6 @@ def _configured_kb(monkeypatch, *, collect: Any, schema_ref: str | None = None) 
     monkeypatch.setattr(experience_collect, "collect", collect)
     monkeypatch.setattr(experience_collect, "experience_kb_from_env", lambda **_kwargs: target)
     monkeypatch.setenv("HYPERLOOM_KB_URL", "http://kb.invalid")
-    for key in ("HYPERLOOM_KB_AUTO_PUSH", "HYPERLOOM_GLOBAL_KB_URL", "HYPERLOOM_GLOBAL_KB_TOKEN"):
-        monkeypatch.delenv(key, raising=False)
     return target
 
 
@@ -160,60 +146,6 @@ def test_startup_rejects_a_mapping_that_cannot_load(monkeypatch) -> None:
 
     with pytest.raises(kb_collect.MappingError):
         experience_collect.validate_config()
-
-
-# A dotenv value keeps an inline comment, which is how a first run once lost its push after three hours.
-_UNREADABLE_SWITCH = {"HYPERLOOM_KB_AUTO_PUSH": "1        # push after every run"}
-_NO_GLOBAL_KB = {"HYPERLOOM_KB_AUTO_PUSH": "1"}
-
-
-@pytest.mark.parametrize(
-    ("env", "reason"),
-    [(_UNREADABLE_SWITCH, "is not a boolean"), (_NO_GLOBAL_KB, "HYPERLOOM_GLOBAL_KB_URL is not configured")],
-)
-def test_an_unusable_auto_push_setting_is_a_warning_at_launch(monkeypatch, caplog, env, reason) -> None:
-    _configured_kb(monkeypatch, collect=_unexpected_collect)
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-
-    with caplog.at_level(logging.WARNING):
-        experience_collect.validate_config()
-
-    assert "auto push is off for this run" in caplog.text
-    assert reason in caplog.text
-
-
-def test_a_run_with_an_unusable_auto_push_setting_still_exports_and_collects(
-    monkeypatch, caplog, session_dir: Path
-) -> None:
-    collected: list[str] = []
-
-    def collect(mapping: str, *_args: Any, **_kwargs: Any) -> Any:
-        collected.append(mapping)
-        return SimpleNamespace(to_dict=lambda: {"counts": {"collected": 0}})
-
-    _configured_kb(monkeypatch, collect=collect)
-    monkeypatch.setattr(experience_kb_service, "sync_with_global", _unexpected_collect)
-    monkeypatch.setenv(*next(iter(_UNREADABLE_SWITCH.items())))
-
-    with caplog.at_level(logging.WARNING):
-        written = exporter.write_breakdown_json(session_dir)
-
-    assert written.is_file()
-    assert collected == ["hyperloom-sbd-v6"]
-    assert "auto push is off for this run" in caplog.text
-
-
-def test_auto_push_with_a_global_kb_is_quiet_at_launch(monkeypatch, caplog) -> None:
-    _configured_kb(monkeypatch, collect=_unexpected_collect)
-    monkeypatch.setenv("HYPERLOOM_KB_AUTO_PUSH", "1")
-    monkeypatch.setenv("HYPERLOOM_GLOBAL_KB_URL", "http://global.invalid")
-    monkeypatch.setenv("HYPERLOOM_GLOBAL_KB_TOKEN", "global-token")
-
-    with caplog.at_level(logging.WARNING):
-        experience_collect.validate_config()
-
-    assert "auto push" not in caplog.text
 
 
 def _record_framework_attempts(session_dir: Path, source_status: str = "kept") -> list[dict[str, Any]]:
@@ -396,66 +328,6 @@ def test_a_later_run_reads_what_an_earlier_run_wrote_after_the_service_restarts(
     assert listed == written
 
 
-def _workspace(monkeypatch, root: Path) -> None:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    monkeypatch.setenv("HYPERLOOM_KB_URL", f"http://127.0.0.1:{port}")
-    monkeypatch.setenv("HYPERLOOM_KB_TOKEN", f"{root.name}-token")
-    monkeypatch.setenv("USER_DATA_PATH", str(root))
-
-
-def _stop_workspace_service() -> None:
-    service = experience_kb_service.ensure_service()
-    assert service is not None
-    os.kill(int(service.health["pid"]), signal.SIGTERM)
-
-
-def test_an_auto_pushed_run_reaches_another_workspace_that_pulls(
-    monkeypatch, session_dir: Path, tmp_path: Path, new_database
-) -> None:
-    for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
-        monkeypatch.delenv(key, raising=False)
-    declaration = load_declaration(PACKAGED_DECLARATION)
-    global_kb = ExperienceHTTPService(
-        HTTPServiceConfig(tmp_path / "global", "global-token"), declaration, None, database=new_database()
-    )
-    server = create_http_server(global_kb, "127.0.0.1", 0)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
-    thread.start()
-    try:
-        monkeypatch.setenv("HYPERLOOM_GLOBAL_KB_URL", f"http://127.0.0.1:{server.server_address[1]}")
-        monkeypatch.setenv("HYPERLOOM_GLOBAL_KB_TOKEN", "global-token")
-        monkeypatch.setenv("HYPERLOOM_KB_AUTO_PUSH", "1")
-
-        _workspace(monkeypatch, tmp_path / "first")
-        try:
-            experience_collect.collect_session(session_dir, _breakdown(session_dir))
-        finally:
-            _stop_workspace_service()
-        receipt = json.loads((session_dir / experience_collect.RECEIPT).read_text(encoding="utf-8"))
-        written = {row["experience_id"] for row in receipt["collected"]}
-        shared = {str(item["experience_id"]) for item in global_kb.list_experiences()["items"]}
-
-        _workspace(monkeypatch, tmp_path / "second")
-        try:
-            config = RemoteConfig.from_env()
-            assert config is not None
-            pulled = experience_kb_service.sync_with_global("pull")
-            readable = RemoteClient(config).health()["experience_count"]
-        finally:
-            _stop_workspace_service()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-    assert written and shared == written
-    # The second workspace reads what the first pushed; it lists only what it wrote itself.
-    assert pulled["created"] == len(written)
-    assert readable == len(written)
-
-
 def test_recorded_framework_attempts_satisfy_the_packaged_mapping(session_dir: Path) -> None:
     breakdown = _breakdown(session_dir)
 
@@ -479,7 +351,8 @@ def test_recorded_framework_attempts_satisfy_the_packaged_mapping(session_dir: P
 def test_an_auto_benched_specialist_proposal_publishes_its_reasoning_citations_and_read(session_dir: Path) -> None:
     import asyncio
 
-    from hyperloom.orchestrator.actions.executors.explore import _decision_fields, _grid_variants_from_payload
+    from hyperloom.orchestrator.actions.executors.explore_prefilter.grid_payload import grid_variants_from_payload
+    from hyperloom.orchestrator.actions.executors.grid._explore_variants import decision_fields
 
     coord = _coordinator(session_dir)
     coord.shared_state.phase = "FRAMEWORK_AGENT"
@@ -502,7 +375,7 @@ def test_an_auto_benched_specialist_proposal_publishes_its_reasoning_citations_a
 
     asyncio.run(coord.phase_framework._maybe_bench_untested_proposals())
     [task] = [task for task in asyncio.run(coord.tasks.queued()) if task.kind == "explore"]
-    [variant] = _grid_variants_from_payload(task.params["grid"])
+    [variant] = grid_variants_from_payload(task.params["grid"])
     asyncio.run(
         coord.recipe_journal.fact_write_hook(
             task=task,
@@ -515,7 +388,7 @@ def test_an_auto_benched_specialist_proposal_publishes_its_reasoning_citations_a
                         "reason": "gain_below_threshold",
                         "fingerprint": "fp-auto",
                         "metrics": {"base_tput": 100.0, "tput": 99.0, "gain_pct": -1.0},
-                        "variant": {"extra_server_args": variant.extra_server_args, **_decision_fields(variant)},
+                        "variant": {"extra_server_args": variant.extra_server_args, **decision_fields(variant)},
                         "measured_against": {"throughput": 100.0, "extra_server_args": ""},
                         "gates": [{"gate": "keep_threshold", "passed": False, "observed": -1.0, "threshold": 3.0}],
                     }

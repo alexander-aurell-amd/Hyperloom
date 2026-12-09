@@ -10,10 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from hyperloom.orchestrator.roles import (
-    MockBackend,
-    ScriptedPlan,
-)
+from hyperloom.orchestrator.tests.mock_backend import MockBackend, ScriptedPlan
 from hyperloom.orchestrator.actions.executors import report_executor
 from hyperloom.orchestrator.loop import coordinator as coordinator_mod
 from hyperloom.orchestrator.loop.coordinator import Coordinator, RunOptions
@@ -32,7 +29,7 @@ from hyperloom.orchestrator.state.objective import (
 )
 from hyperloom.orchestrator.state.shared_state import SharedState
 from hyperloom.inference_optimizer.session.paths import make_session_dir
-from hyperloom.inference_optimizer.session.session_paths import target_baseline_json
+from .conftest import make_coordinator
 
 
 # fixtures
@@ -44,14 +41,6 @@ def session_dir(tmp_path, monkeypatch) -> Path:
 
 def _heartbeat() -> Intent:
     return Intent(type=IntentType.SEND_MESSAGE, payload={"topic": "heartbeat", "body_md": "ok"})
-
-
-def _backends_silent() -> dict[str, object]:
-    silent = ScriptedPlan(turns=[], default_intent=_heartbeat())
-    return {
-        "orchestration": MockBackend(silent, name="o"),
-        "critic": MockBackend(silent, name="c"),
-    }
 
 
 # TargetGainObjective
@@ -227,29 +216,30 @@ def test_build_objective_rejects_zero_max_hours():
 # Coordinator.run() long loop
 @pytest.mark.asyncio
 async def test_run_stops_on_max_ticks(session_dir):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
+    c.dispatcher.poll_sec = 0.01
     try:
         reason = await c.run(options=RunOptions(max_ticks=3))
         assert reason == "max_ticks"
         assert c.shared_state.stop_reason == "max_ticks"
+        assert c.shared_state.crash_count == 0
     finally:
         await c.stop()
 
 
 @pytest.mark.asyncio
-async def test_run_routes_a_met_objective_through_sweep(session_dir):
-    """A met target marks the session and leaves through SWEEP, not straight to CLOSE."""
-    c = Coordinator(session_dir, backends=_backends_silent())
+async def test_run_routes_a_met_objective_through_cycle_end(session_dir):
+    """A met target marks the session and leaves through CYCLE_END, not straight to CLOSE."""
+    c = make_coordinator(session_dir)
     try:
         c.shared_state.baseline_tput = 1000.0
         c.shared_state.cumulative_gain_validated = 50.0
         c.shared_state.save(session_dir)
         reason = await c.run(objective=TargetGainObjective(target_gain_pct=10.0), options=RunOptions(max_ticks=10))
         assert c.shared_state.target_reached_at
-        assert [row.get("to_phase") for row in c.shared_state.phase_history].count("SWEEP") == 1
-        # The ladder never ran in this harness, so SWEEP names its own failure rather than borrowing the target's
-        # success.
-        assert reason == "sweep_failed"
+        assert [row.get("to_phase") for row in c.shared_state.phase_history].count("CYCLE_END") == 1
+        assert reason == "target_reached"
+        assert c.shared_state.crash_count == 0
     finally:
         await c.stop()
 
@@ -257,7 +247,7 @@ async def test_run_routes_a_met_objective_through_sweep(session_dir):
 @pytest.mark.asyncio
 async def test_run_does_not_stop_on_a_gain_no_rebench_confirmed(session_dir):
     """A current_best ahead of the last stack rebench is not evidence of the target."""
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
     try:
         c.shared_state.baseline_tput = 1000.0
         c.shared_state.current_best = {"action": "explore", "tput": 1500.0}
@@ -265,6 +255,7 @@ async def test_run_does_not_stop_on_a_gain_no_rebench_confirmed(session_dir):
         c.shared_state.save(session_dir)
         reason = await c.run(objective=TargetGainObjective(target_gain_pct=10.0), options=RunOptions(max_ticks=3))
         assert reason == "max_ticks"
+        assert c.shared_state.crash_count == 0
     finally:
         await c.stop()
 
@@ -279,7 +270,8 @@ def test_target_tput_reads_the_shared_grading_anchor():
 @pytest.mark.asyncio
 async def test_run_stops_on_time_exhausted(session_dir):
     """A short wall-clock budget stops the run wherever it expires."""
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
+    c.dispatcher.poll_sec = 0.01
     try:
         reason = await c.run(options=RunOptions(max_minutes=0.001, max_ticks=1000))
         # The 60 ms budget can expire before or after PRELUDE depending on the runner's speed; both reasons prove that
@@ -296,25 +288,9 @@ def test_closing_grace_default_scales_with_max_hours():
     assert effective_closing_grace_sec(120.0, 0.0) == 0.0
 
 
-def _write_marker_target_baseline(session_dir: Path) -> None:
-    path = target_baseline_json(session_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "status": "no_target",
-                "reason": "no_target_gpu_configured",
-                "row_count": 0,
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
 @pytest.mark.asyncio
 async def test_run_closing_phase_writes_report_on_time_exhausted(session_dir):
-    _write_marker_target_baseline(session_dir)
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
     c.sub.register_executor("report", report_executor)
     c.shared_state.baseline_tput = 100.0
     c.shared_state.save(session_dir)
@@ -335,8 +311,6 @@ async def test_run_closing_phase_writes_report_on_time_exhausted(session_dir):
 
 @pytest.mark.asyncio
 async def test_run_closing_phase_skips_reactor(session_dir):
-    _write_marker_target_baseline(session_dir)
-
     class _SpyBackend(MockBackend):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -347,11 +321,7 @@ async def test_run_closing_phase_skips_reactor(session_dir):
             return await super().run(prompt, **kwargs)
 
     spy = _SpyBackend(ScriptedPlan(turns=[], default_intent=_heartbeat()), name="o")
-    backends = {
-        "orchestration": spy,
-        "critic": MockBackend(ScriptedPlan(turns=[], default_intent=_heartbeat()), name="c"),
-    }
-    c = Coordinator(session_dir, backends=backends)
+    c = Coordinator(session_dir, backends={"orchestration": spy})
     c.sub.register_executor("report", report_executor)
     c.shared_state.baseline_tput = 50.0
     c.shared_state.save(session_dir)
@@ -374,7 +344,7 @@ async def test_run_closing_phase_skips_reactor(session_dir):
 
 @pytest.mark.asyncio
 async def test_run_stops_on_signal_via_stop_event(session_dir):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
     try:
         c._stop.set()
         reason = await c.run(options=RunOptions(max_ticks=10))
@@ -385,7 +355,7 @@ async def test_run_stops_on_signal_via_stop_event(session_dir):
 
 @pytest.mark.asyncio
 async def test_run_stops_on_emergency_crash_count(session_dir):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
     try:
         # Record crashes so the trailing-window rate sees them.
         for _ in range(30):
@@ -398,18 +368,21 @@ async def test_run_stops_on_emergency_crash_count(session_dir):
 
 @pytest.mark.asyncio
 async def test_run_does_not_emergency_below_default_threshold(session_dir):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
+    c.dispatcher.poll_sec = 0.01
     try:
         c.shared_state.crash_count = 5
         reason = await c.run(options=RunOptions(max_ticks=2))
         assert reason == "max_ticks"
+        assert c.shared_state.crash_count == 5
     finally:
         await c.stop()
 
 
 @pytest.mark.asyncio
 async def test_run_records_tick_exception_and_continues(session_dir, monkeypatch):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
+    c.dispatcher.poll_sec = 0.01
     calls = {"n": 0}
 
     async def flaky_dispatcher_once() -> None:
@@ -435,7 +408,8 @@ async def test_run_repeated_tick_exceptions_stop_as_emergency(
     session_dir,
     monkeypatch,
 ):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
+    c.dispatcher.poll_sec = 0.01
 
     async def broken_dispatcher_once() -> None:
         raise RuntimeError("persistent dispatcher boom")
@@ -457,7 +431,7 @@ async def test_run_finally_labels_residual_escape_as_coordinator_exception(
     session_dir,
     monkeypatch,
 ):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
 
     async def broken_dispatcher_once() -> None:
         raise RuntimeError("recorded tick failure")
@@ -481,7 +455,7 @@ async def test_run_finally_labels_residual_escape_as_coordinator_exception(
 @pytest.mark.asyncio
 async def test_run_stops_as_emergency_once_recent_crashes_reach_the_threshold(session_dir, monkeypatch):
     monkeypatch.setattr(coordinator_mod, "_CRASH_EMERGENCY_THRESHOLD", 3)
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
     try:
         for _ in range(4):
             c.shared_state.increment_crash_count()
@@ -493,18 +467,20 @@ async def test_run_stops_as_emergency_once_recent_crashes_reach_the_threshold(se
 
 @pytest.mark.asyncio
 async def test_run_persists_stop_reason_to_state_json(session_dir):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
+    c.dispatcher.poll_sec = 0.01
     try:
         await c.run(options=RunOptions(max_ticks=2))
     finally:
         await c.stop()
     on_disk = json.loads((session_dir / "state.json").read_text())
     assert on_disk["stop_reason"] == "max_ticks"
+    assert c.shared_state.crash_count == 0
 
 
 @pytest.mark.asyncio
 async def test_run_persists_max_minutes_to_state(session_dir):
-    c = Coordinator(session_dir, backends=_backends_silent())
+    c = make_coordinator(session_dir)
     try:
         await c.run(options=RunOptions(max_minutes=42.0, max_ticks=1))
     finally:

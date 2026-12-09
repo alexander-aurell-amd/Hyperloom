@@ -5,18 +5,18 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import os
 import hashlib
 import re
 import stat
-from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from hyperloom_common.shared_storage import SHARED_DIR_MODE, make_shared_dirs, ownership, writable_problems
+from hyperloom.common.dep_checkouts import resolve_dep_dir
+from hyperloom_common.paths import user_data_path
+from hyperloom_common.shared_storage import SHARED_DIR_MODE, make_shared_dirs, ownership
 from hyperloom_common.timeutil import utc_now_compact
 
 log = logging.getLogger(__name__)
@@ -26,8 +26,6 @@ ENV_USER_DATA_PATH = "USER_DATA_PATH"
 POD_LOCAL_WORKSPACE = Path("/workspace")
 ENV_OVERRIDE_ASSET_ROOT = "INFERENCE_OPTIMIZER_ASSET_ROOT"
 ENV_CURRENT_SESSION_DIR = "INFERENCE_OPTIMIZER_CURRENT_SESSION_DIR"
-ENV_CACHE_DIR = "HYPERLOOM_CACHE_DIR"
-ENV_REPO_ROOT = "REPO_ROOT"
 
 # Shipped read-only asset dirs live directly under ``inference_optimizer/``, one level up from this ``session/``
 # module — hence ``.parent.parent``.
@@ -42,7 +40,6 @@ _SESSION_SKELETON: tuple[str, ...] = (
     "storage",
     "reports",
     "agents/orchestration",
-    "agents/critic",
     "runs/baseline",
     "runs/profile",
     "runs/integrate",
@@ -55,15 +52,6 @@ _SESSION_SKELETON: tuple[str, ...] = (
 #: Files whose presence means a directory holds a session that was started: a fresh session is never created there.
 SESSION_FILES: tuple[str, ...] = ("manifest.json", "state.json")
 
-#: The application-private result archive, created by a hosted run beside the skeleton above (not part of it).
-ARCHIVE_DIRNAME = "archive"
-#: The archive's mode: the run's accounts (one group) share it, no one else may even read it.
-ARCHIVE_MODE = 0o2770
-
-#: Top-level session subdirectories that belong to the application alone: never copied into a sandbox, packaged or
-#: shown to a specialist.  Whatever copies a session directory elsewhere must leave these out.
-PRIVATE_SESSION_SUBDIRS: tuple[str, ...] = (ARCHIVE_DIRNAME,)
-
 #: Where an account keeps the coordinator database of a session that holds a credential, below ``${TMPDIR:-/tmp}``:
 #: ``hyperloom-ledger-<uid>/<session id>-<hash of the id>/``, keyed by the session's id, not by the path it is mounted at. Not in the session directory, which the
 #: group can write: SQLite reaches a database, and makes its journal files, by path, so any directory on that path that
@@ -74,18 +62,17 @@ PRIVATE_DB_DIR_PREFIX = "hyperloom-ledger-"
 #: own disk, so a run resumed in a new container (after a preemption, say) finds no database there.
 ENV_LEDGER_DIR = "HYPERLOOM_LEDGER_DIR"
 
-#: The workspace root and its ``runtime/``, where the installer puts what later steps source or run (GEAK litellm config,
-#: source mirrors): the group may enter and read them, only their owner may change them, so no other account can swap
-#: what a run uses. The session directory below the root, with its own ``runtime/`` (lock, ledger, breakdown), is
+#: The workspace root and its ``runtime/`` (the default ``HYPERLOOM_RUNTIME_DIR``, where the installer puts what later
+#: steps source or run): the group may enter and read them, only their owner may change them, so no other account can
+#: swap what a run uses. The session directory below the root, with its own ``runtime/`` (lock, ledger, breakdown), is
 #: ``2775`` instead.
 _INSTALL_OWNED_MODE = 0o2755
 
 # Workspace-shared layout (one copy per $USER_DATA_PATH), with each entry's mode. mkdir-ed by install.sh + reused for
 # every session_dir launched from this workspace.
 _WORKSPACE_SKELETON: dict[str, int] = {
-    "runtime": _INSTALL_OWNED_MODE,  # install-generated runtime state (GEAK litellm config, source mirrors)
-    # Workspace-level KB root; it only coincides with the KB path when session_dir == workspace_root. What the accounts
-    # of a run write there is a marker nothing sources.
+    "runtime": _INSTALL_OWNED_MODE,  # the default HYPERLOOM_RUNTIME_DIR: what the installer writes for later steps
+    # Workspace-level KB root. What the accounts of a run write there is a marker nothing sources.
     "runtime/recipe_kb": SHARED_DIR_MODE,
     "logs": SHARED_DIR_MODE,  # launcher stdout (workspace-shared)
 }
@@ -111,11 +98,11 @@ def default_workspace_root() -> Path:
 
 
 def workspace_root() -> Path:
-    """Operator-facing workspace root: ``$USER_DATA_PATH`` (else ``DEFAULT_SESSION_DIR``), regardless of layout mode."""
+    """Operator-facing workspace root: ``$USER_DATA_PATH``, else :func:`default_workspace_root`."""
     global _WARNED_NO_USER_DATA
-    user_data = (os.environ.get(ENV_USER_DATA_PATH) or "").strip()
+    user_data = user_data_path()
     if user_data:
-        return Path(user_data).expanduser()
+        return user_data
     if not _WARNED_NO_USER_DATA:
         _WARNED_NO_USER_DATA = True
         log.warning(
@@ -148,55 +135,6 @@ def session_dir() -> Path:
     if pinned:
         return Path(pinned)
     return workspace_root()
-
-
-def hosted_session_dir(model_path: str | os.PathLike[str], run_created_at: datetime, run_id: str) -> Path:
-    """The session directory of one hosted run: ``<workspace>/<model>/<UTC creation time>-<sha256(run id)[:8]>``.
-
-    Both parts come from the run, so a restart of the same run lands in the same directory and another run never does.
-    """
-    stamp = run_created_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:8]
-    return workspace_root() / _sanitize_model_basename(model_path) / f"{stamp}-{digest}"
-
-
-def archive_root(session_dir: Path) -> Path:
-    """Where a hosted run archives its results: ``<session_dir>/archive``."""
-    return Path(session_dir) / ARCHIVE_DIRNAME
-
-
-def ensure_archive_root(session_dir: Path) -> Path:
-    """Create :func:`archive_root` with mode :data:`ARCHIVE_MODE` (the session directory, when missing, as
-    :func:`ensure_session_skeleton` makes it) and return it.
-
-    A run's legs may be different accounts of one group on shared storage, so an existing directory is accepted, whoever
-    made it, when this account can create and remove a file in it; it is never chmodded. Who owns it is not compared:
-    in a user namespace another account's directory shows as the overflow id.
-
-    Raises:
-        PermissionError: The archive is a link or not a directory, any account outside its group can read, write or
-            enter it, or this one cannot write it.
-    """
-    make_shared_dirs(session_dir)
-    root = archive_root(session_dir)
-    try:
-        make_shared_dirs(root, mode=ARCHIVE_MODE)
-    except OSError as exc:
-        if exc.errno not in (errno.EEXIST, errno.ELOOP):
-            raise
-        # what already stands there, a link included, is judged below
-    info = os.lstat(root)
-    if not stat.S_ISDIR(info.st_mode):
-        raise PermissionError(f"the archive {root} is not a directory (a link to one is refused too)")
-    if info.st_mode & stat.S_IRWXO:
-        raise PermissionError(
-            f"the archive {root} is open to accounts outside its group (mode {stat.S_IMODE(info.st_mode):04o}, "
-            f"not {ARCHIVE_MODE:04o})"
-        )
-    problems = writable_problems({"the archive": root})
-    if problems:
-        raise PermissionError(f"this account cannot write {problems[0]}")
-    return root
 
 
 def _make_dirs(path: Path, mode: int = SHARED_DIR_MODE) -> None:
@@ -349,57 +287,14 @@ def asset_prompt_references_dir() -> Path:
     return asset_system_prompts_dir() / "references"
 
 
-# Workspace-/session-scoped artefact helpers.
-def runtime_dir() -> Path:
-    """``<workspace_root>/runtime/`` — workspace-shared writable runtime (GEAK litellm config, source mirrors)."""
-    return workspace_root() / "runtime"
-
-
-def _installed_repo_root() -> Path:
-    """The root install.sh's ``resolve_repo_root`` picks when ``$REPO_ROOT`` is unset.
-
-    A source checkout is the directory holding ``pyproject.toml`` above ``src/``; a packaged install (the wheel in
-    site-packages) is the directory holding the ``hyperloom`` package. Deriving it from this file, not the working
-    directory, makes a process started elsewhere (a hosted run's MB entry) find the checkouts install.sh made.
-    """
-    package_parent = Path(__file__).resolve().parents[3]
-    source_root = package_parent.parent
-    return source_root if (source_root / "pyproject.toml").is_file() else package_parent
-
-
-def deps_cache_root() -> Path:
-    """Writable cache root for open-source dependency checkouts: install.sh's ``$REPO_ROOT/.cache``."""
-    override = os.environ.get(ENV_CACHE_DIR)
-    if override:
-        return Path(override)
-    repo_root = os.environ.get(ENV_REPO_ROOT)
-    return (Path(repo_root) if repo_root else _installed_repo_root()) / ".cache"
-
-
-def _dir_mtime(p: Path) -> float:
-    """``p``'s mtime, or ``0.0`` if it vanished mid-resolution (race-safe)."""
-    try:
-        return p.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
-def resolve_dep_dir(name: str, env_var: str | None = None) -> Path:
-    """Resolve a dependency checkout, bridging install.sh's per-revision ``<name>@<sha>`` layout to runtime callers."""
-    if env_var:
-        override = os.environ.get(env_var)
-        if override:
-            return Path(override)
-    root = deps_cache_root()
-    pinned = [p for p in root.glob(f"{name}@*") if p.is_dir()]
-    if pinned:
-        return max(pinned, key=_dir_mtime)
-    return root / name
-
-
 def tracelens_root() -> Path:
     """TraceLens checkout root, via :func:`resolve_dep_dir` (``$TRACELENS_ROOT`` else newest ``TraceLens@<sha>`` else bare)."""
     return resolve_dep_dir("TraceLens", "TRACELENS_ROOT")
+
+
+def tracelens_arch_json(tracelens_root: Path, platform: str) -> Path:
+    """The arch JSON a TraceLens checkout keeps for ``platform``, named by the upper-case GPU label."""
+    return tracelens_root / "TraceLens" / "Agent" / "Analysis" / "utils" / "arch" / f"{platform.strip().upper()}.json"
 
 
 def is_path_within(path: Path, root: Path) -> bool:
@@ -411,17 +306,7 @@ def is_path_within(path: Path, root: Path) -> bool:
         return False
 
 
-def mn_profile_trace_root() -> Path:
-    """``<workspace_root>/profile-traces/`` — multi-node torch profile shared root.
-
-    A profile run without ``$HYPERLOOM_MN_PROFILE_TRACE_DIR`` writes its traces to ``default-<pid>/torch_trace/`` below it.
-    """
-    return workspace_root() / "profile-traces"
-
-
 __all__ = [
-    "ARCHIVE_DIRNAME",
-    "ARCHIVE_MODE",
     "AssetRootNotFound",
     "DEFAULT_SESSION_DIR",
     "ENV_CURRENT_SESSION_DIR",
@@ -430,33 +315,21 @@ __all__ = [
     "ENV_USER_DATA_PATH",
     "PACKAGE_ROOT",
     "PRIVATE_DB_DIR_PREFIX",
-    "PRIVATE_SESSION_SUBDIRS",
     "SESSION_FILES",
     "asset_prompt_references_dir",
     "asset_root",
-    "archive_root",
     "asset_system_prompts_dir",
     "db_path_for",
-    "ensure_archive_root",
     "ensure_session_skeleton",
-    "hosted_session_dir",
     "is_path_within",
     "make_session_dir",
-    "mn_profile_trace_root",
-    "deps_cache_root",
     "ledger_mark_path",
     "named_ledger_dir",
     "private_db_exists",
     "private_db_path_for",
-    "resolve_dep_dir",
-    "runtime_dir",
     "session_dir",
     "session_ledger_key",
     "shared_db_path_for",
+    "tracelens_arch_json",
     "workspace_root",
 ]
-
-
-def stop_request_path(session_dir: Path) -> Path:
-    """The file whose presence is an operator's request to stop the run: ``<session>/hosted/control/stop.json``."""
-    return Path(session_dir) / "hosted" / "control" / "stop.json"

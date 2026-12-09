@@ -20,11 +20,12 @@ import kernelforge.workflows.forge_loop.bootstrap.relay as relay_module
 import kernelforge.workflows.forge_loop.campaign.recovery as recovery_module
 import kernelforge.workflows.forge_loop.roles.agent as agent_module
 import kernelforge.workflows.forge_loop.roles.analysis as analysis_module
-import kernelforge.workflows.forge_loop.roles.orchestration as orchestration_module
 import kernelforge.workflows.forge_loop.roles.supervisor as supervisor_module
 from kernelforge.cli import main
 from kernelforge.workflows.forge_loop.bootstrap.session_budget import _forge_session_timeout_sec
 from kernelforge.config import Config
+from kernelforge.workflows.forge_loop.bootstrap.errors import ForgeLoopError
+from kernelforge.evaluation.scoring import CaseAggregate
 from kernelforge.workflows.forge_loop.campaign.campaign_config import (
     CampaignConfigStore,
     CampaignInputs,
@@ -75,9 +76,8 @@ def _isolate_aiter_cache_env():
                 os.environ[key] = value
 
 
-def test_forge_loop_exposes_the_superset_of_resume_and_orchestration_options():
-    # The resume CLI is a SUPERSET: it keeps our resume/campaign options and also exposes main's orchestration options
-    # (Hyperloom shells out to this command and passes them).
+def test_forge_loop_exposes_the_resume_and_campaign_options_and_none_of_the_retired_ones():
+    # Hyperloom shells out to this command and passes these options.
     runner = CliRunner()
 
     help_result = runner.invoke(main, ["forge-loop", "--help"])
@@ -106,6 +106,9 @@ def test_forge_loop_exposes_the_superset_of_resume_and_orchestration_options():
     assert "--shapes-json" not in help_result.output
     assert "--workload-key" not in help_result.output
     assert "--max-iters" not in help_result.output
+    # The planning stage and the stacking of archived candidates are gone, and so are their switches.
+    assert "--specialist-probe" not in help_result.output
+    assert "--merge-stacking" not in help_result.output
 
 
 def _install_cli_fakes(monkeypatch, tmp_path):
@@ -117,7 +120,10 @@ def _install_cli_fakes(monkeypatch, tmp_path):
         "kb_writes": [],
     }
     monkeypatch.setenv("GPU_TARGET", "gfx942")
-    monkeypatch.setenv("FORGE_KERNEL_BACKEND", "triton")
+    # The fake workspace's kernel carries no backend markers.
+    monkeypatch.setattr(
+        "kernelforge.workflows.forge_loop.campaign.campaign_config.infer_kernel_backend", lambda _paths: "triton"
+    )
 
     def fake_from_env(**overrides):
         captured.setdefault("config_overrides", []).append(dict(overrides))
@@ -264,20 +270,19 @@ def _install_cli_fakes(monkeypatch, tmp_path):
         fake_make_analysis_agent_service,
     )
     captured["analysis_service"] = analysis_service
-    orchestration_service = object()
-
-    def fake_make_orchestration_service(**kwargs):
-        captured["orchestration_service_kwargs"] = kwargs
-        return orchestration_service
-
-    monkeypatch.setattr(
-        orchestration_module,
-        "make_orchestration_service",
-        fake_make_orchestration_service,
-    )
-    captured["orchestration_service"] = orchestration_service
     monkeypatch.setattr(supervisor_module, "make_supervisor_fn", lambda **_kwargs: None)
     return captured
+
+
+def _fail_agent_probe(monkeypatch):
+    """Fail the run after its campaign config is persisted; the returned callable restores the probe."""
+    working_probe = relay_module.probe_agent_profiles
+
+    def failing_probe(*_args, **_kwargs):
+        raise ForgeLoopError("agent probe failed")
+
+    monkeypatch.setattr(relay_module, "probe_agent_profiles", failing_probe)
+    return lambda: monkeypatch.setattr(relay_module, "probe_agent_profiles", working_probe)
 
 
 def _initialize_workspace(tmp_path):
@@ -750,9 +755,11 @@ def _driver_integrity_resume(tmp_path, monkeypatch):
         capture_output=True,
     )
     monkeypatch.setenv("GPU_TARGET", "gfx942")
-    monkeypatch.setenv("FORGE_KERNEL_BACKEND", "triton")
     campaign = create_campaign_config(
-        str(workspace), CampaignInputs(kernel=str(kernel), driver=str(driver), source_files="", program_md_file=None)
+        str(workspace),
+        CampaignInputs(
+            kernel=str(kernel), driver=str(driver), source_files="", program_md_file=None, kernel_backend="triton"
+        ),
     )
     CampaignConfigStore(str(workspace)).save(campaign)
     iter_config = IterationConfig(
@@ -807,11 +814,9 @@ def test_forge_loop_defaults_to_fresh_and_workspace_campaign_root(tmp_path, monk
     assert len(captured["warmstarts"]) == 1
     assert captured["run_kwargs"]["workspace_lock_held"] is True
     assert captured["run_kwargs"]["usage"] is not None
-    assert captured["run_kwargs"]["agents"].orchestration_service is captured["orchestration_service"]
     assert captured["run_kwargs"]["agents"].analysis_service is captured["analysis_service"]
     assert captured["analysis_service_kwargs"]["profiling_enabled"] is False
     assert captured["agent_fn_setup"].task.profiling_enabled is False
-    assert captured["orchestration_service_kwargs"]["enable_plan_critic"] is False
     assert captured["lock_held_during_warmstart"] is True
     assert captured["lock_held_during_run"] is True
     assert captured["lock_held_during_finalization"] is True
@@ -851,7 +856,6 @@ def test_short_forge_budget_keeps_profiling_disabled(
     assert captured["analysis_service_kwargs"]["profiling_enabled"] is False
     assert captured["analysis_service_kwargs"]["timeout_sec"] == 7200
     assert captured["agent_fn_setup"].task.profiling_enabled is False
-    assert captured["orchestration_service_kwargs"]["enable_plan_critic"] is False
 
 
 def test_long_forge_budget_enables_analysis_profiling(tmp_path, monkeypatch):
@@ -865,29 +869,29 @@ def test_long_forge_budget_enables_analysis_profiling(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert captured["analysis_service_kwargs"]["profiling_enabled"] is True
     assert captured["agent_fn_setup"].task.profiling_enabled is True
-    assert captured["orchestration_service_kwargs"]["enable_plan_critic"] is True
 
 
-def test_multi_lane_long_horizon_reports_the_critic_it_enabled(
-    tmp_path,
-    monkeypatch,
-):
-    """What the banner claims has to be what the round buys."""
+def test_the_case_aggregate_belongs_to_the_campaign_and_reaches_the_loop_its_gate_and_the_result(tmp_path, monkeypatch):
     captured = _install_cli_fakes(monkeypatch, tmp_path)
 
-    result, _workspace = _invoke_forge_loop(
-        tmp_path,
-        ["--profiling", "--max-hours", "2.0001", "--lanes", "2"],
-    )
+    result, workspace = _invoke_forge_loop(tmp_path, ["--case-aggregate", "geometric"])
 
     assert result.exit_code == 0, result.output
-    assert captured["analysis_service_kwargs"]["profiling_enabled"] is True
-    assert captured["agent_fn_setup"].task.profiling_enabled is True
-    assert captured["orchestration_service_kwargs"]["enable_plan_critic"] is True
-    assert (
-        "Plan Critic: enabled (long-horizon, same backend/model; skips rounds that continue a kept route)"
-        in result.output
-    )
+    assert CampaignConfigStore(str(workspace)).load().case_aggregate is CaseAggregate.GEOMETRIC
+    assert captured["loops"][0].ic.case_aggregate is CaseAggregate.GEOMETRIC
+    assert captured["agent_fn_setup"].measurement.case_aggregate is CaseAggregate.GEOMETRIC
+    assert _result_payload(result.output)["case_aggregate"] == "geometric"
+
+
+def test_a_campaign_that_names_no_case_aggregate_is_scored_arithmetically(tmp_path, monkeypatch):
+    captured = _install_cli_fakes(monkeypatch, tmp_path)
+
+    result, workspace = _invoke_forge_loop(tmp_path, [])
+
+    assert result.exit_code == 0, result.output
+    assert CampaignConfigStore(str(workspace)).load().case_aggregate is CaseAggregate.ARITHMETIC
+    assert captured["loops"][0].ic.case_aggregate is CaseAggregate.ARITHMETIC
+    assert _result_payload(result.output)["case_aggregate"] == "arithmetic"
 
 
 def test_forge_loop_can_disable_all_experience_kb_io(tmp_path, monkeypatch):
@@ -916,21 +920,6 @@ def test_forge_loop_falls_back_from_unsupported_kernel_backend(tmp_path, monkeyp
         tmp_path,
         ["--kernel-backend", "tilelang"],
     )
-
-    assert result.exit_code == 0, result.output
-    assert "Unknown kernel backend 'tilelang'" in result.output
-    assert "falling back to 'flydsl'" in result.output
-    assert CampaignConfigStore(str(workspace)).load().kernel_backend == "flydsl"
-
-
-def test_forge_loop_falls_back_from_unknown_environment_kernel_backend(
-    tmp_path,
-    monkeypatch,
-):
-    _install_cli_fakes(monkeypatch, tmp_path)
-    monkeypatch.setenv("FORGE_KERNEL_BACKEND", "tilelang")
-
-    result, workspace = _invoke_forge_loop(tmp_path, [])
 
     assert result.exit_code == 0, result.output
     assert "Unknown kernel backend 'tilelang'" in result.output
@@ -1346,19 +1335,19 @@ def test_config_only_failure_retries_fresh_and_releases_setup_lock(
     captured = _install_cli_fakes(monkeypatch, tmp_path)
     workspace, kernel, driver = _initialize_workspace(tmp_path)
     command = _fresh_command(workspace, kernel, driver)
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "invalid")
+    restore_agent_probe = _fail_agent_probe(monkeypatch)
 
     failed = CliRunner().invoke(main, command)
 
     assert failed.exit_code != 0
-    assert "FORGE_PROFILE_TIMEOUT_SEC must be an integer" in failed.output
+    assert "agent probe failed" in failed.output
     store = CampaignConfigStore(str(workspace))
     pending = store.load()
     assert not (store.root / "run_state.json").exists()
     with LoopStateStore(str(workspace)).workspace_lock():
         pass
 
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "1800")
+    restore_agent_probe()
     retried = CliRunner().invoke(main, command)
 
     assert retried.exit_code == 0, retried.output
@@ -1366,28 +1355,10 @@ def test_config_only_failure_retries_fresh_and_releases_setup_lock(
     assert len(captured["loops"]) == 1
 
 
-def test_a_valid_profile_timeout_env_reaches_the_analysis_service(tmp_path, monkeypatch):
-    """FORGE_PROFILE_TIMEOUT_SEC is the Analysis workflow deadline, not just a validated string.
-
-    Resume tooling sets it to shorten that workflow; a value that validates but
-    never reaches ``make_analysis_agent_service`` leaves the run on
-    ``--profile-timeout-sec`` while reporting nothing.
-    """
+def test_profile_timeout_option_reaches_the_analysis_service(tmp_path, monkeypatch):
+    """``--profile-timeout-sec`` is the Analysis workflow deadline the service receives."""
     captured = _install_cli_fakes(monkeypatch, tmp_path)
     workspace, kernel, driver = _initialize_workspace(tmp_path)
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "1234")
-
-    result = CliRunner().invoke(main, _fresh_command(workspace, kernel, driver))
-
-    assert result.exit_code == 0, result.output
-    assert captured["analysis_service_kwargs"]["timeout_sec"] == 1234
-
-
-def test_no_profile_timeout_env_leaves_the_option_default(tmp_path, monkeypatch):
-    """Unset means ``--profile-timeout-sec`` decides, as the help says."""
-    captured = _install_cli_fakes(monkeypatch, tmp_path)
-    workspace, kernel, driver = _initialize_workspace(tmp_path)
-    monkeypatch.delenv("FORGE_PROFILE_TIMEOUT_SEC", raising=False)
 
     result = CliRunner().invoke(main, _fresh_command(workspace, kernel, driver) + ["--profile-timeout-sec", "999"])
 
@@ -1398,14 +1369,14 @@ def test_no_profile_timeout_env_leaves_the_option_default(tmp_path, monkeypatch)
 def test_config_only_retry_rejects_mismatching_inputs(tmp_path, monkeypatch):
     _install_cli_fakes(monkeypatch, tmp_path)
     workspace, kernel, driver = _initialize_workspace(tmp_path)
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "invalid")
+    restore_agent_probe = _fail_agent_probe(monkeypatch)
     initial = CliRunner().invoke(
         main,
         _fresh_command(workspace, kernel, driver),
     )
     store = CampaignConfigStore(str(workspace))
     pending = store.load()
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "1800")
+    restore_agent_probe()
 
     mismatched = CliRunner().invoke(
         main,
@@ -1425,7 +1396,7 @@ def test_config_only_retry_rejects_unrelated_clean_head_movement(
     _install_cli_fakes(monkeypatch, tmp_path)
     workspace, kernel, driver = _initialize_workspace(tmp_path)
     command = _fresh_command(workspace, kernel, driver)
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "invalid")
+    restore_agent_probe = _fail_agent_probe(monkeypatch)
     initial = CliRunner().invoke(main, command)
     store = CampaignConfigStore(str(workspace))
     pending = store.load()
@@ -1437,7 +1408,7 @@ def test_config_only_retry_rejects_unrelated_clean_head_movement(
         check=True,
         capture_output=True,
     )
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "1800")
+    restore_agent_probe()
 
     retried = CliRunner().invoke(main, command)
 
@@ -1454,7 +1425,7 @@ def test_config_only_retry_accepts_single_kb_warm_start_child(
     captured = _install_cli_fakes(monkeypatch, tmp_path)
     workspace, kernel, driver = _initialize_workspace(tmp_path)
     command = _fresh_command(workspace, kernel, driver)
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "invalid")
+    restore_agent_probe = _fail_agent_probe(monkeypatch)
     initial = CliRunner().invoke(main, command)
     store = CampaignConfigStore(str(workspace))
     pending = store.load()
@@ -1466,7 +1437,7 @@ def test_config_only_retry_accepts_single_kb_warm_start_child(
         check=True,
         capture_output=True,
     )
-    monkeypatch.setenv("FORGE_PROFILE_TIMEOUT_SEC", "1800")
+    restore_agent_probe()
 
     retried = CliRunner().invoke(main, command)
 
@@ -1613,24 +1584,6 @@ def test_fresh_campaign_contains_no_shape_metadata(tmp_path, monkeypatch):
     assert captured["loops"]
     assert captured["agent_fn_setup"].measurement.stage_timeout_sec == 1800
     assert captured["agent_fn_setup"].measurement.bench_timeout_sec == 300
-
-
-def test_a_retired_iteration_cap_is_rejected(tmp_path, monkeypatch):
-    """A retired option now costs an exit code instead of being absorbed."""
-    _install_cli_fakes(monkeypatch, tmp_path)
-    workspace, kernel, driver = _initialize_workspace(tmp_path)
-
-    result = CliRunner().invoke(
-        main,
-        [
-            *_fresh_command(workspace, kernel, driver),
-            "--max-iters",
-            "1",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "No such option" in result.output
 
 
 def test_fresh_cli_rejects_existing_state_before_git_or_warmstart(tmp_path, monkeypatch):

@@ -578,11 +578,7 @@ def test_records_survive_on_the_local_backend_too(tmp_path):
     spec, _driver = _spec(tmp_path)
     artifact = b"line1\r\nline2\r\n\xff"
     Path(spec.flydsl_kernel).write_bytes(artifact)
-    knowledge = KnowledgeConfig.from_env(
-        {},
-        mode="local",
-        local_root=tmp_path / "local-knowledge",
-    )
+    knowledge = KnowledgeConfig.from_env({"KNOWLEDGE_LOCAL_ROOT": str(tmp_path / "local-knowledge")}, mode="local")
     assert knowledge.mode is KnowledgeStoreMode.LOCAL
     config = Config.from_env(
         workspace=spec.workspace,
@@ -612,11 +608,7 @@ def test_records_survive_on_the_local_backend_too(tmp_path):
 
 def test_local_materialization_rejects_symlink_artifacts(tmp_path):
     spec, _driver = _spec(tmp_path)
-    knowledge = KnowledgeConfig.from_env(
-        {},
-        mode="local",
-        local_root=tmp_path / "local-knowledge",
-    )
+    knowledge = KnowledgeConfig.from_env({"KNOWLEDGE_LOCAL_ROOT": str(tmp_path / "local-knowledge")}, mode="local")
     config = Config.from_env(
         workspace=spec.workspace,
         gpu_target="gfx950",
@@ -725,7 +717,7 @@ def test_a_refused_candidate_write_raises_the_store_error(
     def refuse(*_args, **_kwargs):
         raise _credentialed_store_error(token)
 
-    monkeypatch.setattr(store, "put_knowledge", refuse)
+    monkeypatch.setattr(store, "replace_knowledge", refuse)
 
     with pytest.raises(KBStoreError, match="the store said .* expired"):
         kb.write_candidate({"tag": "refused"}, files=[spec.flydsl_kernel], speedup=2.0)
@@ -743,7 +735,7 @@ def test_a_refused_flydsl_solution_write_redacts_and_bounds_the_store_error(
     def refuse(*_args, **_kwargs):
         raise _credentialed_store_error(token)
 
-    monkeypatch.setattr(store, "put_knowledge", refuse)
+    monkeypatch.setattr(store, "replace_knowledge", refuse)
 
     outcome = flydsl_kb.write_flydsl_kb_solution(
         flydsl_kb.RewriteKbTarget(spec, str(driver), _remote_config_with_token(tmp_path, token)),

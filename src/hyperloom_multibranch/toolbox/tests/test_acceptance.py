@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from hyperloom.contracts.measurement import AttachmentRef, Purpose, TestKind, TestRequest
+from hyperloom.measure.points import ProfileUnsupported
 from hyperloom.contracts.recipe import (
     ComponentChange,
     ComponentPatches,
@@ -19,6 +22,7 @@ from hyperloom.contracts.recipe import (
 )
 from hyperloom_multibranch.contracts.toolbox import REJECTION_CODES, RequestRejected, WorkloadKind
 from hyperloom_multibranch.toolbox.acceptance import Acceptance, AcceptanceSetup
+from hyperloom_multibranch.toolbox.quality_reference import QualityReferenceMissing
 from hyperloom_multibranch.toolbox.tests.helpers import BAD_DELTA, IMAGE, OTHER_IMAGE, FakePlanner, FakeRepo, build, req
 
 
@@ -45,6 +49,41 @@ async def test_a_delta_that_does_not_fit_the_parent_recipe_is_refused_before_com
     assert rig.planner.calls == []
 
 
+@pytest.mark.parametrize(
+    ("server_args", "malformed"),
+    [
+        ("--compilation-config.custom_ops+rotary_embedding", "--compilation-config.custom_ops+rotary_embedding"),
+        ("--max-num-seqs 256 --enable+fusion", "--enable+fusion"),
+        ("--max-num-seqs=256 --kv:cache=fp8", "--kv:cache"),
+    ],
+    ids=["glued_list_append", "after_a_good_flag", "assigned"],
+)
+async def test_a_flag_no_launch_can_carry_is_refused_before_a_card_is_taken(
+    tmp_path: Path, server_args: str, malformed: str
+) -> None:
+    rig = build(tmp_path)
+    with pytest.raises(RequestRejected) as refused:
+        await rig.toolbox.submit_test(req(server_args=server_args))
+    assert refused.value.code == "delta_not_applicable"
+    assert repr(malformed) in refused.value.reason
+    assert rig.planner.calls == [], "nothing is compiled, queued or measured for it"
+    assert rig.blackboard._state().requests == {}
+
+
+@pytest.mark.parametrize(
+    "server_args",
+    [
+        "--compilation-config.custom_ops=+rotary_embedding",
+        '--compilation-config {"custom_ops":["+rotary_embedding"]}',
+        "--speculative-config.num_speculative_tokens 3 -tp 8 --temperature -1",
+    ],
+    ids=["value_after_equals", "json_value", "dotted_short_and_negative"],
+)
+async def test_flags_a_launch_can_carry_are_accepted(tmp_path: Path, server_args: str) -> None:
+    rig = build(tmp_path)
+    assert await rig.toolbox.submit_test(req(server_args=server_args))
+
+
 async def test_a_surface_mismatch_is_refused(tmp_path: Path) -> None:
     rig = build(tmp_path)
     rig.planner.mismatch = "isl 2048 != 1024"
@@ -52,6 +91,19 @@ async def test_a_surface_mismatch_is_refused(tmp_path: Path) -> None:
         await rig.toolbox.submit_test(req())
     assert refused.value.code == "surface_mismatch"
     assert rig.blackboard._state().requests == {}
+
+
+async def test_a_profile_of_a_framework_that_runs_no_torch_profiler_is_an_unsupported_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build(tmp_path)
+
+    def plan(request: object, parent: object) -> object:
+        raise ProfileUnsupported("framework 'llamacpp' runs under no torch profiler, so it has no profile")
+
+    monkeypatch.setattr(rig.planner, "plan", plan)
+
+    await _rejected(rig, req(), "unsupported_kind")
 
 
 async def test_an_unknown_parent_is_refused(tmp_path: Path) -> None:
@@ -114,8 +166,7 @@ async def test_a_profile_or_repro_test_that_asks_for_accuracy_is_refused_and_nev
 async def test_a_repro_test_is_accepted_without_accuracy_whatever_the_workload(tmp_path: Path) -> None:
     rig = build(tmp_path)  # an InferenceX campaign: a repro is not a purpose the gate reads accuracy from
     case = AttachmentRef("case-1", "dir", "a" * 64)
-    request_id = await rig.toolbox.submit_test(req(kind=TestKind.REPRO, purpose=Purpose.REPRO, attachments=(case,)))
-    await rig.toolbox.drain()
+    request_id = await rig.submit_drain(req(kind=TestKind.REPRO, purpose=Purpose.REPRO, attachments=(case,)))
     ran = next(j for j in rig.executor.jobs if j.request.request_id == request_id)
     assert ran.request.kind is TestKind.REPRO and ran.request.accuracy is False and ran.request.attachments == (case,)
 
@@ -126,8 +177,7 @@ async def test_a_repro_test_is_accepted_without_accuracy_whatever_the_workload(t
 async def _accepted_accuracy(rig, request) -> tuple[bool, bool]:
     """(the accuracy flag the submit log recorded, the flag the executor received)."""
 
-    request_id = await rig.toolbox.submit_test(request)
-    await rig.toolbox.drain()
+    request_id = await rig.submit_drain(request)
     logged = next(e for e in rig.toolbox._log.entries() if e.request_id == request_id)
     ran = next(j for j in rig.executor.jobs if j.request.request_id == request_id)
     return bool(logged.request["accuracy"]), ran.request.accuracy
@@ -299,8 +349,8 @@ def test_a_plain_explore_skips_accuracy_and_its_request_records_the_skip_when_ex
     assert accepted.accuracy is False
 
 
-def test_an_explore_that_adopts_a_lead_with_the_consistency_check_still_runs_accuracy() -> None:
-    request = req(purpose=Purpose.EXPLORE, consistency_check=True)
+def test_an_explore_that_forces_the_long_context_check_still_runs_accuracy() -> None:
+    request = req(purpose=Purpose.EXPLORE, long_context_check=True)
 
     assert _skipping_explore().with_required_accuracy(request).accuracy is True
 
@@ -319,3 +369,40 @@ def test_with_explore_accuracy_off_every_other_purpose_the_gate_reads_still_runs
     gate_read: TestRequest,
 ) -> None:
     assert _skipping_explore().with_required_accuracy(gate_read).accuracy is True
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_scriptable_explore_always_runs_its_quality_gate(asked: bool) -> None:
+    setup = AcceptanceSetup(
+        FakeRepo(), FakePlanner(), IMAGE, workload_kind=WorkloadKind.SCRIPTABLE, explore_accuracy=False
+    )
+    acceptance = Acceptance(setup, is_accepted=lambda request_id: True)
+
+    assert acceptance.with_required_accuracy(req(purpose=Purpose.EXPLORE, accuracy=asked)).accuracy is True
+
+
+async def test_a_scriptable_test_before_its_quality_reference_is_refused_naming_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build(tmp_path)
+
+    def plan(request: object, parent: object) -> object:
+        raise QualityReferenceMissing("the session's quality reference is not established yet")
+
+    monkeypatch.setattr(rig.planner, "plan", plan)
+
+    await _rejected(rig, req(), "quality_reference_missing")
+    assert "quality_reference_missing" in REJECTION_CODES
+
+
+async def test_an_xdit_candidate_on_more_ranks_than_its_cards_is_refused_before_a_card_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = build(tmp_path)
+    point = tmp_path / "point.yaml"
+    envs = {"TP": 2, "EXTRA_XDIT_ARGS": "--use_cfg_parallel"}
+    point.write_text(yaml.safe_dump({"benchmark": {"framework": "xdit", "model": "/models/m", "envs": envs}}))
+    monkeypatch.setattr(rig.planner, "plan", lambda request, parent: SimpleNamespace(points=(point,)))
+
+    await _rejected(rig, req(), "ranks_not_cards")
+    assert "ranks_not_cards" in REJECTION_CODES

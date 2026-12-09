@@ -11,12 +11,13 @@ import pytest
 
 from hyperloom.inference_optimizer import framework_registry as fr
 from hyperloom.inference_optimizer.roofline_ceiling import RooflineBreakdown
+from hyperloom.measure.tests.run_dirs import write_scriptable_run_dir
 from hyperloom.orchestrator.actions.executors import _accuracy_gate as ag
 from hyperloom.orchestrator.actions.executors import benchmark_result as br
-from hyperloom.orchestrator.actions.executors import _grid_runner as gr
-from hyperloom.orchestrator.actions.executors._grid_variant_filter import ServingStack
-from hyperloom.orchestrator.actions.executors import _grid_variant_filter as vf
-from hyperloom.orchestrator.actions.executors import explore as ex
+from hyperloom.orchestrator.actions.executors.grid import _grid_runner as gr
+from hyperloom.orchestrator.actions.executors.grid._grid_variant_filter import ServingStack
+from hyperloom.orchestrator.actions.executors.grid import _grid_variant_filter as vf
+from hyperloom.orchestrator.actions.executors.grid import _grid_base as ex
 
 
 class TestFrameworkRegistry:
@@ -89,20 +90,17 @@ class TestServerArgsEnvName:
 
 
 class TestXditBlacklist:
-    def test_precision_lock_and_quantized_attn(self):
+    def test_precision_lock(self):
         assert vf.xdit_blacklist_reason({"XDIT_USE_FP4_GEMMS": "1"}) is not None
         assert vf.xdit_blacklist_reason({"XDIT_USE_FP8_GEMMS": "1"}) is not None
-        assert vf.xdit_blacklist_reason({"XDIT_ATTENTION_BACKEND": "aiter_fp8"}) is not None
-        assert vf.xdit_blacklist_reason({"RCCL_MSCCL_ENABLE": "1"}) is not None
 
     def test_combo_crash(self):
         reason = vf.xdit_blacklist_reason({"AMD_DIRECT_DISPATCH": "1", "AMDGCN_USE_BUFFER_OPS": "1"})
         assert reason is not None
 
     def test_safe_envs_pass(self):
-        assert vf.xdit_blacklist_reason({"XDIT_ATTENTION_BACKEND": "aiter"}) is None
-        assert vf.xdit_blacklist_reason({"AMDGCN_USE_BUFFER_OPS": "1"}) is None
         assert vf.xdit_blacklist_reason({"XDIT_USE_FP4_GEMMS": "0"}) is None
+        assert vf.xdit_blacklist_reason({"AMDGCN_USE_BUFFER_OPS": "1"}) is None
         assert vf.xdit_blacklist_reason({}) is None
 
     def test_compatibility_filter_drops_blacklisted(self):
@@ -137,22 +135,22 @@ class TestQualityGate:
     def test_quality_gate_passed_skipped_reference_established(self, monkeypatch):
         # The baseline establishing the reference (skipped) must pass even when required and a reference is
         # configured.
-        monkeypatch.setenv("XDIT_QUALITY_REF", "/tmp/ref.png")
+        monkeypatch.setenv("HYPERLOOM_QUALITY_REF", "/tmp/ref.png")
         gate = {"passed": True, "skipped": True, "reason": "reference_established"}
         assert ag.quality_gate_passed(gate, require=True) is True
 
     def test_quality_gate_passed_skipped_fails_closed_when_ref_configured(self, monkeypatch):
         # A variant that SKIPPED the gate while a reference was configured did not actually compare -> fail closed
         # (scriptable require=True).
-        monkeypatch.setenv("XDIT_QUALITY_REF", "/tmp/ref.png")
+        monkeypatch.setenv("HYPERLOOM_QUALITY_REF", "/tmp/ref.png")
         for reason in ("no_reference_or_image", "reference_missing", "image_libs_unavailable"):
             gate = {"passed": True, "skipped": True, "reason": reason}
             assert ag.quality_gate_passed(gate, require=True) is False, reason
 
     def test_quality_gate_passed_skipped_fails_closed_regardless_of_env(self, monkeypatch):
         # A comparison is always expected, so a non-established skip is unverifiable and fails closed even when the
-        # process env carries no XDIT_QUALITY_REF.
-        monkeypatch.delenv("XDIT_QUALITY_REF", raising=False)
+        # process env carries no HYPERLOOM_QUALITY_REF.
+        monkeypatch.delenv("HYPERLOOM_QUALITY_REF", raising=False)
         gate = {"passed": True, "skipped": True, "reason": "no_reference_or_image"}
         assert ag.quality_gate_passed(gate, require=True) is False
         # Serving (require=False) never fails closed on a skip.
@@ -165,21 +163,19 @@ class TestQualityGate:
         assert ag.quality_gate_passed(bad) is False
 
     def test_parse_quality_gate(self, tmp_path):
-        report = tmp_path / "benchmark_report.json"
-        report.write_text(json.dumps({"quality_gate": {"passed": True, "ssim": 0.97}}), encoding="utf-8")
+        run_dir = write_scriptable_run_dir(tmp_path / "suite_run_0", {"passed": True, "ssim": 0.97})
         out = ag.parse_quality_gate(tmp_path)
         assert out["quality_gate"]["passed"] is True
+        assert out["source_file"] == str(run_dir / "report.json")
 
     def test_parse_eval_results_maps_quality_to_accuracy(self, tmp_path):
-        report = tmp_path / "benchmark_report.json"
-        report.write_text(json.dumps({"quality_gate": {"passed": False}}), encoding="utf-8")
+        write_scriptable_run_dir(tmp_path / "suite_run_0", {"passed": False})
         out = ag.parse_eval_results(tmp_path)
         assert out["accuracy"] == 0.0
         assert out["task"] == "quality_gate"
 
     def test_parse_eval_results_quality_pass(self, tmp_path):
-        report = tmp_path / "benchmark_report.json"
-        report.write_text(json.dumps({"quality_gate": {"passed": True}}), encoding="utf-8")
+        write_scriptable_run_dir(tmp_path / "suite_run_0", {"passed": True})
         out = ag.parse_eval_results(tmp_path)
         assert out["accuracy"] == 1.0
 
@@ -190,16 +186,8 @@ class TestQualityGate:
         assert out["task"] == "quality_gate"
         assert "error" in out
 
-    def test_parse_eval_results_scriptable_report_without_gate_fails_closed(self, tmp_path):
-        report = tmp_path / "benchmark_report.json"
-        report.write_text(json.dumps({"output_throughput": 0.42}), encoding="utf-8")
-        out = ag.parse_eval_results(tmp_path, framework="xdit")
-        assert out["accuracy"] == 0.0
-        assert out["task"] == "quality_gate"
-
     def test_parse_eval_results_scriptable_gate_without_limits_is_judged_by_hyperloom(self, tmp_path):
-        report = tmp_path / "benchmark_report.json"
-        report.write_text(json.dumps({"quality_gate": {"ssim": 0.5}}), encoding="utf-8")
+        write_scriptable_run_dir(tmp_path / "suite_run_0", {"ssim": 0.5})
         out = ag.parse_eval_results(tmp_path, framework="xdit")
         assert out["accuracy"] == 0.0
 
@@ -240,20 +228,6 @@ class TestScriptableMeasurement:
     def test_serving_still_requires_completed(self):
         m = {"framework": "sglang", "output_throughput": 100.0, "completed_requests": None}
         assert br.is_valid_measurement(m) is False
-
-    def test_extract_carries_quality_gate(self):
-        report = {
-            "success": True,
-            "framework": "xdit",
-            "workload_kind": "scriptable",
-            "throughput_unit": "img/s",
-            "quality_gate": {"passed": True},
-            "throughput": {"output_throughput": 0.29, "completed_requests": 25},
-        }
-        m = br.extract_benchmark_measurement(report)
-        assert m["workload_kind"] == "scriptable"
-        assert m["quality_gate"] == {"passed": True}
-        assert m["valid_measurement"] is True
 
 
 class TestExploreGrid:
@@ -315,21 +289,25 @@ class TestExploreGrid:
 
 
 def _default_config(kind: str):
-    from hyperloom.orchestrator.actions.executors import _workload_envs as we
+    from hyperloom.orchestrator.actions.executors.workload import _workload_envs as we
     from hyperloom.orchestrator.actions.executors import profile as pf
 
     return {"baseline": we.default_baseline_config, "profile": pf._default_profile_config}[kind]()
 
 
 def _per_framework_tables() -> dict[str, dict]:
-    from hyperloom.orchestrator.actions.executors.benchmark_run import bringup
     from hyperloom.orchestrator.enablement.runtime import adapters
     from inference_suite.frameworks import Framework, framework_facts
 
     return {
         "_ADAPTERS": adapters._ADAPTERS,
-        "parser_source": {item.value: item for item in Framework if framework_facts(item).parser_source is not None},
-        "_DISABLE_CUDA_GRAPH_FLAGS": bringup._DISABLE_CUDA_GRAPH_FLAGS,
+        # D7 holds a Python server to its parser and a native one to its --help.
+        "flag_check": {
+            item.value: item
+            for item in Framework
+            if framework_facts(item).parser_source is not None
+            or (framework_facts(item).server_command is not None and framework_facts(item).server_command.native)
+        },
     }
 
 
@@ -339,15 +317,17 @@ class TestRegistryOwnsPerFrameworkAssets:
     @pytest.mark.parametrize("kind", ["baseline", "profile"])
     @pytest.mark.parametrize("framework", list(fr.FRAMEWORKS))
     def test_every_registered_framework_resolves_its_shipped_config(self, monkeypatch, kind, framework):
+        """A profile configuration ships for exactly the frameworks the torch profiler runs under."""
         monkeypatch.setenv("FRAMEWORK", framework)
         config = _default_config(kind)
         assert config.name == f"{kind}_{framework}.yaml"
-        assert config.is_file()
+        assert config.is_file() is (kind == "baseline" or fr.torch_profiled(framework))
 
     @pytest.mark.parametrize("kind", ["baseline", "profile"])
-    def test_unset_framework_resolves_the_default_config(self, monkeypatch, kind):
+    def test_unset_framework_has_no_config(self, monkeypatch, kind):
         monkeypatch.delenv("FRAMEWORK", raising=False)
-        assert _default_config(kind).name == f"{kind}_{fr.DEFAULT_FRAMEWORK}.yaml"
+        with pytest.raises(RuntimeError, match="FRAMEWORK is not set"):
+            _default_config(kind)
 
     @pytest.mark.parametrize("kind", ["baseline", "profile"])
     def test_unregistered_framework_has_no_config(self, monkeypatch, kind):
@@ -387,7 +367,7 @@ class TestLifecycleScriptableSkip:
         }
         cfg_file = tmp_path / "config.yaml"
         cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-        from hyperloom.orchestrator.actions.executors._server_lifecycle import (
+        from hyperloom.orchestrator.actions.executors.serving._server_lifecycle import (
             resolve_lifecycle_params,
         )
 
@@ -406,7 +386,7 @@ class TestLifecycleScriptableSkip:
         }
         cfg_file = tmp_path / "config.yaml"
         cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-        from hyperloom.orchestrator.actions.executors._server_lifecycle import (
+        from hyperloom.orchestrator.actions.executors.serving._server_lifecycle import (
             resolve_lifecycle_params,
         )
 
@@ -437,7 +417,6 @@ class TestRooflineSnapshotUnits:
         snap = rs.build_roofline_snapshot(
             snapshot_id=1,
             ts="t",
-            analysis_md_path="",
             reading=rs.RooflineReading(achieved_tok_per_sec=0.155),
             framework="xdit",
         )
@@ -449,7 +428,6 @@ class TestRooflineSnapshotUnits:
         snap = rs.build_roofline_snapshot(
             snapshot_id=1,
             ts="t",
-            analysis_md_path="",
             reading=rs.RooflineReading(achieved_tok_per_sec=0.15528),
             framework="xdit",
         )
@@ -463,7 +441,6 @@ class TestRooflineSnapshotUnits:
         snap = rs.build_roofline_snapshot(
             snapshot_id=1,
             ts="t",
-            analysis_md_path="",
             reading=rs.RooflineReading(
                 ceiling=RooflineBreakdown(
                     mem_tok_per_sec=0.0, cmp_tok_per_sec=2.0, peak_tok_per_sec=2.0, bound_kind="compute"
@@ -477,40 +454,6 @@ class TestRooflineSnapshotUnits:
         table = "\n".join(rs.format_roofline_metrics_table(cmp))
         assert "**Roofline ceiling:** 2.0 img/s" in table
         assert "25.0%" in table
-
-
-class TestHyperloomArchSpec:
-    """TraceLens arch spec derived from the board's vendor peaks."""
-
-    def _tab(self):
-        from hyperloom.orchestrator.trace_analysis import tracelens_arch_benchmark as tab
-
-        return tab
-
-    def test_build_spec_mi355x_falls_back_to_vendor(self):
-        tab = self._tab()
-        spec = tab.build_hyperloom_arch_spec("mi355x")
-        assert spec is not None
-        assert spec["mem_bw_gbps"] == pytest.approx(8000.0)
-        assert spec["max_achievable_tflops"]["matrix_bf16"] == pytest.approx(2516.6)
-
-    def test_build_spec_case_insensitive_and_named(self):
-        tab = self._tab()
-        spec = tab.build_hyperloom_arch_spec("MI300X")
-        assert spec is not None
-        assert "matrix_bf16" in spec["max_achievable_tflops"]
-
-    def test_build_spec_unknown_platform_none(self):
-        tab = self._tab()
-        assert tab.build_hyperloom_arch_spec("nvidia-h100") is None
-
-    def test_write_spec_roundtrip(self, tmp_path):
-        tab = self._tab()
-        out = tmp_path / "MI300X.json"
-        assert tab.write_vendor_peak_arch_spec(out, "MI300X", lambda _m: None)
-
-        data = json.loads(out.read_text())
-        assert data["max_achievable_tflops"]["matrix_bf16"] == pytest.approx(1307.4)
 
 
 class TestValidateTraceStructureScriptable:
@@ -590,16 +533,9 @@ class TestQualityGateReportSelection:
     def test_mtime_preferred_over_name_sort(self, tmp_path):
         import time
 
-        sub_a = tmp_path / "aaa"
-        sub_a.mkdir()
-        sub_z = tmp_path / "zzz"
-        sub_z.mkdir()
-
-        report_a = sub_a / "benchmark_report.json"
-        report_a.write_text(json.dumps({"quality_gate": {"passed": False}}), encoding="utf-8")
+        write_scriptable_run_dir(tmp_path / "aaa", {"passed": False})
         time.sleep(0.05)
-        report_z = sub_z / "benchmark_report.json"
-        report_z.write_text(json.dumps({"quality_gate": {"passed": True}}), encoding="utf-8")
+        write_scriptable_run_dir(tmp_path / "zzz", {"passed": True})
 
         out = ag.parse_quality_gate(tmp_path)
         assert out["quality_gate"]["passed"] is True
@@ -611,17 +547,7 @@ class TestSuiteQualityGate:
 
     @staticmethod
     def _round(tmp_path, quality_gate):
-        from hyperloom.common.tests.test_round_measurement import _fixed
-        from inference_suite.contracts import RunLayout, ScriptableResult, WorkloadKind
-
-        result = {"output_throughput": 0.5, "completed": 4, "quality_gate": quality_gate}
-        report = _fixed(
-            workload_kind=WorkloadKind.SCRIPTABLE, fixed=None, scriptable=ScriptableResult("client/r.json", result)
-        )
-        layout = RunLayout(tmp_path / "round" / "suite_run_0")
-        layout.root.mkdir(parents=True)
-        layout.report.write_text(json.dumps(report.to_document()), encoding="utf-8")
-        return tmp_path / "round"
+        return write_scriptable_run_dir(tmp_path / "round" / "suite_run_0", quality_gate).parent
 
     @pytest.mark.parametrize(
         ("scores", "passed"),

@@ -24,6 +24,9 @@ from hyperloom.measure.sandboxes import BRANCH_ID_KEY, PURPOSE_KEY
 from hyperloom.sandbox.e2b import E2BSandboxProvider, RetryPolicy
 from hyperloom.sandbox.socket import (
     IDEMPOTENCY_KEY,
+    PENDING_TIMEOUT_KEY,
+    RESERVED_METADATA_KEYS,
+    RESERVED_METADATA_PREFIX,
     CreateOptions,
     Role,
     Sandbox,
@@ -34,6 +37,11 @@ from hyperloom.sandbox.socket import (
     SandboxUnavailable,
 )
 from hyperloom.sandbox.tests.e2b_standin import ENVD_ENV, StandIn, StandInTemplate, unavailable_reason
+from hyperloom.sandbox.tests.test_sandbox_e2b import (
+    KEY_DEV,
+    _Service,
+    service,  # noqa: F401 (the canned service the metadata case runs against, no envd needed)
+)
 from hyperloom_multibranch.contracts.blackboard.vocab import LeaseKind
 from hyperloom_multibranch.contracts.toolbox import LeaseCharge
 from hyperloom_multibranch.contracts.toolbox import REJECTION_CODES, BranchLease, MeasurementCapacity, RequestRejected
@@ -45,6 +53,7 @@ from hyperloom_multibranch.toolbox.hosted_leases import (
     GrantLimits,
     HostedBranchLeases,
     LeaseTuning,
+    lease_shortfall,
 )
 
 #: The ``dev`` templates by card count; the names are opaque, the cards are the keys.
@@ -176,7 +185,7 @@ async def test_the_lease_hands_over_a_sandbox_that_runs_commands_and_holds_files
     assert lease.sandbox.run("echo hello").stdout == "hello\n"
     lease.sandbox.write_file(f"{lease.root}/note.txt", b"data")
     assert lease.sandbox.read_file(f"{lease.root}/note.txt") == b"data"
-    assert lease.sandbox.list_dir(str(lease.root)) == ["note.txt"]
+    assert [e.name for e in lease.sandbox.list_entries(str(lease.root))] == ["note.txt"]
     # The file API and the processes agree on the working directory: a process sees the file the API wrote.
     assert lease.sandbox.run(f"cat {lease.root}/note.txt").stdout == "data"
 
@@ -406,6 +415,33 @@ async def test_a_wait_that_is_not_a_number_of_seconds_is_refused_before_anything
     assert hosted.provider.creates == [] and hosted.leases.capacity().leased_cards == 0
 
 
+# -- metadata --------------------------------------------------------------------------------------------------------
+
+
+async def test_a_dev_sandbox_create_carries_the_hosts_metadata_and_only_keys_a_host_may_not_add(
+    service: _Service,
+) -> None:
+    """The lease's own keys are all ones ``HYPERLOOM_SANDBOX_METADATA`` refuses; the host's pair goes beside them."""
+    service.reply("POST", "/v2/sandboxes", (403, {"code": 403, "message": "refused"}))
+    service.reply("GET", "/v2/sandboxes", (200, []))
+    added = {"agent-sandbox.io/workspace": "my-gpu-workspace"}
+    provider = E2BSandboxProvider(
+        {"dev": KEY_DEV}, api_url=service.url, sandbox_url=service.url, retry=_RETRY, metadata=added
+    )
+    leases = HostedBranchLeases(provider, GrantLimits(8, 8, 400.0, 600), DevSession("run-1", 2, _BY_CARDS), _FAST)
+    try:
+        with pytest.raises(SandboxDenied):
+            await leases.lease("b02", 2, charge=LeaseCharge(LeaseKind.DEV, "b02"))
+    finally:
+        await asyncio.to_thread(leases.close)
+    (sent,) = [call.body["metadata"] for call in service.calls("POST", "/v2/sandboxes")]
+    assert sent["agent-sandbox.io/workspace"] == "my-gpu-workspace"
+    assert (sent[RUN_ID_KEY], sent[BRANCH_ID_KEY], sent[PURPOSE_KEY]) == ("run-1", "b02", LEASE_PURPOSE)
+    own = set(sent) - set(added)
+    assert PENDING_TIMEOUT_KEY in own and IDEMPOTENCY_KEY in own
+    assert {key for key in own if not key.startswith(RESERVED_METADATA_PREFIX)} <= RESERVED_METADATA_KEYS
+
+
 # -- every exit path -------------------------------------------------------------------------------------------------
 
 
@@ -539,6 +575,24 @@ def test_a_sandbox_lives_its_holders_term_and_a_margin_within_the_grants_runtime
     assert leases.lifetime_sec(None) == 7200 - LIFETIME_MARGIN_SEC
     assert leases.lifetime_sec(1799.5) == 1800 + LIFETIME_MARGIN_SEC
     assert leases.lifetime_sec(6 * 3600) == 7200 - LIFETIME_MARGIN_SEC
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("sandboxes", [1, 2, 3])
+def test_the_shortfall_of_a_grant_is_what_refuses_its_first_lease(tp: int, sandboxes: int) -> None:
+    """``lease_shortfall`` says a grant can admit a lease exactly where the leases themselves admit the first one."""
+    for gpus in range(tp, 3 * tp + 1):
+        grant = GrantLimits(sandboxes, gpus, 10.0, 7200)
+        leases = HostedBranchLeases(object(), grant, DevSession("run-1", tp, _BY_CARDS))  # type: ignore[arg-type]
+        shortfall = lease_shortfall(grant, tp)
+        try:
+            leases._promise("b1", tp)
+        except RequestRejected as refused:
+            assert refused.code == "lease_leaves_no_measurement"
+            assert shortfall is not None, (gpus, sandboxes, tp)
+        else:
+            assert shortfall is None, (gpus, sandboxes, tp, shortfall)
+        assert (shortfall is None) == (gpus >= 2 * tp and sandboxes >= 2)
 
 
 def test_the_session_needs_a_template_of_its_own_card_count_and_a_run() -> None:

@@ -27,7 +27,7 @@ async def test_handoff_preserves_environment_values(
     coord.session_dir = tmp_path
     coord.shared_state = SharedState(
         model_path="/models/example",
-        current_best={"extra_envs": expected, "optimization_stack": []},
+        current_best={"extra_envs": expected},
     )
     coord._record_geak_kernel_journey = lambda _result: None
     monkeypatch.setenv("FRAMEWORK", "sglang")
@@ -71,7 +71,6 @@ def capture_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         coord._record_geak_kernel_journey = lambda _result: None
         monkeypatch.setenv("FRAMEWORK", framework)
         monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
-        monkeypatch.delenv("GPU_MEMORY_UTILIZATION", raising=False)
 
         stop_geak_before_launch(monkeypatch)
         await coord.phase_kernel._run_geak_kernel_phase(from_phase="KERNEL")

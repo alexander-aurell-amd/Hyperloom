@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,6 +28,7 @@ from hyperloom.contracts.measurement import (
 )
 from hyperloom.measure.checkpoint import CheckpointPlan
 from hyperloom.measure.failures import classify_test_failure
+from hyperloom.measure.hosted_log import STATE_FINISHED, Record
 from hyperloom.measure.points import AcceptedMeasurement
 from hyperloom.measure.socket import TestCall, TestOutcome
 from hyperloom.measure.tests.hosted_fixtures import make_rig, point_yaml
@@ -41,7 +42,7 @@ from hyperloom_multibranch.toolbox.acceptance import Acceptance, AcceptanceSetup
 from hyperloom_multibranch.toolbox.agentx_checkpoint import CheckpointReferences
 from hyperloom_multibranch.toolbox.attempts import AttemptRunner, TestJob
 from hyperloom_multibranch.toolbox.hosted_executor import HostedExecutor
-from hyperloom_multibranch.toolbox.tests.helpers import FakePlanner, FakeRepo, build, req
+from hyperloom_multibranch.toolbox.tests.helpers import FakePlanner, FakeRepo, build, req, settled_result
 from hyperloom_multibranch.toolbox.tests.test_hosted_executor import POLICY, PointPlanner
 
 P50, TOTAL = AgentXObjective.P50_INTERACTIVITY, AgentXObjective.TOTAL_TOKEN_THROUGHPUT
@@ -63,9 +64,11 @@ class _Commits:
 
 
 class _Points(FakePlanner):
+    """Plans one point, written where acceptance reads it."""
+
     def plan(self, request, parent):  # type: ignore[no-untyped-def]
         super().plan(request, parent)
-        return AcceptedMeasurement(None, (Path("point.yaml"),))  # type: ignore[arg-type]
+        return AcceptedMeasurement(None, (point_yaml(Path(tempfile.mkdtemp(prefix="hl-point-"))),))  # type: ignore[arg-type]
 
 
 async def _accepted(request, mode=EarlyStopMode.SHADOW, objective=P50, commits=None) -> CheckpointPlan | None:  # type: ignore[no-untyped-def]
@@ -114,24 +117,32 @@ async def test_an_explore_whose_parent_recorded_no_median_runs_unjudged_and_says
 
 
 class _Journal:
-    def latest(self, request_id: str) -> object:
-        return None
+    """Records the verified bundle each call landed, as the hosted backend's journal does."""
+
+    def __init__(self) -> None:
+        self.landed: Record | None = None
+
+    def latest(self, request_id: str) -> Record | None:
+        return self.landed
 
     def next_attempt(self, request_id: str) -> int:
         return 1
 
 
 class _Stopping:
-    """A backend whose sandbox stopped the test at the checkpoint and left its ruling in the measured round's slot."""
+    """A backend whose sandbox stopped the test at the checkpoint, left its ruling in the measured round's slot and landed
+    its verified bundle, as a runner writes one after a stopped round."""
 
     name = "hosted"
-    journal = _Journal()
 
     def __init__(self) -> None:
         self.calls: list[TestCall] = []
+        self.journal = _Journal()
 
     def run_test(self, call: TestCall) -> TestOutcome:
         self.calls.append(call)
+        extra = {"verified": True, "manifest_sha256": "d" * 64}
+        self.journal.landed = Record("r1", 1, STATE_FINISHED, "sbx-1", str(call.output_dir), call.task_id, extra)
         slot = Path(call.output_dir) / "variant_00_test"
         slot.mkdir(parents=True)
         (slot / "agentx_checkpoint.json").write_text(json.dumps(RULING.to_document()), encoding="utf-8")
@@ -144,7 +155,7 @@ class _Stopping:
 
 def _job(point: Path, plan: CheckpointPlan | None) -> TestJob:
     accepted = AcceptedMeasurement(None, (point,), checkpoint=plan)  # type: ignore[arg-type]
-    return TestJob(req().accepted("b1-000001"), 1, (), 2, 2, accepted)
+    return TestJob(req().accepted("b1-000001"), 1, (), 2, accepted)
 
 
 async def test_a_test_the_checkpoint_stopped_is_the_candidates_failure_and_carries_the_ruling(tmp_path: Path) -> None:
@@ -215,10 +226,7 @@ async def test_a_recorded_ruling_the_bundle_does_not_hold_is_named_on_reverify(t
     tb = build(tmp_path, executor=executor, planner=PointPlanner(point), policy=POLICY)
     await tb.toolbox.start()
     request_id = await tb.toolbox.submit_test(req())
-    await asyncio.wait_for(tb.toolbox.drain(), 60)
-    entry = tb.toolbox._log.get(request_id)
-    assert entry is not None and entry.outcome is not None
-    result = TestResult.from_document(entry.outcome["result"])
+    result = await settled_result(tb.toolbox, request_id)
     assert result.agentx_checkpoint is None and executor.difference(result) is None
 
     claimed = replace(result, agentx_checkpoint=RULING)

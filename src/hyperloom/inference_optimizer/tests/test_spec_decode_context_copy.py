@@ -18,13 +18,12 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from hyperloom.orchestrator.actions.executors import _integrate_bench as integrate_bench
-from hyperloom.orchestrator.actions.executors import _ray_serving
-from hyperloom.orchestrator.actions.executors._grid_runner import VariantResult, _build_variant_yaml
-from hyperloom.orchestrator.actions.executors._launch_evidence import RequestedLaunch, build_launch_evidence
+from hyperloom.orchestrator.actions.executors.integrate import _integrate_bench as integrate_bench
+from hyperloom.orchestrator.actions.executors.grid._grid_runner import VariantResult, _build_variant_yaml
+from hyperloom.orchestrator.actions.executors.workload._launch_evidence import RequestedLaunch, build_launch_evidence
 from hyperloom.orchestrator.actions.executors.explore import ExploreExecutor
 from hyperloom.orchestrator.actions.executors.integrate_patch import IntegratePatchExecutor
-from hyperloom.orchestrator.actions.executors._spec_decode_context_copy import (
+from hyperloom.orchestrator.actions.executors.framework_change._spec_decode_context_copy import (
     CONTEXT_COPY_REFUSAL,
     context_copy_method,
     context_copy_refusal,
@@ -32,6 +31,7 @@ from hyperloom.orchestrator.actions.executors._spec_decode_context_copy import (
 from hyperloom.orchestrator.bus.resource_lock import SqliteLeaseBackend
 from hyperloom.orchestrator.bus.storage.connection import SqliteConnection
 from hyperloom.orchestrator.loop.sub_agent_runner import RunnerContext, SubAgentRunner
+from hyperloom.orchestrator.state.round_store import RoundStore
 from hyperloom.orchestrator.state.shared_state import EnablementRound, SharedState
 from hyperloom.orchestrator.state.task_registry import Task, TaskRegistry, TaskSpec
 from hyperloom.orchestrator.tests._helpers import integrate_extra
@@ -65,6 +65,11 @@ from hyperloom.orchestrator.tests._helpers import integrate_extra
             "",
             id="replaces-object",
         ),
+        pytest.param("--spec-type draft-mtp,ngram-mod -md /m/head.gguf", "ngram-mod", id="llamacpp-ngram-in-a-list"),
+        pytest.param("--spec-type ngram-simple --spec-type draft-mtp", "ngram-simple", id="llamacpp-types-add-up"),
+        pytest.param("--spec-default -ngl 99", "ngram-mod", id="llamacpp-default-before-a-short-flag"),
+        pytest.param("--spec-type draft-mtp --spec-default", "ngram-mod", id="llamacpp-type-then-the-default"),
+        pytest.param("--spec-default --spec-type draft-mtp", "ngram-mod", id="llamacpp-default-then-a-type"),
         pytest.param("--speculative-algorithm EAGLE3 --speculative-num-steps 3", "", id="sglang-eagle3"),
         pytest.param("--speculative-algorithm NEXTN", "", id="sglang-nextn"),
         pytest.param("--max-num-seqs 64 --kv-cache-dtype fp8", "", id="no-draft"),
@@ -80,11 +85,18 @@ def test_a_copying_draft_in_a_server_args_env_is_found():
     assert context_copy_method("", {"VLLM_ROCM_USE_AITER": "1"}) == ""
 
 
+def test_a_copying_draft_llama_server_reads_from_its_environment_is_found_whatever_types_the_argv_adds():
+    assert context_copy_method("-ngl 99", {"LLAMA_ARG_SPEC_TYPE": "ngram-map-k"}) == "ngram-map-k"
+    assert context_copy_method("--spec-type draft-mtp", {"LLAMA_ARG_SPEC_TYPE": "ngram-map-k"}) == "ngram-map-k"
+
+
 # --------------------------------------------------------------------------
 # what introducing or changing one means
 # --------------------------------------------------------------------------
 _NGRAM = '--speculative-config {"method":"ngram","num_speculative_tokens":7}'
 _EAGLE = '--speculative-config {"method":"eagle3","model":"/m/eagle","num_speculative_tokens":3}'
+_LLAMA_MTP = "-md /m/head.gguf --spec-type draft-mtp --spec-draft-n-max 5"
+_LLAMA_NGRAM = "--spec-type ngram-simple"
 
 
 @pytest.mark.parametrize(
@@ -99,6 +111,16 @@ _EAGLE = '--speculative-config {"method":"eagle3","model":"/m/eagle","num_specul
         pytest.param(_NGRAM, _EAGLE, False, id="switches-to-a-model-draft"),
         pytest.param("", _EAGLE, False, id="introduces-a-model-draft"),
         pytest.param("", "--max-num-seqs 64", False, id="no-draft"),
+        pytest.param(_LLAMA_MTP, f"{_LLAMA_MTP} --spec-type draft-mtp,ngram-mod", True, id="llamacpp-adds-to-a-draft"),
+        pytest.param("-ngl 99", f"-ngl 99 {_LLAMA_NGRAM}", True, id="llamacpp-introduces"),
+        pytest.param(_LLAMA_NGRAM, f"{_LLAMA_NGRAM} --spec-ngram-simple-size-n 16", True, id="llamacpp-tunes"),
+        pytest.param("-ngl 99", "-ngl 99 --spec-default", True, id="llamacpp-default-introduces"),
+        pytest.param(
+            "--spec-default -ngl 99", "--spec-default -ngl 99 --ctx-size 8192", False, id="llamacpp-default-left-alone"
+        ),
+        pytest.param("--spec-default", "-ngl 99", False, id="llamacpp-drops-the-default"),
+        pytest.param(_LLAMA_MTP, f"{_LLAMA_MTP} --spec-default", True, id="llamacpp-default-added-to-a-draft"),
+        pytest.param("-ngl 99 --spec-default", "--spec-default -ngl 99", False, id="llamacpp-default-moved"),
     ],
 )
 def test_a_candidate_is_refused_when_it_introduces_or_changes_a_copying_draft(base, candidate, refused):
@@ -115,20 +137,26 @@ def test_a_speculative_env_change_on_a_copying_base_is_a_change():
     assert not context_copy_refusal(argv, base_envs, argv, {**base_envs, "SGLANG_USE_AITER": "1"})
 
 
+def test_a_copying_draft_switched_through_llama_server_s_environment_is_a_change():
+    argv = "-ngl 99"
+    assert context_copy_refusal(
+        argv, {"LLAMA_ARG_SPEC_TYPE": "ngram-simple"}, argv, {"LLAMA_ARG_SPEC_TYPE": "ngram-mod"}
+    )
+
+
 # --------------------------------------------------------------------------
 # explore
 # --------------------------------------------------------------------------
 @pytest.fixture
 def sub_agent_runner(tmp_path):
     db = SqliteConnection(tmp_path / "db.db")
-    runner = SubAgentRunner(SqliteLeaseBackend(db), TaskRegistry(db))
+    runner = SubAgentRunner(SqliteLeaseBackend(db), TaskRegistry(db), RoundStore(db))
     yield runner, TaskRegistry(db)
     db.close()
 
 
 @pytest.fixture(autouse=True)
-def _isolate(tmp_path_factory, monkeypatch):
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_LEAK_ROOTS", str(tmp_path_factory.mktemp("leak_root")))
+def _isolate(monkeypatch):
     monkeypatch.delenv("HYPERLOOM_AGENTX", raising=False)
     monkeypatch.delenv("HYPERLOOM_PERF_METRIC", raising=False)
     monkeypatch.delenv("HYPERLOOM_PERF_NOISE_PCT", raising=False)
@@ -151,7 +179,6 @@ def _base_yaml(path: Path) -> Path:
             "profiler": {
                 "torch_profiler": {"enabled": False},
                 "system_profiler": {"enabled": False},
-                "tracelens": {"enabled": False},
             },
             "gpu_selection": {"auto": False},
         },
@@ -230,7 +257,7 @@ async def _explore(sub_agent_runner, tmp_path, names: list[str], *, entry: dict 
     )
     sub.register_executor("explore", ExploreExecutor(session_dir=tmp_path))
     with patch(
-        "hyperloom.orchestrator.actions.executors._grid_runner.run_with_session_kill",
+        "hyperloom.orchestrator.actions.executors.grid._grid_runner.run_with_session_kill",
         side_effect=_fake_run,
     ):
         res = await sub.run_task(task)
@@ -283,7 +310,6 @@ async def _integrate(
     monkeypatch.setenv("USER_DATA_PATH", str(tmp_path))
     monkeypatch.setattr(integrate_bench, "run_grid", fake_run_grid)
     monkeypatch.setattr(integrate_bench, "prepare_grid_benchmark_config", lambda *_args, **_kwargs: config_path)
-    monkeypatch.setattr(_ray_serving, "maybe_serving_lease", lambda **_kwargs: None)
     params = {
         "specialist_task_id": "t-spec",
         "config_path": str(config_path),
@@ -308,7 +334,6 @@ async def _integrate(
         framework="vllm",
         benchmark_mode=benchmark_mode,
         current_best={"tput": _BASE_TPUT, "extra_server_args": stack_args},
-        get_specialist_patch_verdict=lambda _sid: "approve",
         save=lambda _path: None,
     )
     return await IntegratePatchExecutor(session_dir=session_dir)(ctx), benched

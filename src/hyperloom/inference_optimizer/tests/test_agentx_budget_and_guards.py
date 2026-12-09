@@ -10,10 +10,7 @@ import argparse
 import pytest
 
 from hyperloom.inference_optimizer.cli import _preflight_agentx_backend, session_resume
-from hyperloom.inference_optimizer.cli.bootstrap import (
-    MEASUREMENT_EPOCH,
-    measurement_state_is_stale,
-)
+from hyperloom.inference_optimizer.cli.bootstrap import measurement_state_is_stale
 from hyperloom.inference_optimizer.cli.parser import DEFAULT_MAX_HOURS
 from hyperloom.inference_optimizer.cli.session_setup import _SessionStart, _apply_default_budget
 
@@ -23,7 +20,6 @@ def _budget_args(**over) -> argparse.Namespace:
         # What the parser produces when ``--max-hours`` is absent: the flag
         # carries no argparse default, so the budget is unsettled, not 2.0.
         max_hours=None,
-        conc_sweep_total_budget_sec=9000,
     )
     base.update(over)
     return argparse.Namespace(**base)
@@ -54,7 +50,6 @@ def test_agentx_does_not_expand_benchmark_caps(native_benchmark, monkeypatch):
     _on(monkeypatch, native_benchmark)
     args = _budget_args()
     _apply_default_budget(args)
-    assert args.conc_sweep_total_budget_sec == 9000
     from hyperloom.orchestrator.actions.executors._subprocess_kill import resolve_benchmark_timeouts
 
     monkeypatch.delenv("INFERENCE_OPTIMIZER_BENCHMARK_TIMEOUT_SEC", raising=False)
@@ -134,9 +129,8 @@ def test_scriptable_guard_is_inert_without_agentx(monkeypatch):
 
 
 class _St:
-    def __init__(self, mode="", epoch=MEASUREMENT_EPOCH, backend="inferencex"):
+    def __init__(self, mode="", backend="inferencex"):
         self.benchmark_mode = mode
-        self.measurement_epoch = epoch
         self.agentx_backend = backend
 
 
@@ -174,31 +168,17 @@ def test_resume_rejects_a_missing_backend(native_benchmark, monkeypatch):
     assert "backend" in measurement_state_is_stale(_St("agentx", backend=""))
 
 
-@pytest.mark.parametrize("mode", ["agentx", "synthetic", ""])
-@pytest.mark.parametrize("epoch", [0, 1])
-def test_resume_refuses_every_session_measured_before_the_switch(native_benchmark, monkeypatch, mode, epoch):
-    """A session from before the move onto inference_suite cannot resume, whatever it measured."""
-    if mode == "agentx":
-        _on(monkeypatch, native_benchmark)
-    else:
-        _off(monkeypatch)
-    assert "epoch" in measurement_state_is_stale(_St(mode, epoch))
-
-
-def test_resume_refuses_a_state_without_the_epoch_field(monkeypatch):
-    _off(monkeypatch)
-    assert "epoch" in measurement_state_is_stale(object())
-
-
 def test_agentic_backend_names_inferencex_unless_mlperf_is_asked_for():
     from hyperloom.common.agentx_workload import agentic_backend
 
     assert agentic_backend({}) == "inferencex"
-    assert agentic_backend({"HYPERLOOM_AGENTIC_BACKEND": "other"}) == "inferencex"
+    assert agentic_backend({"HYPERLOOM_AGENTIC_BACKEND": "inferencex"}) == "inferencex"
     assert agentic_backend({"HYPERLOOM_AGENTIC_BACKEND": "MLPerf"}) == "mlperf"
 
 
-def test_resume_tolerates_sessions_predating_the_mode_field(monkeypatch):
-    """An empty mode means "not asserted", not "mismatch"."""
-    _off(monkeypatch)
-    assert measurement_state_is_stale(_St("", backend="")) == ""
+def test_agentic_backend_refuses_a_value_that_names_no_backend():
+    from hyperloom.common.agentx_workload import agentic_backend
+    from hyperloom_common.env import EnvValueError
+
+    with pytest.raises(EnvValueError, match="HYPERLOOM_AGENTIC_BACKEND"):
+        agentic_backend({"HYPERLOOM_AGENTIC_BACKEND": "MLPerf-v6"})

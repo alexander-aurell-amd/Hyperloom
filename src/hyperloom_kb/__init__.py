@@ -20,7 +20,7 @@ from hyperloom_kb.identity import (
 from hyperloom_kb.knowledge_read import (
     PLANNER_PROMPT_HASH,
     PLANNER_SYSTEM_PROMPT,
-    AnthropicPlannerBackend,
+    GatewayPlannerBackend,
     KnowledgeReadError,
     KnowledgeReadService,
     LLMQueryPlanner,
@@ -134,9 +134,6 @@ from hyperloom_kb.schema import (
     default_search_weight,
     derive_schema_ref,
 )
-from hyperloom_kb.service import (
-    CompleteExperienceRequired,
-)
 from hyperloom_kb.storage import (
     ExperienceStore,
     ImmutableExperienceConflict,
@@ -148,18 +145,8 @@ from hyperloom_kb.storage import (
     canonical_experience_bytes,
     experience_content_hash,
 )
-from hyperloom_kb.sync import (
-    GLOBAL_TOKEN_ENV,
-    GLOBAL_URL_ENV,
-    SyncUnavailable,
-    global_config_from_env,
-)
-from hyperloom_kb.transitions import (
-    ExperienceConflictError,
-)
 
 __all__ = [
-    "AnthropicPlannerBackend",
     "CATEGORIES",
     "CURRENT_SCHEMA_VERSION",
     "KNOWLEDGE_FIELDS",
@@ -172,12 +159,10 @@ __all__ = [
     "CandidateProvider",
     "CapabilityState",
     "CapabilityUnavailable",
-    "CompleteExperienceRequired",
     "ConfigurationError",
     "ConfiguredExperienceKB",
     "EXPERIENCE_ID_NAMESPACE",
     "Experience",
-    "ExperienceConflictError",
     "ExperienceDeclaration",
     "ExperienceHTTPService",
     "ExperienceRenderer",
@@ -193,8 +178,7 @@ __all__ = [
     "FilePath",
     "FileRef",
     "FileStore",
-    "GLOBAL_TOKEN_ENV",
-    "GLOBAL_URL_ENV",
+    "GatewayPlannerBackend",
     "GroupCandidate",
     "HTTPServiceConfig",
     "HTTPServiceError",
@@ -269,7 +253,6 @@ __all__ = [
     "SessionValue",
     "StorageContractError",
     "StoredExperience",
-    "SyncUnavailable",
     "UnsupportedSchemaVersion",
     "ViewUnavailable",
     "WeightedGroupResult",
@@ -284,7 +267,6 @@ __all__ = [
     "experience_content_hash",
     "experience_kb_from_env",
     "file_ref",
-    "global_config_from_env",
     "is_loopback",
     "load_declaration",
     "render_complete_experience",

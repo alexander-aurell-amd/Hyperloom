@@ -23,12 +23,13 @@ configured, so a host that is set up wrong refuses at start, naming every item, 
   commit is read from the image's installed upstream (``sglang`` for ``sgl_kernel``, ``vllm`` for ``vllm``: its
   ``direct_url.json``, or the checkout it was installed from) or, for sglang, its checkout ``/sgl-workspace/sglang``;
   for an image that names none, it is the commit the host's setup was told (``HYPERLOOM_BUILD_SGLANG_REF``, which
-  ``build_setup --sglang-ref`` records);
-- the importable TraceLens is the commit this repository pins (``TRACELENS_REF``): read from a git checkout or the
-  installed version's ``+g<commit>``; when neither names a commit, the toolbox's TraceLens imports must succeed.
+  ``build_setup --sglang-ref`` records); for a component built from the checkout the operator pinned, no image names
+  one: it is the ``HEAD`` of the framework checkout ``FRAMEWORK_REPO_PATH``, whose checkout is a worktree of it. Each
+  checkout's directory is its full commit id;
 
 The signing key's mode and owner are checked where it is loaded (:func:`signing_key_problem`). Access is judged from
-mode bits as user 65534 with no supplementary groups (``setpriv --clear-groups``); ACLs are not read.
+mode bits as user 65534 with no supplementary groups (``setpriv --clear-groups``), or from an access ACL entry naming
+that user, under the ACL's mask.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ import logging
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -55,16 +57,13 @@ from urllib.parse import unquote, urlparse
 from hyperloom.common.agent_isolation import NoIsolation
 from hyperloom.measure.jit.native.config import BuildStoreConfigError
 from hyperloom.measure.runner.native.isolated import NOBODY, SOURCE_ROOT, account_problem, compile_bwrap, unisolated
-from hyperloom.measure.runner.native.recipes import RECIPE_FACTORIES
-from hyperloom.orchestrator.trace_analysis import TRACELENS_REF
+from hyperloom_multibranch.frameworks import image_components
 
 __all__ = [
     "FULL_COMMIT",
     "IMAGE_CHECKOUTS",
-    "IMAGE_SGLANG_CHECKOUT",
     "ImageUpstream",
     "PreflightSite",
-    "SGL_KERNEL",
     "build_preflight",
     "changeable_by_others",
     "git_head",
@@ -76,30 +75,28 @@ __all__ = [
     "site_upstreams",
     "sources_problems",
     "tamper_problems",
-    "tracelens_problem",
     "unreachable",
 ]
 
 logger = logging.getLogger(__name__)
 
-#: The native component built from sglang's ``sgl-kernel``.
-SGL_KERNEL = "sgl_kernel"
 #: A full commit id as git names one: forty lowercase hexadecimal digits.
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
-#: Where the sglang images keep the checkout their ``sglang`` is installed from.
-IMAGE_SGLANG_CHECKOUT = Path("/sgl-workspace/sglang")
 #: The image's own checkout of a component's upstream, where it keeps one.
-IMAGE_CHECKOUTS = {SGL_KERNEL: IMAGE_SGLANG_CHECKOUT}
-_TRACELENS = "TraceLens"
-#: The modules of this repository that import TraceLens when the toolbox starts or analyses a trace.
-_TRACELENS_USERS = (
-    "hyperloom.orchestrator.trace_analysis.tracelens_skill_runner",
-    "hyperloom.orchestrator.trace_analysis.tracelens_analysis",
-)
-_VERSION_COMMIT = re.compile(r"\+g([0-9a-f]{7,40})")
+IMAGE_CHECKOUTS = {
+    component: framework.image_checkout
+    for component, framework in image_components().items()
+    if framework.image_checkout is not None
+}
 _GIT_TIMEOUT_SEC = 30
 _READ, _RUN = stat.S_IROTH, stat.S_IXOTH
 _OWNER_SHIFT, _GROUP_SHIFT = 6, 3
+#: The access ACL as the kernel keeps it: a version word, then (tag, permissions, id) per entry (``acl_ea.h``).
+_ACL_XATTR = "system.posix_acl_access"
+_ACL_HEADER = 4
+_ACL_ENTRY = struct.Struct("<HHI")
+_ACL_USER, _ACL_MASK = 0x02, 0x10
+_ALL = 0o7
 #: Any access by the group or others.
 _OTHERS_ACCESS = 0o077
 #: Write access by the group or others: what lets another user change a file or a directory's entries.
@@ -129,11 +126,6 @@ class ImageUpstream:
     component: str
     ref: str
     checkout: Path | None
-
-
-#: The installed distribution whose commit each native component
-#: (:data:`~hyperloom.measure.runner.native.recipes.RECIPE_FACTORIES`) is built from.
-_DISTRIBUTIONS = {SGL_KERNEL: "sglang", "vllm": "vllm"}
 
 
 def _git(directory: Path, *args: str) -> str | None:
@@ -184,8 +176,8 @@ def image_upstreams(image_root: Path, checkouts: Mapping[str, Path] = IMAGE_CHEC
     its installed upstream names, or the head of the checkout it was installed from, or else of the component's
     checkout in ``checkouts``. A component none of them names is left out."""
     found = []
-    for component in RECIPE_FACTORIES:
-        installed = _installed_upstream(image_root, component, _DISTRIBUTIONS[component])
+    for component, framework in image_components().items():
+        installed = _installed_upstream(image_root, component, framework.distribution)
         own = checkouts.get(component)
         head = git_head(own) if installed is None and own is not None and own.is_dir() else None
         if head is not None:
@@ -195,8 +187,27 @@ def image_upstreams(image_root: Path, checkouts: Mapping[str, Path] = IMAGE_CHEC
     return found
 
 
-def _allows(found: os.stat_result, bits: int) -> bool:
-    """Whether user 65534, with no supplementary group, has ``bits`` (as the others' bits) on ``found``."""
+def _acl_bits(path: Path) -> int | None:
+    """What the access ACL of ``path`` grants user 65534 by an entry naming it, under the ACL's mask; ``None`` when no
+    entry names it (or the filesystem keeps no ACL)."""
+    try:
+        raw = os.getxattr(path, _ACL_XATTR)
+    except OSError:
+        return None
+    offsets = range(_ACL_HEADER, len(raw) - _ACL_ENTRY.size + 1, _ACL_ENTRY.size)
+    entries = [_ACL_ENTRY.unpack_from(raw, offset) for offset in offsets]
+    named = [perm for tag, perm, uid in entries if tag == _ACL_USER and uid == NOBODY]
+    if not named:
+        return None
+    return named[0] & next((perm for tag, perm, _uid in entries if tag == _ACL_MASK), _ALL)
+
+
+def _allows(path: Path, found: os.stat_result, bits: int) -> bool:
+    """Whether user 65534, with no supplementary group, has ``bits`` on ``path`` (``found``): as an ACL entry naming it
+    grants them, else as the others' bits."""
+    named = None if found.st_uid == NOBODY else _acl_bits(path)
+    if named is not None:
+        return named & bits == bits
     shift = _OWNER_SHIFT if found.st_uid == NOBODY else _GROUP_SHIFT if found.st_gid == NOBODY else 0
     return (found.st_mode >> shift) & bits == bits
 
@@ -228,7 +239,7 @@ def _blocked(path: Path, bits: int, what: str) -> str | None:
         found = stat_path(path)
     except OSError:
         return f"{path} does not exist"
-    return None if _allows(found, bits) else f"{_describe(path, found)} does not let user {NOBODY} {what}"
+    return None if _allows(path, found, bits) else f"{_describe(path, found)} does not let user {NOBODY} {what}"
 
 
 def signing_key_problem(path: Path, euid: int) -> str | None:
@@ -369,11 +380,15 @@ def site_upstreams(site: PreflightSite) -> list[ImageUpstream]:
 def sources_problems(site: PreflightSite, upstreams: Sequence[ImageUpstream]) -> Iterator[str]:
     """Whether ``HYPERLOOM_BUILD_SOURCES`` holds the checkouts of ``upstreams``, the image's (see the module)."""
     if not upstreams:
-        names = " or ".join(_DISTRIBUTIONS.values())
+        frameworks = image_components().values()
+        distributions = [framework.distribution for framework in frameworks]
+        envs = [framework.commit_env for framework in frameworks if framework.commit_env]
+        names, checkouts, refs = (
+            " or ".join(map(str, items)) for items in (distributions, IMAGE_CHECKOUTS.values(), envs)
+        )
         yield (
             f"the image's upstream commits cannot be read: HYPERLOOM_BUILD_IMAGE_ROOT {site.image_root} installs no "
-            f"{names} that names one, {IMAGE_SGLANG_CHECKOUT} is not a git checkout and HYPERLOOM_BUILD_SGLANG_REF "
-            "is not set"
+            f"{names} that names one, {checkouts} is not a git checkout and {refs} is not set"
         )
         return
     for up in upstreams:
@@ -389,46 +404,6 @@ def sources_problems(site: PreflightSite, upstreams: Sequence[ImageUpstream]) ->
     if not image_checkouts(site.sources, upstreams):
         wanted = ", ".join(str(site.sources / up.component / up.ref) for up in upstreams)
         yield f"HYPERLOOM_BUILD_SOURCES holds no checkout of what the image installs: wanted one of {wanted}"
-
-
-def _same_commit(found: str, pin: str) -> bool:
-    return pin.startswith(found) or found.startswith(pin)
-
-
-def _installed_commit(package: str, location: Path) -> str | None:
-    """The commit of the installed distribution ``package`` when it is the one at ``location``."""
-    try:
-        distribution = importlib.metadata.distribution(package)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    if Path(str(distribution.locate_file(""))).resolve() != location.resolve():
-        return None
-    commit = (_direct_url(distribution).get("vcs_info") or {}).get("commit_id")
-    if isinstance(commit, str) and commit:
-        return commit
-    match = _VERSION_COMMIT.search(distribution.version or "")
-    return match.group(1) if match else None
-
-
-def tracelens_problem(
-    pin: str = TRACELENS_REF, *, package: str = _TRACELENS, users: Sequence[str] = _TRACELENS_USERS
-) -> str | None:
-    """Why the importable ``package`` is not the pinned TraceLens ``pin`` (see the module); ``None`` when it is."""
-    spec = importlib.util.find_spec(package)
-    if spec is None or not spec.submodule_search_locations:
-        return f"{package} is not importable; install the pinned commit {pin}"
-    location = Path(next(iter(spec.submodule_search_locations))).parent
-    found = git_head(location) if (location / ".git").exists() else _installed_commit(package, location)
-    if found is not None:
-        if _same_commit(found, pin):
-            return None
-        return f"{package} at {location} is commit {found}, not the pinned {pin}"
-    for user in users:
-        try:
-            importlib.import_module(user)
-        except ImportError as exc:
-            return f"{package} at {location} names no commit and {user} cannot import it: {exc}; install {pin}"
-    return None
 
 
 def _isolation_problems(account: str | None) -> list[str]:
@@ -452,8 +427,9 @@ def _isolation_problems(account: str | None) -> list[str]:
     return [unisolated(account, bwrap)]
 
 
-def build_preflight(site: PreflightSite) -> None:
-    """Check what the host's native builds need (see the module).
+def build_preflight(site: PreflightSite) -> list[ImageUpstream]:
+    """Check what the host's native builds need (see the module); the upstream commit of each native component, which
+    the checks found checked out.
 
     Raises:
         BuildStoreConfigError: Naming every item that is not as it must be.
@@ -465,11 +441,9 @@ def build_preflight(site: PreflightSite) -> None:
     problems.extend(sources_problems(site, upstreams))
     problems.extend((reach_problems if account is None else missing_problems)(site, checkouts))
     problems.extend(tamper_problems(site, checkouts))
-    tracelens_issue = tracelens_problem()
-    if tracelens_issue is not None:
-        problems.append(tracelens_issue)
     if problems:
         raise BuildStoreConfigError(
             "native builds are configured (HYPERLOOM_BUILD_STORE) and this host is not ready for them: "
             + "; ".join(problems)
         )
+    return upstreams

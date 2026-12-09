@@ -1,8 +1,8 @@
 ---
 myst:
     html_meta:
-        "description": "Reference for Hyperloom operator scripts: dump_session_breakdown, dump_session_report, and event_counts. Use these utilities to inspect, export, and report on session data."
-        "keywords": "Hyperloom, operator scripts, session breakdown, session report, event counts, LLM inference, AMD GPU, ROCm, debugging, observability, operator tools"
+        "description": "Reference for Hyperloom operator scripts: dump_session_breakdown and event_counts. Use these utilities to inspect and export session data."
+        "keywords": "Hyperloom, operator scripts, session breakdown, event counts, LLM inference, AMD GPU, ROCm, debugging, observability, operator tools"
 ---
 # Hyperloom operator scripts
 
@@ -14,7 +14,7 @@ session directory.
 When no explicit `--session-dir` is given, scripts resolve the active session in
 two steps: `INFERENCE_OPTIMIZER_CURRENT_SESSION_DIR` when set, otherwise the
 workspace root (`USER_DATA_PATH`, falling back to `/workspace/hyperloom`). This
-does **not** auto-discover the latest `$USER_DATA_PATH/<model>/<ts>/` per-session
+does not auto-discover the latest `$USER_DATA_PATH/<model>/<ts>/` per-session
 subdir — under the per-model timestamp layout, pass `--session-dir` explicitly
 (or rely on `INFERENCE_OPTIMIZER_CURRENT_SESSION_DIR`, which the CLI sets during
 a run). See [Hyperloom authentication and credentials](authentication.md).
@@ -72,57 +72,6 @@ collector warnings to the `warnings[]` field rather than failing.
 
 ---
 
-## `dump_session_report.py`
-
-Render a markdown session report from a `session_breakdown.json`.
-Deterministic by default; optionally large language model (LLM)-polished when an
-OpenAI-compatible endpoint is configured.
-
-Use this when:
-
-* You want a human-readable summary to paste into a PR, Slack, or
-  email.
-* You want to generate the same report for many sessions in bulk.
-
-### Usage
-
-Use the following commands to render a session report.
-
-```bash
-# Deterministic only (no LLM):
-python -m hyperloom session report \
-    --input  /shared/hyperloom-sessions/<user>/<sid>/session_breakdown.json \
-    --output /shared/hyperloom-sessions/<user>/<sid>/session_report.md
-
-# With LLM-polished prose (OpenAI-compatible endpoint):
-HYPERLOOM_REPORT_LLM_BACKEND=openai \
-OPENAI_BASE_URL=https://your-openai-compatible-endpoint/v1 \
-OPENAI_API_KEY=... \
-python -m hyperloom session report \
-    --input  /shared/hyperloom-sessions/<user>/<sid>/session_breakdown.json \
-    --output /shared/hyperloom-sessions/<user>/<sid>/session_report.md
-```
-
-When `--output` is omitted the report is written to
-`<session_dir>/session_report.md` next to the input file. The LLM
-user prompt and raw response (when used) are persisted alongside as
-`session_report_prompt.json` / `session_report_llm_raw.txt` so
-hallucinations can be audited after the fact.
-
-### LLM hardening
-
-The script applies the following safeguards when LLM polishing is enabled.
-
-* The deterministic skeleton (headline numbers, action_path,
-  kernel_lifecycle counts) is generated *without* the LLM; the LLM
-  only rewrites prose.
-* If the LLM call fails (timeout, 5xx, malformed response), the
-  script falls back to the deterministic report and exits 0.
-* If you do not want any LLM call, leave
-  `HYPERLOOM_REPORT_LLM_BACKEND` unset.
-
----
-
 ## `event_counts.py`
 
 Print recent action / proposal / kernel counts from a session's
@@ -155,9 +104,7 @@ The script emits a JSON object of event categories and counts.
 ```json
 {
   "delegated:kernel_optimization:succeeded": 7,
-  "delegated:tracelens_analysis:succeeded": 1,
   "kernel_request:kernel_optimization": 7,
-  "kernel_request:tracelens_analysis": 1,
   "kernel_response:kernel_optimization:KEEP": 3,
   "kernel_response:kernel_optimization:NEEDS_REVIEW": 4,
   "proposal:explore": 12,
@@ -177,12 +124,12 @@ shows many `kernel_request:*` and few `kernel_response:*`.
 The same tools package also contains smaller utilities that are useful during
 incident response or launch validation:
 
-* `backfill_langfuse.py`: replay one finished session's `reports/trace/` into
-  Langfuse after the fact:
-  `python -m hyperloom session backfill --session-dir <SD> [--dry-run]`.
-* `preflight_optimizer.py`: launcher-side local preflight for stale serving
+* `preflight_optimizer.py`: launcher-side local preflight for running or
+  leftover optimizer sessions (`hyperloom optimize` and multi-branch) and serving
   processes, torch/ROCm device visibility, GPU VRAM occupancy (exits non-zero
-  when any card exceeds 1% of its total capacity), and model path existence:
+  when the kernel lists a process with more than 1 GiB on any card; where it
+  cannot be read, when a card uses more than 1% of its total capacity and more
+  than 1 GiB), and model path existence:
   `python -m hyperloom check MODEL_PATH`.
   A non-zero exit must abort the launch.
 * `read_optimizer_state.py`: concise `state.json` / lifecycle summary:

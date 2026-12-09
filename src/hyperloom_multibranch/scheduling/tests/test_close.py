@@ -24,12 +24,12 @@ from typing import Any
 import pytest
 
 from hyperloom_common.io import append_jsonl, atomic_write_json
-from hyperloom.common.outside_facts.image_check import FactResult, ImageCheckMode, ImageCheckReport
-from hyperloom.common.outside_facts.image_check_eval import Status
 from hyperloom.common.owner_scope import local_owner_scope
 from hyperloom.common.outside_facts.rule_pack import rule_pack_identity
 from hyperloom.contracts.recipe import LaunchConfig, Recipe
 from hyperloom.measure.compile import LocalBlobStore
+from hyperloom.measure.pins import ActiveImage, PinnedImage
+from hyperloom.measure.stack_identity import StackIdentity
 from hyperloom.orchestrator.knowledge.remote_recipe import KBStoreError
 from hyperloom.orchestrator.knowledge.remote_recipe.client import RemoteRecipeClient
 from hyperloom.contracts.recipe import PatchRef
@@ -40,29 +40,37 @@ from hyperloom_multibranch.contracts.repo import RebasedPatch, ReplacedPatch, Re
 from hyperloom_multibranch.contracts.toolbox import QueueState
 from hyperloom_multibranch.blackboard import LocalBlackboard
 from hyperloom_multibranch.blackboard.knowledge.recipe_writeback import FinalRecipe
+from hyperloom.inference_optimizer.session.base_launch import write_base_launch
 from hyperloom_multibranch.blackboard.knowledge.tests.fakes import FakeRecipeStore
+from hyperloom_multibranch.blackboard.knowledge.tests.test_breakdown import frozen_base_launch
 from hyperloom_multibranch.blackboard.knowledge.tests.test_recipe_writeback import final
 from hyperloom_multibranch.blackboard.rsi.archive import ARCHIVE_ENV, ARCHIVED, SKIPPED
 from hyperloom_multibranch.blackboard.rsi.authoring import PLAYBOOK_SYSTEM_PROMPT
 from hyperloom_multibranch.blackboard.rsi.lesson_curation import NO_LESSONS
-from hyperloom_multibranch.blackboard.rsi.frontier import FrontierPolicy, FrontierScoring
 from hyperloom_multibranch.blackboard.knowledge.warm_start import PreparedReplay, WarmLead
-from hyperloom_multibranch.blackboard.rsi.session import DISABLED, WRITTEN, CloseStep, KnowledgeClose, close_knowledge
-from hyperloom_multibranch.scheduling import mb_fakes
+from hyperloom_multibranch.blackboard.rsi.session import (
+    DISABLED,
+    NO_KB,
+    WRITTEN,
+    CloseStep,
+    CloseTargets,
+    KnowledgeClose,
+    close_knowledge,
+)
+from hyperloom_multibranch.scheduling import exports
 from hyperloom_multibranch.blackboard.tests.factories import FakeClock
 from hyperloom_multibranch.blackboard.tests.sessions import METRIC, scripted_session
 from hyperloom_multibranch.scheduling.close import (
     CloseReport,
     Closer,
+    SessionBusy,
     ended_before_final,
     report_document,
     report_markdown,
 )
 from hyperloom_multibranch.scheduling.clock import Clock
-from hyperloom_multibranch.scheduling.dashboard import SessionDashboard
 from hyperloom_multibranch.scheduling.decisions import Decision, DecisionKind, DecisionLog
 from hyperloom_multibranch.scheduling.exports import (
-    IMAGE_CHECK_FILE,
     CloseAuthoring,
     ExportServices,
     ExportSources,
@@ -83,8 +91,8 @@ from hyperloom_multibranch.scheduling.launch_isolation import LaunchIsolation
 from hyperloom_multibranch.scheduling.layout import SessionLayout, create_session
 from hyperloom_multibranch.scheduling.manifest import CodeVersion, SessionManifest
 from hyperloom_multibranch.scheduling.roster import RosterCaps
+from hyperloom_multibranch.scheduling.session_image import record_stack
 from hyperloom_multibranch.scheduling.settings import InferenceXShape, KernelOptimizer, RunSettings, Workload
-from hyperloom_multibranch.scheduling.mb_fakes import MB_FAKE_EXPERIENCE_KB
 from hyperloom_multibranch.scheduling.processes import SCHEDULER_BRANCH, ProcessRecord
 from hyperloom_multibranch.scheduling.stops import SessionStopReason, StopReport
 
@@ -184,13 +192,6 @@ class ChosenRepo:
         return self.final.recipe
 
 
-class AfterStopToolbox:
-    """A toolbox already closed by the stop; CLOSE must not ask it for its queue. A failure double."""
-
-    async def queue_state(self) -> QueueState:
-        raise AssertionError("CLOSE rebuilds the dashboard with the queue the stop reported")
-
-
 class UnreachableStore(FakeRecipeStore):
     """A Recipe KB store that cannot be reached; a failure double, not a placeholder."""
 
@@ -230,14 +231,6 @@ def layout(tmp_path: Path) -> SessionLayout:
 
 
 AUTHOR_MODEL = "author-model"
-#: What the session's image check found: one fact of the pack that does not hold here.
-IMAGE_CHECK = ImageCheckReport(
-    ImageCheckMode.WARN,
-    rule_pack_identity(),
-    "2026-10-24T00:00:00Z",
-    {"python": "/usr/bin/python3"},
-    (FactResult("sglang.renamed-flag", "sglang", Status.FAIL, (), "the flag is gone"),),
-)
 
 
 def _closer(
@@ -248,24 +241,20 @@ def _closer(
     kb_client: RemoteRecipeClient | None,
     author: ScriptedCompletion | None = None,
     curator: ScriptedCompletion | None = None,
-    image_check: ImageCheckReport | None = None,
     warm_leads: tuple[WarmLead, ...] = (),
 ) -> Closer:
     """CLOSE with ``recipe`` committed as :data:`CHOSEN`, its files in the session's blob store and not in the
-    repository; ``curator`` curates the lesson pool; ``image_check`` is what the session's image check found, and
-    ``warm_leads`` PRELUDE's leads."""
+    repository; ``curator`` curates the lesson pool, and ``warm_leads`` are PRELUDE's leads."""
 
     author = author or ScriptedCompletion()
     curator = curator or ScriptedCompletion()
-    progress = FrontierScoring(blackboard, FrontierPolicy(metric=METRIC))  # type: ignore[arg-type]
     blobs = LocalBlobStore(layout.blobs)
     for path in (
         *(patch.path for component in recipe.recipe.components for patch in component.patches),
         *(kernel.ref for kernel in recipe.recipe.kernels),
     ):
         blobs.put((recipe.files_root / path).read_bytes())
-    dashboard = SessionDashboard(blackboard, progress, AfterStopToolbox(), METRIC, layout.dashboard)  # type: ignore[arg-type]
-    sources = ExportSources(blackboard, ChosenRepo(recipe), blobs, dashboard, image_check, warm_leads)
+    sources = ExportSources(blackboard, ChosenRepo(recipe), blobs, warm_leads)
     services = ExportServices(kb_client, CloseAuthoring(author, AUTHOR_MODEL), CloseAuthoring(curator, AUTHOR_MODEL))
     exports = SessionExports(layout, sources, METRIC, BUDGET_SECONDS, services)  # type: ignore[arg-type]
     return Closer(layout, stopper, exports, CLOCK, ISOLATION)  # type: ignore[arg-type]
@@ -275,15 +264,21 @@ def _clean() -> RecordingStopper:
     return RecordingStopper(StopReport((), QueueState()))
 
 
+@pytest.mark.parametrize(
+    ("stack", "source"), [(None, "declared"), (StackIdentity("vllm", "0.9.0", {"vllm.version": "0.9.0"}), "stack")]
+)
 async def test_close_publishes_the_final_recipe_exports_and_stops_everything(
     layout: SessionLayout,
     blackboard: LocalBlackboard,
     final: FinalRecipe,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stack: StackIdentity | None,
+    source: str,
 ) -> None:
     monkeypatch.setenv(ARCHIVE_ENV, str(tmp_path / "archive"))
-    monkeypatch.setenv(KB_URL, "http://127.0.0.1:9/kb")
+    if stack is not None:
+        record_stack(layout, PinnedImage(ActiveImage(stack.ref, stack.digest), stack))
     store = FakeRecipeStore(champion={"metric": "optimized_throughput", "session_id": "older", "value": 1000.0})
     stopper = _clean()
     author, curator = ScriptedCompletion(), ScriptedCompletion()
@@ -291,23 +286,23 @@ async def test_close_publishes_the_final_recipe_exports_and_stops_everything(
     (layout.logs / "agents").mkdir(parents=True, exist_ok=True)
     (layout.logs / "agents" / "resources.jsonl").write_text(json.dumps(reading) + "\n", "utf-8")
 
-    closer = _closer(layout, blackboard, stopper, final, RemoteRecipeClient(store), author, curator, IMAGE_CHECK)
+    closer = _closer(layout, blackboard, stopper, final, RemoteRecipeClient(store), author, curator)
     report = await closer.close(SessionStopReason.TIME_EXHAUSTED, CHOICE, "", HARD_STOP)
 
     assert report.exports is not None and report.exports.kb_write_back.status == "written"
     assert store.promoted is not None and store.promoted[2] == 1041.0
     assert store.knowledge is not None
     assert store.knowledge["provenance"]["rule_pack"] == dict(rule_pack_identity())
+    assert store.knowledge["provenance"]["base_image_source"] == source
     recipe_files = sorted(path.read_bytes() for path in final.files_root.rglob("*") if path.is_file())
     assert sorted(store.uploads.values()) == recipe_files and not any(layout.final.iterdir())
     assert (stopper.reasons, stopper.events) == ([SessionStopReason.TIME_EXHAUSTED], [f"stop by {HARD_STOP}"])
     assert report.exports.breakdown == layout.reports / "session_breakdown.json"
-    assert json.loads((layout.reports / IMAGE_CHECK_FILE).read_text()) == IMAGE_CHECK.to_json()
     breakdown = json.loads(report.exports.breakdown.read_text())
     assert breakdown["close"]["kb_write_back"]["status"] == "written"
     knowledge = breakdown["close"]["knowledge"]
     for step in ("experiences", "learnings"):
-        assert (knowledge[step]["status"], knowledge[step]["reason"]) == (DISABLED, MB_FAKE_EXPERIENCE_KB)
+        assert (knowledge[step]["status"], knowledge[step]["reason"]) == (DISABLED, NO_KB)
     assert knowledge["archive"]["status"] == ARCHIVED and any((tmp_path / "archive").iterdir())
     assert [system for system, _user in author.calls] == [PLAYBOOK_SYSTEM_PROMPT]
     assert knowledge["playbook"]["status"] in (WRITTEN, SKIPPED)
@@ -319,11 +314,6 @@ async def test_close_publishes_the_final_recipe_exports_and_stops_everything(
     assert breakdown["close"]["final"]["commit_id"] == CHOSEN
     assert breakdown["close"]["selection"]["chosen"]["commit"] == CHOSEN
     assert (breakdown["close"]["selection"]["metric"], breakdown["close"]["selection"]["primary_conc"]) == (METRIC, 64)
-    files = report.exports.dashboard
-    assert (files.json.parent, files.html.parent) == (layout.dashboard, layout.dashboard)
-    dashboard = json.loads(files.json.read_text())
-    assert dashboard["queue"]["running_by_branch"] == {} and dashboard["queue"]["queued_by_branch"] == {}
-    assert any(row.get("frontier") for row in dashboard["branches"])
     written = json.loads(layout.report.read_text())
     assert (written["stop_reason"], written["stop"]["clean"]) == ("time_exhausted", True)
     assert written["final"]["chosen"]["commit"] == CHOSEN and written["exports"]["knowledge"] == knowledge
@@ -341,11 +331,11 @@ async def test_close_publishes_the_final_recipe_exports_and_stops_everything(
     )
     assert "Chosen: integration `i1`" in markdown
     header = (
-        "| candidate | commit | eligible | gain over baseline % | reproduced | vs its record % | refused by "
-        "| waived for the root | regression cases | degraded concs | error |"
+        f"| candidate | commit | eligible | {METRIC} at conc 64 | gain over baseline % | reproduced | vs its record % "
+        "| refused by | waived for the root | regression cases | degraded concs | error |"
     )
     assert header in markdown
-    assert f"Experiences: {DISABLED} {MB_FAKE_EXPERIENCE_KB}" in markdown
+    assert f"Experiences: {DISABLED} {NO_KB}" in markdown
     assert f"Playbook: {knowledge['playbook']['status']}" in markdown
     assert f"Lesson curation: {SKIPPED} {NO_LESSONS}" in markdown
     assert f"Lesson standings: {knowledge['lesson_standings']['status']}" in markdown
@@ -383,6 +373,50 @@ async def test_the_breakdown_spend_includes_the_close_llm_calls(
     assert spend["llm_usd"] == pytest.approx(before + 0.11)
 
 
+async def test_a_later_close_rebuilds_the_breakdown_without_a_skipped_sweep(
+    layout: SessionLayout,
+    blackboard: LocalBlackboard,
+    final: FinalRecipe,
+) -> None:
+    """A first FINAL that chose nothing leaves a ``skipped`` sweep in the report and the breakdown; a later CLOSE (a
+    resume, a ``final-only``) rebuilds the breakdown without it, and the sweep that follows writes it again."""
+
+    skipped = {
+        "status": "skipped",
+        "skip_reason": "no_optimization",
+        "baseline": {"points": []},
+        "optimized": {"points": []},
+    }
+    (layout.reports / "conc_sweep_summary.json").write_text(json.dumps(skipped))
+    (layout.reports / "session_breakdown.json").write_text(json.dumps({"conc_sweep_summary": skipped}))
+
+    closed = await _closer(layout, blackboard, _clean(), final, None).close(
+        SessionStopReason.TIME_EXHAUSTED, CHOICE, "", HARD_STOP
+    )
+
+    assert closed.exports is not None
+    assert "conc_sweep_summary" not in json.loads(closed.exports.breakdown.read_text())
+
+
+async def test_the_close_breakdown_reports_the_base_frozen_in_the_toolbox(
+    layout: SessionLayout,
+    blackboard: LocalBlackboard,
+    final: FinalRecipe,
+) -> None:
+    layout.toolbox.mkdir(parents=True, exist_ok=True)
+    base = frozen_base_launch()
+    write_base_launch(layout.toolbox, base)
+
+    closed = await _closer(layout, blackboard, _clean(), final, None).close(
+        SessionStopReason.TIME_EXHAUSTED, CHOICE, "", HARD_STOP
+    )
+
+    assert closed.exports is not None
+    metadata = json.loads(closed.exports.breakdown.read_text())["metadata"]
+    assert metadata["base_launch"]["source"] == base.to_document()["source"]
+    assert metadata["base_launch"]["topology"] == base.to_document()["topology"]
+
+
 async def test_a_session_stopped_before_its_baseline_asks_no_llm_and_leaves_the_archive_empty(
     layout: SessionLayout,
     blackboard: LocalBlackboard,
@@ -411,7 +445,6 @@ async def test_without_a_kb_client_or_a_final_choice_the_write_back_is_recorded_
     )
     assert disabled.exports is not None
     assert json.loads(disabled.exports.breakdown.read_text())["close"]["final"]["commit_id"] == CHOSEN
-    assert not (layout.reports / IMAGE_CHECK_FILE).exists()
     no_choice = FinalChoice(None, (), "no candidate passed the final validation", METRIC, 64)
     skipped = await _closer(layout, blackboard, _clean(), final, RemoteRecipeClient(FakeRecipeStore())).close(
         SessionStopReason.PRELUDE_FAILED, no_choice, "prelude failed", HARD_STOP
@@ -529,17 +562,21 @@ async def test_close_marks_the_replays_of_the_champions_prelude_prepared_from_an
     layout: SessionLayout, blackboard: LocalBlackboard, final: FinalRecipe, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     closed: list[Collection[str]] = []
+    targeted: list[CloseTargets] = []
 
-    def spied(*args: Any, cross_image: Collection[str], **kwargs: Any) -> KnowledgeClose:
+    def spied(*args: Any, cross_image: Collection[str], targets: CloseTargets, **kwargs: Any) -> KnowledgeClose:
         closed.append(cross_image)
-        return close_knowledge(*args, cross_image=cross_image, **kwargs)
+        targeted.append(targets)
+        return close_knowledge(*args, cross_image=cross_image, targets=targets, **kwargs)
 
-    monkeypatch.setattr(mb_fakes, "close_knowledge", spied)
+    monkeypatch.setattr(exports, "close_knowledge", spied)
     leads = (_lead("inference:other", "sha256:" + "b" * 64), _lead("inference:same", ""), _lead("inference:none", None))
 
     await _closer(layout, blackboard, _clean(), final, None, warm_leads=leads).close(REASON, CHOICE, "", HARD_STOP)
 
     assert closed == [frozenset({"inference:other"})]
+    # The Experiences and the learnings go to the Experience KB the environment names.
+    assert targeted == [CloseTargets(receipts=layout.reports, judge_transcript=layout.judge, blobs=layout.blobs)]
 
 
 async def test_an_unreachable_kb_is_recorded_and_close_carries_on(
@@ -633,7 +670,7 @@ def test_a_session_killed_before_it_could_close_ended_killed(layout: SessionLayo
 
 
 def test_a_session_whose_processes_still_run_here_is_refused(layout: SessionLayout) -> None:
-    with pytest.raises(ValueError, match=f"still running as .{os.getpid()}."):
+    with pytest.raises(SessionBusy, match=f"still running as .{os.getpid()}."):
         ended_before_final(_recorded(layout, _this_process(SCHEDULER_BRANCH)))
 
 
@@ -642,7 +679,7 @@ def test_a_closed_session_a_process_of_outlived_its_report_is_refused(layout: Se
 
     closed = _written(layout, SessionStopReason.TIME_EXHAUSTED, None)
 
-    with pytest.raises(ValueError, match=f"still running as .{os.getpid()}."):
+    with pytest.raises(SessionBusy, match=f"still running as .{os.getpid()}."):
         ended_before_final(_recorded(closed, _this_process("b01")))
 
 
@@ -657,7 +694,7 @@ def test_a_report_that_records_a_final_choice_refuses_a_second_final(layout: Ses
         ended_before_final(_written(layout, SessionStopReason.TIME_EXHAUSTED, CHOICE))
 
 
-def test_the_report_says_each_candidate_s_gain_over_the_baseline_how_it_reproduced_and_its_regression_cases() -> None:
+def test_the_report_says_each_candidate_s_ranked_value_gain_how_it_reproduced_and_its_regression_cases() -> None:
     chosen = FinalCandidate("integration", INTEGRATION_BRANCH, CHOSEN, 1041.0, root=True)
     checks = (
         CandidateCheck(
@@ -688,12 +725,12 @@ def test_the_report_says_each_candidate_s_gain_over_the_baseline_how_it_reproduc
 
     lines = report_markdown(report, "s", ISOLATION).splitlines()
 
-    assert "| integration | `i1` | True | +4.9 | True | -0.5 |  | p90_regressed | 2 |  |  |" in lines
+    assert "| integration | `i1` | True | 1041.00 | +4.9 | True | -0.5 |  | p90_regressed | 2 |  |  |" in lines
     assert (
-        "| best branch | `c7` | False | -1.2 | False | -6.4 | below_reproduction_tolerance, extra_failed_requests |  | 0 "
-        "|  |  |" in lines
+        "| best branch | `c7` | False | 1030.00 | -1.2 | False | -6.4 | below_reproduction_tolerance, "
+        "extra_failed_requests |  | 0 |  |  |" in lines
     )
-    assert "| other | `c8` | False |  | False |  |  |  | 0 |  | a validation test was withdrawn |" in lines
+    assert "| other | `c8` | False |  |  | False |  |  |  | 0 |  | a validation test was withdrawn |" in lines
 
 
 def test_the_report_of_a_session_whose_manifest_recorded_no_isolation_says_so() -> None:

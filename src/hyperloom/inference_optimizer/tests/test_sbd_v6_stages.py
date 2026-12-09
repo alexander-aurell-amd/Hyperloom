@@ -1,25 +1,23 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The ``close`` key after the sequencer's last act, and what ships with it.
+"""The ``close`` key after the sequencer's last act.
 
 The breakdown is written from inside the CLOSE sequence, so the section it
 carries can only describe the close-out up to its own step. These tests pin the
-patch that replaces that snapshot once the sequence has finished, and pin that
-the package a consumer unzips carries the patched section rather than the
-snapshot. Companion to ``test_sbd_v6_close_recording.py``, which covers what the
-sequencer records; and to ``test_sbd_v6_initial.py``, which covers the durable
-``install`` / ``model_gate`` events.
+patch that replaces that snapshot once the sequence has finished. Companion to
+``test_sbd_v6_close_recording.py``, which covers what the sequencer records; and
+to ``test_sbd_v6_initial.py``, which covers the durable ``install`` /
+``model_gate`` events.
 """
 
 from __future__ import annotations
 
 import json
-import zipfile
 from pathlib import Path
 
 
-from hyperloom.inference_optimizer.breakdown import exporter, session_package
+from hyperloom.inference_optimizer.breakdown import exporter
 from hyperloom.inference_optimizer.breakdown.collectors import v6 as v6_collectors
 from hyperloom.inference_optimizer.breakdown.collectors.v6 import collect_v6_timeline
 from hyperloom.inference_optimizer.breakdown.collectors.v6_close import collect_v6_close
@@ -34,7 +32,7 @@ from hyperloom.inference_optimizer.session.sbd_v6 import write_timeline_event_at
 
 #: The sequence the CLOSE sequencer runs, in order. The breakdown is written by
 #: ``session_breakdown``, so only the steps up to it exist when it is built.
-_CLOSE_STEPS = ("sequencer_started", "fact_finalize", "report", "session_breakdown", "ndjson_drain", "done")
+_CLOSE_STEPS = ("sequencer_started", "fact_finalize", "report", "session_breakdown", "done")
 
 #: Where the sequence stands when ``session_breakdown`` writes the breakdown.
 _STEPS_AT_BREAKDOWN = _CLOSE_STEPS[:4]
@@ -118,71 +116,6 @@ def test_close_patch_leaves_a_payload_that_never_carried_close_alone(tmp_path):
 
     assert exporter.patch_breakdown_close(tmp_path) is False
     assert "close" not in json.loads(target.read_text(encoding="utf-8"))
-
-
-# what the consumer actually receives
-def _package_dest(tmp_path: Path, monkeypatch) -> Path:
-    """Point session packaging at a scratch root and return it."""
-    dest_root = tmp_path / "dest"
-    monkeypatch.setenv(session_package.ENV_PACKAGE_DEST_ROOT, str(dest_root))
-    return dest_root
-
-
-def _packaged_close(session_dir: Path, dest_root: Path) -> tuple[dict, dict]:
-    """Return the ``close`` key as delivered, from inside the zip and loose."""
-    zip_path = dest_root / session_package.PACKAGE_SUBDIR / "sess-1.zip"
-    with zipfile.ZipFile(zip_path) as bundle:
-        zipped = json.loads(bundle.read(exporter.BREAKDOWN_FILENAME))
-    loose = json.loads((dest_root / exporter.BREAKDOWN_FILENAME).read_text(encoding="utf-8"))
-    return zipped["close"], loose["close"]
-
-
-def test_the_delivered_package_carries_the_finished_close_section(tmp_path, monkeypatch):
-    session_dir = tmp_path / "session"
-    dest_root = _package_dest(tmp_path, monkeypatch)
-    _session_with_step_two_breakdown(session_dir)
-
-    session_package.package_session_artifacts(session_dir, session_id="sess-1")
-    assert exporter.patch_breakdown_close(session_dir) is True
-    session_package.package_session_artifacts(session_dir, session_id="sess-1")
-
-    zipped, loose = _packaged_close(session_dir, dest_root)
-    for delivered in (zipped, loose):
-        assert delivered["status"] == "succeeded"
-        assert delivered["close_sequence_done"] is True
-        assert [step["step"] for step in delivered["steps"]] == list(_CLOSE_STEPS)
-
-
-def test_a_package_built_before_the_patch_ships_the_step_two_snapshot(tmp_path, monkeypatch):
-    session_dir = tmp_path / "session"
-    dest_root = _package_dest(tmp_path, monkeypatch)
-    target = _session_with_step_two_breakdown(session_dir)
-
-    session_package.package_session_artifacts(session_dir, session_id="sess-1")
-    exporter.patch_breakdown_close(session_dir)
-
-    assert json.loads(target.read_text(encoding="utf-8"))["close"]["status"] == "succeeded"
-    zipped, loose = _packaged_close(session_dir, dest_root)
-    for stale in (zipped, loose):
-        assert stale["status"] == "running"
-        assert [step["step"] for step in stale["steps"]] == list(_STEPS_AT_BREAKDOWN)
-
-
-def test_the_delivered_manifest_describes_the_rebuilt_bundle(tmp_path, monkeypatch):
-    session_dir = tmp_path / "session"
-    dest_root = _package_dest(tmp_path, monkeypatch)
-    _session_with_step_two_breakdown(session_dir)
-
-    session_package.package_session_artifacts(session_dir, session_id="sess-1")
-    exporter.patch_breakdown_close(session_dir)
-    session_package.package_session_artifacts(session_dir, session_id="sess-1")
-
-    zip_path = dest_root / session_package.PACKAGE_SUBDIR / "sess-1.zip"
-    with zipfile.ZipFile(zip_path) as bundle:
-        manifest = json.loads(bundle.read(session_package.MANIFEST_JSON_NAME))
-        member = bundle.getinfo(exporter.BREAKDOWN_FILENAME)
-    entry = next(row for row in manifest["included_files"] if row["path"] == exporter.BREAKDOWN_FILENAME)
-    assert entry["bytes"] == member.file_size
 
 
 # outcome
@@ -298,10 +231,8 @@ def test_outcome_baseline_re_anchors_on_the_latest_anchoring_measurement():
     assert outcome["baseline"]["output_throughput"] == 845.0
 
 
-def test_two_anchors_stamped_alike_resolve_on_timeline_order_for_outcome_and_report():
+def test_two_anchors_stamped_alike_resolve_on_timeline_order():
     """An end-stamp tie goes to the anchor later on the timeline, whatever the start stamps say."""
-    from hyperloom.inference_optimizer.breakdown.reporters._renderers import baseline as baseline_renderer
-
     stamp = "2026-01-01T02:00:00+00:00"
     first = {
         **_baseline_action(task_id="b-1", throughput=800.0, end_time=stamp),
@@ -316,10 +247,7 @@ def test_two_anchors_stamped_alike_resolve_on_timeline_order_for_outcome_and_rep
         {**_baseline_event(second), "id": "enablement:1:baseline"},
     ]
 
-    published = _v6_outcome(timeline)["baseline"]["output_throughput"]
-    section = baseline_renderer.render({"timeline": timeline})
-    assert published == 845.0
-    assert section.decisions[0].rationale == f"baseline_tput={published:.2f}"
+    assert _v6_outcome(timeline)["baseline"]["output_throughput"] == 845.0
 
 
 def test_outcome_final_names_the_recipe_throughput_as_the_whole_server_output_axis():

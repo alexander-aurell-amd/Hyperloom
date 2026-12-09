@@ -6,18 +6,45 @@
 from __future__ import annotations
 
 
-#: Section 1 lines between the capability and deliverable lines: thoroughness, proposal cap, division of labour.
+#: Section 1 lines between the capability and deliverable lines: thoroughness, division of labour.
 IDENTITY_MANDATE_LINES: tuple[str, ...] = (
     "to be thorough. Be creative. Investigate deeply. One-turn shortcuts",
     "are discouraged when a real bottleneck is on the table — but stop once",
     "rounds stop yielding new findings; the wall clock is not the only stop",
-    "signal. Quality over quantity: **2 proposals is the norm, 4 the hard",
-    "cap**. One real beats two padded; an empty ``proposal_set`` with a",
-    "clear ``summary`` beats one padded.",
+    "signal. One real proposal beats two padded; an empty ``proposal_set``",
+    "with a clear ``summary`` beats one padded.",
     "",
     "Division of labour: the Coordinator owns the serving GPU, runs the E2E",
     "benchmark, and decides KEEP/REVERT — you do not have to validate final",
     "throughput yourself. Your single deliverable is ONE final ``specialist_done``",
+)
+
+
+#: Section 0 row for a patch-mode dispatch in a ``--no-source-changes`` session.
+KEPT_LAUNCH_CONFIG_ONLY_ROW = (
+    "- kept: only server arguments and environment variables. This session skips any patch, tuned file, "
+    "install or other runtime you deliver (`--no-source-changes`), and any setting whose value names a file you "
+    "wrote; deliver configuration proposals."
+)
+
+#: Mandate row of a research-mode specialist in a ``--no-source-changes`` session: it delivers proposals only.
+KEPT_PROPOSALS_ONLY_ROW = (
+    "- kept: only server arguments and environment variables (`--no-source-changes`). A proposal with a setting "
+    "that names a file you wrote is dropped."
+)
+
+#: Closing block of the enablement playbook in a ``--no-source-changes`` session: which rung is kept, and what the
+#: session does with a fix above it.
+ENABLEMENT_LAUNCH_CONFIG_ONLY_LINES: tuple[str, ...] = (
+    "",
+    "### Launch configuration only (`--no-source-changes`)",
+    "This session keeps a Rung 1 fix only: serve flags and environment variables, delivered in `proposal_set`. "
+    "Every rung above it is refused: a source patch, a setup command, a `needs_runtime` or a "
+    "`needs_targeted_build` request. So is a flag or variable that names a file you wrote: that proposal is "
+    "dropped.",
+    "Exhaust Rung 1 first. If the gap cannot be cleared there, deliver the smallest higher-rung change once, as "
+    "this playbook describes. The session does not apply it and the run stops on it "
+    "(`enablement_blocked_by_no_source_changes`), with your deliverable as the record of what this model needs.",
 )
 
 
@@ -76,18 +103,9 @@ ORCHESTRATOR_CHANNEL_LINES: tuple[str, ...] = (
 #: Section 8 rules on the size and quality of ``proposal_set``.
 PROPOSAL_SET_RULES: tuple[str, ...] = (
     (
-        "- ``proposal_set``: **2 entries is the norm, 4 the hard cap.** You "
-        "are a curator, not a brainstormer: rank by expected gain x "
-        "confidence, drop anything contradicting ``pr_evidence``, and stop "
-        "at 2. A 3rd or 4th must beat the median "
-        "of the first two. Padding is a failure, not thoroughness: each "
-        "weak entry costs a Critic reject and a slot on the serial "
+        "- ``proposal_set``: each entry costs a slot on the serial "
         "benchmark queue. One real proposal is a better round than two "
         "padded ones, and an empty ``proposal_set`` with a clear ``summary`` "
         "is better than one."
-    ),
-    (
-        "- The Critic reviews each surviving variant before benchmarking, "
-        "so a marginal-quality proposal costs you a reject."
     ),
 )

@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hyperloom.orchestrator.actions.executors import _apply_feedback as af
-from hyperloom.orchestrator.actions.executors import _nogit_patch as ng
+from hyperloom.orchestrator.actions.executors.patching import _apply_feedback as af
+from hyperloom.orchestrator.actions.executors.patching import _nogit_patch as ng
 from hyperloom.orchestrator.delivery import ledger
 
 
@@ -308,25 +308,6 @@ def test_revert_restores_a_source_the_patch_moved_away(tmp_path):
 
     assert errors == []
     assert old_file.read_text() == "original_content\n"
-
-
-def test_ledger_written_by_an_older_build_still_restores(tmp_path):
-    """A resumed ledger record that names its copy ``backup_path`` still restores the target."""
-    target = tmp_path / "target.py"
-    bak = tmp_path / "backup.bak"
-    bak.write_text("original_content\n", encoding="utf-8")
-    record = {
-        "target": str(target),
-        "existed": True,
-        "backup_path": str(bak),
-        "revert_action": "restore_old",
-        "pre_image_sha256": ledger.file_digest(bak),
-    }
-
-    _reverted, errors = ledger.restore_records([record])
-
-    assert errors == []
-    assert target.read_text() == "original_content\n"
 
 
 def test_rename_is_recorded_even_though_it_has_no_hunks(tmp_path):

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from hyperloom.orchestrator.state.shared_state import SharedState
 
 
@@ -91,12 +93,10 @@ def test_format_search_state():
     assert SharedState._format_search_state({"tested": {}}).strip().startswith("cursor=0")
     search = {
         "cursor": 3,
-        "accepted": [{"name": "a", "fingerprint": "f1"}],
-        "rejected": [{"name": "r", "gain_pct": -1.0}],
         "tested": {"f1": {"outcome": "KEEP", "name": "a", "gain_pct": 4.0}},
     }
     out = SharedState._format_search_state(search)
-    assert "cursor=3  accepted=1  rejected=1  tested=1" in out
+    assert "cursor=3  tested=1" in out
     assert "f1" in out and "KEEP" in out
 
 
@@ -108,17 +108,16 @@ def test_format_optimization_stack():
     assert "explore:v1" in parts
 
 
-def test_prompt_summary_renders_current_best_without_stack_or_measurement():
+def test_prompt_summary_renders_current_best_without_measurement():
     st = SharedState()
     st.current_best = {
         "variant_name": "k23",
         "tput": 2049.9,
-        "optimization_stack": [{"action": "explore", "variant_name": "stacked"}],
         "measurement": {"launch_evidence_path": "/runs/launch_evidence.json"},
     }
     line = next(ln for ln in st.to_prompt_summary().splitlines() if ln.startswith("current_best="))
     assert "k23" in line and "2049.9" in line
-    assert "stacked" not in line and "launch_evidence" not in line
+    assert "launch_evidence" not in line
 
 
 def _launch_flags_line(state: SharedState) -> str:
@@ -155,25 +154,14 @@ def test_format_last_trace_analyze():
     assert "high_idle" in out
 
 
-def test_format_trace_analyze_skipped_kernels():
-    st = SharedState()
-    blob = {
-        "trace_input": "t",
-        "candidates_path": "c",
-        "hot_kernels_top15": [],
-        "skipped_kernels_top": [
-            {"kernel_id": "s1", "name": "n1", "skip_reason": "tiny"},
-        ],
-    }
-    out = st._format_trace_analyze_blob(blob)
-    assert "skipped_kernels_top" in out
-
-
 def test_format_analysis_md_pointer():
     st = SharedState()
-    assert "no TraceLens snapshot" in st._format_analysis_md_pointer()
+    before_a_snapshot = st._format_analysis_md_pointer()
+    assert "no roofline snapshot" in before_a_snapshot
+    assert "a delegate for either is denied" in before_a_snapshot
     st.last_trace_analyze = {
-        "analysis_md_text": "# Analysis\nbody",
+        "has_analysis_md": True,
+        "analysis_md_path": "/s/analysis.md",
         "roofline_snapshot_id": 5,
         "roofline_baseline_gain_at_snapshot": 12.5,
     }
@@ -217,6 +205,25 @@ def test_format_variant_line_shows_error_class_and_reason():
     )
     assert "err=server_init_dead" in line
     assert "reason=mla_gluon" in line
+
+
+_INIT_DEATH = (
+    "(EngineCore pid=7) ERROR ValueError: Unquantized MoE backend 'ROCm AITER' is unsupported here\n"
+    "(APIServer pid=1) RuntimeError: Engine core initialization failed. See root cause above."
+)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param({"reason": "warmup_failed", "error_excerpt": _INIT_DEATH}, id="warmup_row"),
+        pytest.param({"reason": _INIT_DEATH}, id="decision_row"),
+    ],
+)
+def test_format_variant_line_names_the_cause_of_a_server_that_died_at_init(row):
+    """The proposer reads this line; the report of the death alone does not say which change to stop proposing."""
+    line = SharedState._format_variant_line({"name": "v00", "gain_pct": None, "error_class": "server_init_dead", **row})
+    assert "reason=ValueError: Unquantized MoE backend 'ROCm AITER' is unsupported here" in line
 
 
 def test_format_last_action_failures_suffix_when_over_window():

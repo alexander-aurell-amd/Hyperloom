@@ -9,7 +9,6 @@ import argparse
 import hashlib
 import json
 import logging
-import os
 import shlex
 from pathlib import Path
 from typing import Any, Mapping
@@ -21,6 +20,7 @@ from hyperloom.inference_optimizer.grid_server_args import merge_cumulative_extr
 from inference_suite.contracts.launch import Launch, LayerSource
 from inference_suite.contracts.layout import RunLayout
 
+from hyperloom.inference_optimizer.framework_registry import session_framework
 from ..actions.executors import read_round_launch
 from ..kernel.geak_config import _geak_overlay_digest
 from ._keep_patch_column import _source_snapshot_layers
@@ -111,11 +111,7 @@ class LaunchIdentityMixin:
             if observed:
                 return observed
         framework = (
-            str(
-                (evidence.get("framework") if isinstance(evidence, Mapping) else "")
-                or os.environ.get("FRAMEWORK", "")
-                or "sglang"
-            )
+            str((evidence.get("framework") if isinstance(evidence, Mapping) else "") or session_framework())
             .strip()
             .lower()
         )
@@ -163,6 +159,7 @@ class LaunchIdentityMixin:
             "port",
             "tp_size",
             "dp_size",
+            "attn_dp_size",
             "pp_size",
             "mem_fraction_static",
             "context_length",
@@ -351,7 +348,6 @@ class LaunchIdentityMixin:
         baseline ref is materialized from the SAME layers as ``current_best``
         (not just its flags/env), closing the cross-harness baseline gap.
         """
-        cb = self.shared_state.current_best
         materialized = self.current_best_launch_config()
         # ``extra_server_args`` remains the current_best delta; ``extra_envs`` is the
         # current_best delta layered over the measured round's environment (see below).
@@ -380,10 +376,7 @@ class LaunchIdentityMixin:
                 # when unavailable, args_mode governs recipe inheritance.
                 "server_launch_flags": server_launch_flags,
             },
-            # current_best's embedded stack was promoted with its tput. Reading the
-            # mutable global stack here could attach an unrelated source patch after
-            # a resume or partial state write.
-            "source_snapshots": _source_snapshot_layers(cb.get("optimization_stack")),
+            "source_snapshots": _source_snapshot_layers(self.shared_state.optimization_stack),
             "overlay_pythonpath": materialized.get("final_overlay") or "",
             "overlay_digest": _geak_overlay_digest(str(materialized.get("final_overlay") or "")),
             "launch_json": str(RunLayout(Path(measurement["benchmark_workspace"])).launch) if launch else "",

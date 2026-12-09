@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import pytest
 import yaml
 
-from hyperloom.orchestrator.actions.executors import _workload_envs as we
+from hyperloom.orchestrator.actions.executors.workload import _workload_envs as we
 from hyperloom.orchestrator.state.base_launch import ServerBase
 
 # Env names that leak process state into the materialized YAML.
@@ -30,22 +31,18 @@ _LEAKY_ENV = (
     "MODEL_PATH",
     "INFERENCEX_PATH",
     "PORT",
-    "PROFILE_OSL",
-    "HYPERLOOM_PROFILE_MAX_ITERS",
-    "HYPERLOOM_PROFILE_DELAY_ITERS",
     "HYPERLOOM_PROFILE_MAX_STEPS_CAP",
     "INFERENCE_OPTIMIZER_SERVER_ARGS",
-    "XDIT_QUALITY_REF",
-    "XDIT_QUALITY_REF_WRITE",
+    "HYPERLOOM_QUALITY_REF",
+    "HYPERLOOM_QUALITY_REF_WRITE",
 )
 
 
 def _isolate(monkeypatch):
     for k in _LEAKY_ENV:
         monkeypatch.delenv(k, raising=False)
-    # Pin what would otherwise depend on the host (GPU count, runtime patching, and the reference recipe in the host's
-    # session state), keeping the golden output byte-stable.
-    monkeypatch.setenv("HYPERLOOM_ENABLE_PATCH", "0")
+    # Pin what would otherwise depend on the host (GPU count and the reference recipe in the host's session state),
+    # keeping the golden output byte-stable.
     monkeypatch.setattr(we, "session_server_base", ServerBase)
 
 
@@ -100,9 +97,8 @@ benchmark:
     TP: 1
     ROCR_VISIBLE_DEVICES: '0'
     HYPERLOOM_ROCR_AUTOFILL: '0'
-    HYPERLOOM_TRACELENS_PATCH_STATUS: not_attempted
-    PROFILE_EXTRA_BODY: '{"start_step": 6080, "num_steps": 128, "shape_discovery":
-      true, "detailed_annotations": true}'
+    PROFILE_EXTRA_BODY: '{"start_step": 6080, "num_steps": 128, "detailed_annotations":
+      true}'
     NUM_PROMPTS: 776
     NUM_WARMUPS: 8
     AITER_LOG_TUNED_CONFIG: '1'
@@ -139,13 +135,11 @@ def test_golden_vllm(monkeypatch, tmp_path):
 
 def test_golden_profile_mode(monkeypatch, tmp_path):
     _isolate(monkeypatch)
-    monkeypatch.setenv("ISL", "1024")
-    monkeypatch.setenv("OSL", "1024")
-    monkeypatch.setenv("CONC", "64")
-    # PROFILE is read from benchmark.envs (YAML), not the process env: the loop that copies process env into envs does
-    # not include PROFILE.
+    # PROFILE is read from benchmark.envs (YAML), not the process env.
     src = _write(tmp_path / "profile.yaml", {"framework": "sglang", "model": "/models/foo", "envs": {"PROFILE": "1"}})
-    res = we.materialize_config_with_envs(src, tmp_path / "out")
+    res = we.materialize_config_with_envs(
+        src, tmp_path / "out", options=we.MaterializeOptions(shape=we.WorkloadShape(conc=64, isl=1024, osl=1024))
+    )
     assert res.read_text(encoding="utf-8") == _GOLDEN_PROFILE
 
 
@@ -232,3 +226,52 @@ def test_an_explicitly_configured_value_is_never_clobbered(monkeypatch, tmp_path
         options=we.MaterializeOptions(flydsl_source_dirs=True),
     )
     assert from_extra["FLYDSL_EXTRA_SOURCE_DIRS"] == "/operator/extra"
+
+
+# ── the frozen base is seeded once, however often a config is re-materialized ──
+
+_LLAMACPP_BASE = "-ngl 99 -fa on -np 1 -c 32768 --jinja -md /models/mtp.gguf --spec-draft-n-max 5"
+
+
+def _materialize_twice(monkeypatch, tmp_path, framework, base, round_args):
+    _isolate(monkeypatch)
+    src = _write(tmp_path / "cfg.yaml", {"framework": framework, "model": "/m", "envs": {}})
+    options = we.MaterializeOptions(server_base=ServerBase(args=base))
+    baseline = we.materialize_config_with_envs(src, tmp_path / "baseline", options=options)
+    rendered = we.materialize_config_with_envs(
+        baseline, tmp_path / "round", launch=we.LaunchLayer(extra_server_args=round_args), options=options
+    )
+    return yaml.safe_load(rendered.read_text())["benchmark"]["envs"]
+
+
+def test_a_re_materialized_llamacpp_config_carries_the_base_once(monkeypatch, tmp_path):
+    envs = _materialize_twice(monkeypatch, tmp_path, "llamacpp", _LLAMACPP_BASE, "--spec-draft-n-max 3")
+    assert envs["EXTRA_LLAMACPP_ARGS"] == f"{_LLAMACPP_BASE} --spec-draft-n-max 3"
+
+
+def test_a_re_materialized_config_carries_the_session_base_once(monkeypatch, tmp_path):
+    _isolate(monkeypatch)
+    base = "-tp 1 --trust-remote-code --max-num-seqs 64"
+    monkeypatch.setattr(we, "session_server_base", lambda: ServerBase(args=base))
+    src = _write(tmp_path / "cfg.yaml", {"framework": "vllm", "model": "/m", "envs": {}})
+    baseline = we.materialize_config_with_envs(src, tmp_path / "baseline")
+    rendered = we.materialize_config_with_envs(
+        baseline, tmp_path / "round", launch=we.LaunchLayer(extra_server_args="--enable-prefix-caching")
+    )
+    envs = yaml.safe_load(rendered.read_text())["benchmark"]["envs"]
+    assert envs["EXTRA_VLLM_ARGS"] == f"{base} --enable-prefix-caching"
+
+
+@pytest.mark.parametrize("model", ["/models/Qwen3.6-35B-A3B-GGUF", "/models/MiMo-V2-Flash-GGUF"])
+def test_a_llamacpp_config_gets_no_flag_of_an_hf_loader(monkeypatch, tmp_path, model):
+    """llama-server lists neither ``--trust-remote-code`` nor ``--attention-backend`` in its ``--help``, so a launch
+    carrying one is refused as ``flag_unknown``."""
+    _isolate(monkeypatch)
+    src = _write(tmp_path / "cfg.yaml", {"framework": "llamacpp", "model": model, "envs": {}})
+    rendered = we.materialize_config_with_envs(
+        src,
+        tmp_path,
+        target=we.BenchmarkTarget(model_path=model),
+        options=we.MaterializeOptions(server_base=ServerBase(args=_LLAMACPP_BASE)),
+    )
+    assert yaml.safe_load(rendered.read_text())["benchmark"]["envs"]["EXTRA_LLAMACPP_ARGS"] == _LLAMACPP_BASE

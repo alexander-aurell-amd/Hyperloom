@@ -29,16 +29,8 @@ from hyperloom.inference_optimizer.session.session_paths import runs_dir, specia
 from ..state.experience_citations import normalize_citations, shown_ids
 from hyperloom.inference_optimizer.trace.conversation_trace import ConversationRecord, append_conversation
 from hyperloom.inference_optimizer.trace.llm_trace import LLMCallRecord, LLMCallSite, append_llm_call, new_call_id
-from hyperloom.inference_optimizer.trace.trajectory_trace import (
-    EVENT_LLM_CALL,
-    STATUS_COMPLETED,
-    STATUS_FAILED,
-    llm_call_summary,
-    trajectory_span,
-)
 from .domains import (
     CUSTOM_SPECIALIST_KEY,
-    DEFAULT_SPECIALIST_MAX_TURNS,
     FREEFORM_DOMAIN,
     SPECIALIST_DOMAIN_KEYS,
     SpecialistDomain,
@@ -51,7 +43,7 @@ from .subprocess_ import SpecialistSubprocessConfig, SpecialistSubprocessDispatc
 from .subprocess_types import UNBOUNDED_REAP_CAP_SEC, SpecialistSpawn, SpecialistSubprocessResult
 from .worktrees import link_worktree
 from .patch_claims import grounding_explicit_root, patch_path_within_bases, resolve_claimed_patch, sibling_checkouts
-from . import patch_safety as _patch_safety
+from . import model_dirs, option_reviews, patch_safety as _patch_safety
 from .profile import MODE_PATCH, SpecialistProfile, resolve_specialist_profile
 from .prompt_inputs import SpecialistPromptInputs
 from hyperloom.inference_optimizer.tree_snapshot import snapshot_repository, snapshot_tree
@@ -98,21 +90,12 @@ def _worktree_source(params: dict[str, Any], *, framework_repo_path: str = "") -
     )
 
 
-def _subprocess_call_outcome(result: SpecialistSubprocessResult) -> tuple[str, dict[str, Any]]:
-    """The terminal status and attributes of a specialist subprocess's ``llm.call`` span."""
-    attributes: dict[str, Any] = {
-        **llm_call_summary(result.trace.usage),
-        "exit_code": result.exit_code,
-        "timed_out": result.timed_out,
-    }
+def _subprocess_latency_ms(result: SpecialistSubprocessResult) -> int | None:
+    """The measured wall-clock of a specialist subprocess, in ms; ``None`` when it reported none."""
     try:
-        attributes["latency_ms"] = int(float(result.elapsed_seconds) * 1000)
+        return int(float(result.elapsed_seconds) * 1000)
     except (TypeError, ValueError):
-        pass
-    if result.error or result.timed_out:
-        attributes["error_message"] = (result.error or "timed out")[:500]
-        return STATUS_FAILED, attributes
-    return STATUS_COMPLETED, attributes
+        return None
 
 
 def _subprocess_backend_error(result: SpecialistSubprocessResult) -> str:
@@ -153,27 +136,6 @@ def _ctx_deadline(ctx: RunnerContext) -> Deadline | None:
     raise TypeError(f"specialist_deadline must be a Deadline or None, got {type(value).__name__}")
 
 
-def resolve_specialist_max_turns(raw: Any, *, default: int) -> int:
-    """Resolve the specialist turn budget from dispatch params.
-
-    ``None`` and ``0`` both mean unbounded depth bounded by the wall-clock
-    budget, implemented as the configured default cap.
-
-    Args:
-        raw: The ``max_turns`` value from dispatch params, or ``None``.
-        default: The runner default when ``raw`` is omitted or zero.
-
-    Returns:
-        The resolved non-negative turn budget.
-    """
-    if raw in (None, ""):
-        return int(default)
-    max_turns = int(raw)
-    if max_turns == 0:
-        return int(default)
-    return max_turns
-
-
 def _extra_focus_tags(
     params: dict[str, Any],
     domain: "SpecialistDomain",
@@ -202,11 +164,6 @@ def _param_dicts(params: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return [entry for entry in (params.get(key) or []) if isinstance(entry, dict)]
 
 
-def _param_texts(params: dict[str, Any], key: str) -> tuple[str, ...]:
-    """The non-blank, stripped entries of the ``params[key]`` list."""
-    return tuple(str(entry).strip() for entry in (params.get(key) or ()) if str(entry).strip())
-
-
 def _workload_prompt_fields(params: dict[str, Any]) -> dict[str, Any]:
     """Prompt inputs read off the task params: model, enablement context, hardware, workload and bench state."""
     return {
@@ -215,7 +172,6 @@ def _workload_prompt_fields(params: dict[str, Any]) -> dict[str, Any]:
         "model_info": _param(params, "model_info", dict),
         "static_recon_checklist": _param(params, "static_recon_checklist", str),
         "enablement_source_context": _param(params, "enablement_source_context", str),
-        "enablement_candidate_refs": _param_texts(params, "enablement_candidate_refs"),
         "enablement_failure_signature": _param(params, "enablement_failure_signature", dict),
         "enablement_accepted_config": {
             "extra_envs": _param(params, "base_extra_envs", dict),
@@ -224,9 +180,7 @@ def _workload_prompt_fields(params: dict[str, Any]) -> dict[str, Any]:
         "gpu_type": _param(params, "gpu_type", str),
         "tp": _param(params, "tp", int),
         "arch_notes": _param(params, "arch_notes", str),
-        "target_gap_notes": _param(params, "target_gap_notes", str),
         "already_proven": _param_dicts(params, "already_proven"),
-        "recipe_sites": _param_texts(params, "recipe_sites"),
         "research_hints": _param(params, "research_hints", str),
         # Workload context warmed from SharedState.
         "precision": _param(params, "precision", str),
@@ -271,7 +225,6 @@ class _PreparedRun:
 
     domain: SpecialistDomain | None = None
     gap: str = ""
-    max_turns: int = 0
     # Resolved dispatch profile (scope / mode / bench / lane).
     profile: "SpecialistProfile" = field(default_factory=SpecialistProfile)
     workspace: Path | None = None
@@ -348,19 +301,16 @@ class SpecialistRunner:
         *,
         subprocess_config: SpecialistSubprocessConfig,
         session_dir: Path | None = None,
-        default_max_turns: int = DEFAULT_SPECIALIST_MAX_TURNS,
     ):
         """Create a runner.
 
         Args:
             subprocess_config: Subprocess spawn config.
             session_dir: Session output directory.
-            default_max_turns: Default per-task max turn budget.
         """
         self.subprocess_config = subprocess_config
         self.subprocess_dispatcher = SpecialistSubprocessDispatcher(subprocess_config)
         self.session_dir = Path(session_dir) if session_dir else None
-        self.default_max_turns = int(default_max_turns)
 
     # Public entry point
     async def run(self, ctx: RunnerContext) -> SpecialistRunResult:
@@ -385,7 +335,7 @@ class SpecialistRunner:
     async def _prepare(self, ctx: RunnerContext) -> "_PreparedRun":
         """Run the shared setup phase before dispatch.
 
-        Resolves the domain, gap, turn budget and workspace, optionally
+        Resolves the domain, gap and workspace, optionally
         provisions a git worktree, assembles the system/user prompts and
         writes the initial prompt + heartbeat artifacts.
 
@@ -398,8 +348,7 @@ class SpecialistRunner:
         """
         params = ctx.task.params or {}
         domain_key = dispatch_domain_key(params)
-        gap = first_text(params.get("gap_canonical_id"), params.get("gap"))
-        max_turns = resolve_specialist_max_turns(params.get("max_turns"), default=self.default_max_turns)
+        gap = first_text(params.get("gap_canonical_id"))
         domain = domain_for_tag(domain_key)
         profile = resolve_specialist_profile(params, domain=domain)
 
@@ -439,7 +388,6 @@ class SpecialistRunner:
         prep = _PreparedRun(
             domain=domain,
             gap=gap,
-            max_turns=max_turns,
             profile=profile,
             workspace=workspace,
             worktree=worktree,
@@ -450,12 +398,7 @@ class SpecialistRunner:
         prep.system_prompt, prep.user_prompt = build_specialist_prompts(
             self._prompt_inputs(ctx, prep, worktree_source, custom_specialist_prompt)
         )
-        write_heartbeat(
-            workspace,
-            turn=0,
-            max_turns=max_turns,
-            status="starting",
-        )
+        write_heartbeat(workspace, turn=0, status="starting")
         return prep
 
     def _unknown_domain_run(
@@ -490,11 +433,11 @@ class SpecialistRunner:
         workspace_for_prompt = prep.worktree or prep.workspace
         return SpecialistPromptInputs(
             domain=prep.domain,
-            max_turns=prep.max_turns,
             gap_canonical_id=prep.gap,
             gap_symptom=_param(params, "gap_symptom", str),
             gap_layer=_param(params, "gap_layer", str),
             gap_evidence=_param(params, "gap_evidence", dict),
+            no_source_changes=bool(params.get("no_source_changes")),
             experience_kb_block=_param(params, "experience_kb_block", str),
             # Coordinator-populated roofline pre-fetch; empty when not warmed.
             roofline_evidence=_param(params, "roofline_evidence", dict),
@@ -709,46 +652,27 @@ class SpecialistRunner:
                 notes=prep.notes + ["no_workspace"],
             )
 
-        write_heartbeat(
-            workspace,
-            turn=1,
-            max_turns=prep.max_turns,
-            status="subprocess_starting",
-        )
+        write_heartbeat(workspace, turn=1, status="subprocess_starting")
         deadline = _ctx_deadline(ctx)
         call_id = new_call_id()
-        # The subprocess's tool and compaction events are parsed inside this span, so they inherit the specialist's
-        # component/agent and hang off its llm.call rather than the coordinator's session scope.
-        with trajectory_span(
-            EVENT_LLM_CALL,
-            call_id=call_id,
-            component="specialist",
-            agent=domain.key,
-            attributes={"name": domain.key},
-        ) as call_span:
-            # Ray-managed GPU execution: when the dispatcher acquired a GpuSpecialistLease, run the whole subprocess
-            # inside its num_gpus actor so any GPU command lands within Ray's assigned devices. ``None`` keeps the
-            # local path (``gpu_ids`` pinned into *_VISIBLE_DEVICES). A sandbox shows the model when it is a local path.
-            sub_result: SpecialistSubprocessResult = await self.subprocess_dispatcher.run(
-                SpecialistSpawn(
-                    task_id=ctx.task.task_id,
-                    workspace=workspace,
-                    worktree=prep.worktree,
-                    worktree_base=prep.worktree_base,
-                    worktree_admin=prep.worktree_admin,
-                    system_prompt=prep.system_prompt,
-                    user_prompt=prep.user_prompt,
-                    disallowed_tools=SPECIALIST_TOOL_DENYLIST,
-                    gpu_ids=tuple(ctx.extra.get("gpu_ids") or ()),
-                    deadline=deadline,
-                    gpu_lease=ctx.extra.get("gpu_specialist_lease"),
-                    progress_cb=ctx.extra.get("specialist_progress_cb"),
-                    readable=(Path(str((ctx.task.params or {}).get("model_path") or "")),),
-                )
+        # A sandbox shows the model when it is a local path.
+        sub_result: SpecialistSubprocessResult = await self.subprocess_dispatcher.run(
+            SpecialistSpawn(
+                task_id=ctx.task.task_id,
+                workspace=workspace,
+                worktree=prep.worktree,
+                worktree_base=prep.worktree_base,
+                worktree_admin=prep.worktree_admin,
+                system_prompt=prep.system_prompt,
+                user_prompt=prep.user_prompt,
+                disallowed_tools=SPECIALIST_TOOL_DENYLIST,
+                gpu_ids=tuple(ctx.extra.get("gpu_ids") or ()),
+                deadline=deadline,
+                progress_cb=ctx.extra.get("specialist_progress_cb"),
+                readable=await asyncio.to_thread(model_dirs.session_reads, self.session_dir, ctx.task.params),
             )
-            call_status, call_attributes = _subprocess_call_outcome(sub_result)
-            call_span.finish(call_status, **call_attributes)
-        self._record_subprocess_run(ctx, prep, sub_result, call_id, call_attributes.get("latency_ms"))
+        )
+        self._record_subprocess_run(ctx, prep, sub_result, call_id, _subprocess_latency_ms(sub_result))
         return await asyncio.to_thread(self._finalize, ctx=ctx, prep=prep, sub_result=sub_result)
 
     def _record_subprocess_run(
@@ -807,7 +731,7 @@ class SpecialistRunner:
                 tick=tick,
                 phase=phase,
             )
-        write_heartbeat(prep.workspace, turn=1, max_turns=prep.max_turns, status="finished")
+        write_heartbeat(prep.workspace, turn=1, status="finished")
 
     # Finalize phase (shared)
     def _finalize(
@@ -899,7 +823,7 @@ class SpecialistRunner:
 
         Returns the audit notes the admission leaves for the result.
         """
-        notes: list[str] = []
+        notes = option_reviews.review_notes(self.session_dir, ctx.task, prep.profile.mode, done_payload)
         # Reconcile self-reported ``patches_written`` against the filesystem:
         # keep only claimed paths that exist on disk, then union with the scan.
         # Not when a harvested diff is the whole round, or the worktree was refused.
@@ -937,7 +861,6 @@ class SpecialistRunner:
         for proposal in done_payload.get("proposal_set") or []:
             if not isinstance(proposal, dict):
                 continue
-            # The dispatch scope feeds the Critic's cross-domain enrichment.
             proposal.setdefault("scope", prep.profile.scope)
             if "experience_citations" in proposal:
                 proposal["experience_citations"] = normalize_citations(proposal["experience_citations"], shown)
@@ -945,8 +868,8 @@ class SpecialistRunner:
             done_payload["experience_citations"] = normalize_citations(done_payload["experience_citations"], shown)
 
         # Universal patch-safety gate: drop non-diff/escaping patches, git-ground
-        # the rest, and scan for smuggled claims. Grounding is per set, not per
-        # patch, so the root below applies to all of them or to none.
+        # the rest. Grounding is per set, not per patch, so the root below applies
+        # to all of them or to none.
         base_checkout = prep.worktree_base or prep.worktree
         vetted = _patch_safety.vet_patches(
             deduped,
@@ -958,7 +881,18 @@ class SpecialistRunner:
                 patch_roots=sub_result.patch_roots,
             ),
         )
-        return notes + _patch_safety.admit_payload(done_payload, vetted, sub_result.patch_roots).notes()
+        return notes + self._patch_safety_notes(ctx, done_payload, vetted, sub_result.patch_roots)
+
+    def _patch_safety_notes(
+        self, ctx: RunnerContext, done_payload: dict[str, Any], vetted: Any, patch_roots: dict[str, str]
+    ) -> list[str]:
+        """Apply the patch-safety gate to ``done_payload`` in place; its audit notes.
+
+        Under ``--no-source-changes`` no proposal may name a file of this session, in any round: the row a round
+        integrates is one that passed.
+        """
+        refused = self.session_dir if (ctx.task.params or {}).get("no_source_changes") else None
+        return _patch_safety.admit_payload(done_payload, vetted, patch_roots, refused).notes()
 
     # Worktree helpers
     def _maybe_setup_worktree(

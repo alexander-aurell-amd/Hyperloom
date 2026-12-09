@@ -5,14 +5,13 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
+from hyperloom_common import gpu_card
 from hyperloom_common.coerce import first_text
+from hyperloom_common.env import env_bool
 from hyperloom_common.fs_utils import read_text_nofollow
-from hyperloom_common.gpu_identity import gfx_arch_for_gpu_type
-from hyperloom.inference_optimizer.gpu_types import targeted_build_validated
 from hyperloom.orchestrator.lever import LEVER_ENABLEMENT
 
 from ..collaborator import CoordinatorCollaborator
@@ -53,12 +52,8 @@ _ROUTING_FIELDS: tuple[str, ...] = ("routed", "probe_task_id")
 
 
 def _targeted_build_unavailable() -> bool:
-    """The operator switched targeted builds off, or the run is multi-node, where none is attempted."""
-    if os.environ.get("HYPERLOOM_ENABLEMENT_DISABLE_TARGETED_BUILD", "").strip() == "1":
-        return True
-    from ..actions.executors._multi_node_env import is_multi_node
-
-    return is_multi_node()
+    """The operator switched targeted builds off."""
+    return env_bool("HYPERLOOM_ENABLEMENT_DISABLE_TARGETED_BUILD")
 
 
 def _compiled_gap_component(framework: str, symbol: str, launch_log: str) -> str:
@@ -76,37 +71,6 @@ def _compiled_gap_component(framework: str, symbol: str, launch_log: str) -> str
     ):
         return "vllm_source"
     return "aiter"
-
-
-class _BuildSource(NamedTuple):
-    """Where a targeted build fetches from: the repo, the ref, and the PR the ref came from."""
-
-    repo_url: str
-    ref: str
-    source_pr_url: str
-
-
-def _targeted_build_source(state: Any, component: str) -> _BuildSource:
-    """The kept stack's repo and ref, else the first discovered candidate ref that suits ``component``."""
-    # Derive novelty fields from the current failure + session context.
-    existing_stack = state.enablement.kept_stack_action or {}
-    repo_url = first_text(existing_stack.get("repo_url"))
-    ref = first_text(existing_stack.get("ref"))
-
-    source_pr_url = ""
-    # When no operator-pinned/kept ref, try the top discovery candidate.
-    if not ref:
-        from .runtime.build_actions import resolve_build_ref
-
-        for _cand in list(state.enablement.candidate_refs):
-            _repo, _ref, _pr_url = resolve_build_ref(str(_cand), repo_url)
-            if not _ref or not _repo_matches_targeted_build_component(_repo or _cand, component):
-                continue
-            repo_url = _repo or repo_url
-            ref = _ref
-            source_pr_url = _pr_url
-            break
-    return _BuildSource(repo_url, ref, source_pr_url)
 
 
 def _log_escalated_build(
@@ -136,27 +100,21 @@ def _log_escalated_build(
 class EnablementBuild(CoordinatorCollaborator):
     """Escalates to a compiled build and routes the result back into the lane."""
 
-    def _refuse_build_on_unvalidated_board(self, capability: str | None) -> bool:
-        """Refuse a targeted build on a board whose build path is unvalidated, logging it and telling the lane why."""
-        gpu_type = (getattr(self.shared_state, "gpu_type", "") or "").strip().lower()
-        if targeted_build_validated(gpu_type):
-            return False
-        log.warning(
-            "ENABLEMENT: targeted_build skipped capability=%s gpu_type=%s (build path not validated on this board)",
-            capability or "(none)",
-            gpu_type,
-        )
-        self.shared_state.enablement.last_build_failure = {
-            "failure_class": "preflight_toolchain",
-            "failure_summary": f"targeted builds are not validated on {gpu_type}; no build was attempted",
-        }
-        return True
+    def _targeted_builds_off(self) -> bool:
+        """No targeted build starts this session: switched off, or ``--no-source-changes``.
 
-    async def _enqueue_on_validated_board(self, action: TargetedBuildAction) -> str:
-        """Enqueue ``action`` unless this board's build path is unvalidated; the task id, or ``""``."""
-        if self._refuse_build_on_unvalidated_board(action.capability):
-            return ""
-        return await self._coord.build_lifecycle.enqueue_targeted_build(action)
+        Under ``--no-source-changes`` a build can only end in a launch-only round on the built runtime, which
+        integrate_patch skips.
+        """
+        return _targeted_build_unavailable() or bool(getattr(self.shared_state, "no_source_changes", False))
+
+    def _note_refused_build_request(self, payload: dict[str, Any] | None) -> None:
+        """Record a specialist's build request that ``--no-source-changes`` refuses, for the lane to stop on."""
+        state = self.shared_state
+        if not getattr(state, "no_source_changes", False) or not isinstance(payload, dict):
+            return
+        if isinstance(payload.get("needs_targeted_build"), dict):
+            state.enablement.note_refused_build_request()
 
     async def maybe_escalate_to_targeted_build(
         self,
@@ -165,7 +123,7 @@ class EnablementBuild(CoordinatorCollaborator):
         attempt: int = 0,
     ) -> None:
         """Enqueue a targeted build row when the residual gap is a compiled miss."""
-        if _targeted_build_unavailable():
+        if self._targeted_builds_off():
             return
         from hyperloom.common.failure_signature import (
             MISSING_MODEL_ARCH,
@@ -185,7 +143,6 @@ class EnablementBuild(CoordinatorCollaborator):
         )
         signature = verdict.signature
         framework = first_text(getattr(state, "framework", "")).lower()
-        gpu_type = first_text(getattr(state, "gpu_type", "")).lower()
 
         # Two escalation triggers: 1.
         is_compiled_gap = is_targeted_build_candidate(signature, launch_log)
@@ -211,7 +168,8 @@ class EnablementBuild(CoordinatorCollaborator):
             component = _compiled_gap_component(framework, signature.offending_symbol, launch_log)
             reason = f"Rung-5 auto-escalation from {signature.kind}"
 
-        repo_url, ref, source_pr_url = _targeted_build_source(state, component)
+        kept_stack = state.enablement.kept_stack_action or {}
+        repo_url = first_text(kept_stack.get("repo_url"))
 
         if not _repo_matches_targeted_build_component(repo_url, component):
             log.warning(
@@ -221,17 +179,15 @@ class EnablementBuild(CoordinatorCollaborator):
             )
             return
         action = TargetedBuildAction(
-            gap_id=f"gap.enablement.{signature.kind}",
             framework=framework or "vllm",
             component=component,
             capability=signature.offending_symbol or signature.kind,
             reason=reason,
             repo_url=repo_url,
-            ref=ref,
-            gpu_arch=gfx_arch_for_gpu_type(gpu_type) or "",
-            source_pr_url=source_pr_url,
+            ref=first_text(kept_stack.get("ref")),
+            gpu_arch=gpu_card.session_gfx(),
         )
-        task_id = await self._enqueue_on_validated_board(action)
+        task_id = await self._coord.build_lifecycle.enqueue_targeted_build(action)
         if task_id:
             _log_escalated_build(action, task_id, verdict, loaded, arch_stall=arch_only)
 
@@ -253,7 +209,8 @@ class EnablementBuild(CoordinatorCollaborator):
                 state.enablement.last_specialist_task_id = ""
 
         try:
-            if _targeted_build_unavailable():
+            if self._targeted_builds_off():
+                self._note_refused_build_request(payload)
                 _consume_marker()
                 return
             if payload is None:
@@ -267,7 +224,7 @@ class EnablementBuild(CoordinatorCollaborator):
                 except (OSError, ValueError):  # unreadable or partial done file: retry next tick
                     return
             req = payload.get("needs_targeted_build") if isinstance(payload, dict) else None
-            if not isinstance(req, dict) or not req or self._refuse_build_on_unvalidated_board(req.get("capability")):
+            if not isinstance(req, dict) or not req:
                 _consume_marker()
                 return
 
@@ -305,7 +262,6 @@ class EnablementBuild(CoordinatorCollaborator):
             # compiled component.
             component = "vllm_source"
         framework = first_text(getattr(state, "framework", "")).lower() or "vllm"
-        gpu_type = first_text(getattr(state, "gpu_type", "")).lower()
         repo_url = first_text(req.get("repo_url"))
         ref = first_text(req.get("ref"))
         source_pr_url = ""
@@ -326,14 +282,13 @@ class EnablementBuild(CoordinatorCollaborator):
             return None
         reason = first_text(req.get("reason")) or "specialist-requested targeted build"
         return TargetedBuildAction(
-            gap_id=f"gap.enablement.{capability or component}",
             framework=framework,
             component=component,
             capability=capability or component,
             reason=f"specialist request: {reason}",
             repo_url=repo_url,
             ref=ref,
-            gpu_arch=gfx_arch_for_gpu_type(gpu_type) or "",
+            gpu_arch=gpu_card.session_gfx(),
             source_pr_url=source_pr_url,
         )
 

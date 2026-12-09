@@ -11,9 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from ..actions.executors._git import _git_head_sha, _run_git_cp
-from ..actions.executors._nogit_patch import _is_git_tree
+from ..actions.executors.patching._nogit_patch import _is_git_tree
 from ..actions.executors.benchmark_run.warm_patches import _revert_warm_patch_state
-from ..actions.executors._patch_snapshot import _git_commit_kept, _patch_touched_paths, _patch_touched_paths_split
+from ..actions.executors.patching._patch_snapshot import (
+    _git_commit_kept,
+    _patch_touched_paths,
+    _patch_touched_paths_split,
+)
 from ..enablement.runtime.adapters import get_adapter
 from ..source_snapshot import MANIFEST_NAME, SourceLayer, snapshot_source_layer
 
@@ -46,7 +50,7 @@ def warm_patch_trees(result: Mapping[str, Any], pending: Mapping[str, Any]) -> l
         for tree in result.get("warm_patch_trees") or pending.get("recipe_patch_trees") or []
         if isinstance(tree, Mapping)
     ]
-    # A round that predates the list reports only its primary tree.
+    # A round that recorded no tree yields one row with no root: a restore skips it and a promotion refuses it.
     return trees or [
         {
             "root": result.get("warm_patch_target") or pending.get("recipe_patch_target"),
@@ -182,7 +186,7 @@ def restore_recipe_trees(result: Mapping[str, Any], pending: Mapping[str, Any]) 
         backups = list(tree.get("nogit_backups") or [])
         if not bool(tree.get("mutated", True)):
             # An overlay the tree already carried applies as a no-op, writing
-            # nothing and so owing nothing. A record predating the flag reads as
+            # nothing and so owing nothing. A row without the flag reads as
             # written-to, and still has to answer with a channel below.
             continue
         if not recipe_manifest and not backups:

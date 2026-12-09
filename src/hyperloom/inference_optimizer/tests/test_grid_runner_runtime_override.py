@@ -10,7 +10,7 @@ import yaml
 from pathlib import Path
 
 
-from hyperloom.orchestrator.actions.executors._grid_runner import GridVariant, _build_variant_yaml, GridRecipe
+from hyperloom.orchestrator.actions.executors.grid._grid_runner import GridVariant, _build_variant_yaml, GridRecipe
 from hyperloom.inference_optimizer.runtime_environment import apply_runtime_override
 
 
@@ -197,7 +197,8 @@ def test_runtime_env_merged():
 
 def test_runtime_env_rejects_reserved_and_blocked_keys():
     envs = {}
-    apply_runtime_override(envs, {"runtime_env": {"PATH": "/evil", "LD_PRELOAD": "/x", "1BAD": "y", "OK_KEY": "v"}})
+    refused = {"PATH": "/evil", "LD_PRELOAD": "/x", "1BAD": "y", "NODE_OPTIONS": "-r x", "PYTHONHOME": "/p"}
+    apply_runtime_override(envs, {"runtime_env": {**refused, "KB_STORE_TOKEN": "t", "OK_KEY": "v"}})
     assert envs == {"OK_KEY": "v"}
 
 

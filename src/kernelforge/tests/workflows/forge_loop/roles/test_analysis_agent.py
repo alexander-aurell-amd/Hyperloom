@@ -171,6 +171,32 @@ class _MarkdownOnlyBackend:
         return AgentRunResult(text="markdown analysis complete")
 
 
+async def test_analysis_protection_refuses_a_kill_that_chooses_its_targets_by_name(tmp_path) -> None:
+    """A profiler left running is stopped by naming it, not by matching every such profiler on the host."""
+    workspace, kernel, driver = _workspace(tmp_path)
+    staging = workspace / "forge_experiments" / "analysis" / "work" / "abc"
+    staging.mkdir(parents=True)
+    protection = AnalysisProtection(
+        workspace=workspace,
+        staging_root=staging,
+        protected_paths=(kernel, driver),
+        deadline_monotonic=time.monotonic() + 60,
+    )
+
+    denied = await protection._on_pre_bash(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "timeout --signal=TERM --kill-after=5s 30s pkill -f rocprofv3"},
+        },
+        None,
+        None,
+    )
+
+    decision = denied["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "kernelforge.utils.session_kill '<pattern>'" in decision["permissionDecisionReason"]
+
+
 async def test_analysis_protection_only_allows_artifact_writes(
     tmp_path,
 ) -> None:
@@ -340,7 +366,6 @@ async def test_analysis_agent_publishes_multi_case_bundle(tmp_path) -> None:
     resumed_context = replace(
         context,
         analysis_commit="def456",
-        canonical_commit="def456",
         evidence_commit="abc123",
         evidence_stale=True,
         evidence_status="profiled",
@@ -379,7 +404,6 @@ async def test_published_evidence_cross_checks_request_and_manifest_digests(
     current = replace(
         context,
         analysis_commit="def456",
-        canonical_commit="def456",
         evidence_commit="abc123",
         evidence_stale=True,
     )
@@ -546,12 +570,7 @@ async def test_incomplete_markdown_analysis_publishes_partial(
     assert "analysis_profile_skipped" in bundle.cases[1].flags
 
 
-async def test_analysis_agent_resumes_same_session_after_api_failure(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    monkeypatch.setenv("FORGE_AGENT_API_BASE_DELAY_SEC", "0")
-    monkeypatch.setenv("FORGE_AGENT_API_MAX_DELAY_SEC", "0")
+async def test_analysis_agent_resumes_same_session_after_api_failure(tmp_path) -> None:
     workspace, kernel, driver = _workspace(tmp_path)
     backend = _ResumableAnalysisBackend()
 

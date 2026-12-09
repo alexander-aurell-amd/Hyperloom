@@ -15,7 +15,9 @@ from inference_suite.argv import (
     flag_occurrences,
     last_alias_value,
     normalize_argv,
+    option_occurrences,
     remove_server_args,
+    sglang_graph_disabled,
     speculative_config,
     split_args_preserving_json,
     without_speculative_config,
@@ -179,6 +181,18 @@ def test_remove_server_args_accepts_multi_flag_string() -> None:
     assert out == "--keep 4"
 
 
+def test_a_flag_removed_by_name_goes_with_every_value_after_it() -> None:
+    out = remove_server_args("--tp 8 --cuda-graph-bs 1 2 4 8 --mem-fraction-static 0.9", ["--cuda-graph-bs"])
+
+    assert out == "--tp 8 --mem-fraction-static 0.9"
+
+
+def test_a_flag_removed_with_a_value_keeps_another_value() -> None:
+    assert remove_server_args("--chunked-prefill-size 4096", ["--chunked-prefill-size 8192"]) == (
+        "--chunked-prefill-size 4096"
+    )
+
+
 def test_remove_server_args_keeps_a_sibling_json_value_parseable() -> None:
     """Removing one flag must not corrupt a JSON-valued sibling."""
     args = (
@@ -194,6 +208,19 @@ def test_remove_server_args_keeps_a_sibling_json_value_parseable() -> None:
         "exclude_layer": ["*.mlp.gate", "*expert*"],
     }
     assert tokens[2:] == ["--tp", "8"]
+
+
+@pytest.mark.parametrize(
+    ("args", "removal", "left"),
+    [
+        ("-ngl 99 --jinja -md /m.gguf", "--jinja", "-ngl 99 -md /m.gguf"),
+        ("-md /q8.gguf -bs -md /q4.gguf", "-md /q8.gguf", "-bs -md /q4.gguf"),
+        ("--jinja -md /m.gguf -np 1", "--jinja -md", "-np 1"),
+    ],
+)
+def test_remove_server_args_tells_a_short_flag_from_a_value(args, removal, left) -> None:
+    """llama.cpp spells its options with one dash; a removal names them as the server does."""
+    assert remove_server_args(args, [removal]) == left
 
 
 def test_remove_server_args_unbalanced_brace_drops_only_its_own_flag() -> None:
@@ -279,3 +306,43 @@ def test_without_speculative_config_drops_both_spellings_and_their_values():
         "-1",
     ]
     assert without_speculative_config(argv_in) == ["--tp", "8", "--max-num-seqs", "-1"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "disabled"),
+    [
+        (["--disable-cuda-graph"], True),
+        (["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"], True),
+        (["--disable_decode_cuda_graph", "--disable_prefill_cuda_graph"], True),
+        (["--disable-decode-cuda-graph"], False),
+        (["--disable-prefill-cuda-graph"], False),
+        (["--enable-profile-cuda-graph"], False),
+        ([], False),
+    ],
+)
+def test_sglang_graph_is_disabled_by_the_legacy_flag_or_both_split_flags(flags, disabled):
+    assert sglang_graph_disabled(flags) is disabled
+
+
+_XDIT_OPTIONS = ("--height", "--num_inference_steps", "--ring_degree", "--max_sequence_length", "--model")
+
+
+@pytest.mark.parametrize(
+    ("words", "read"),
+    [
+        (["--height", "512"], [("--height", "--height", ("512",))]),
+        (["--num-inference-steps=20"], [("--num_inference_steps", "--num-inference-steps", ("20",))]),
+        (["--ring_deg", "2", "--use_torch_compile"], [("--ring_degree", "--ring_deg", ("2",))]),
+        (["--m", "x"], [("--max_sequence_length", "--m", ("x",)), ("--model", "--m", ("x",))]),
+        (["--model", "a", "b", "--", "c"], [("--model", "--model", ("a", "b"))]),
+        (["--height"], [("--height", "--height", ())]),
+    ],
+)
+def test_option_occurrences_read_options_as_an_argparse_parser_with_abbreviations(words, read) -> None:
+    found = option_occurrences(words, _XDIT_OPTIONS)
+    assert [(o.option, o.spelling, o.values) for o in found] == read
+
+
+def test_an_option_occurrence_says_whether_it_was_abbreviated() -> None:
+    whole, short = option_occurrences(["--ring-degree", "2", "--ring_d", "2"], ("--ring_degree",))
+    assert (whole.abbreviated, short.abbreviated) == (False, True)

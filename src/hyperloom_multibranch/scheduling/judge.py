@@ -42,7 +42,7 @@ from hyperloom_multibranch.contracts.lifecycle import SpecialistStatus
 from hyperloom_multibranch.contracts.blackboard import INTEGRATION_BRANCH
 from hyperloom_multibranch.contracts.intent import Intent
 from hyperloom_multibranch.contracts.blackboard.records import BranchProgress, PendingCandidate, TestRecord
-from hyperloom_multibranch.contracts.toolbox import BuildStatus
+from hyperloom_multibranch.contracts.toolbox import BuildStatus, WorkloadKind
 from hyperloom_multibranch.blackboard.rsi.frontier import (
     PROBATION_HOLD,
     SETTLED_TESTS,
@@ -55,30 +55,36 @@ from hyperloom_multibranch.scheduling.branches import REPAIR_PROTECTED_SECONDS
 from hyperloom_multibranch.scheduling.clock import Clock
 from hyperloom_multibranch.scheduling.events import SessionEvent
 from hyperloom_multibranch.scheduling.forks import PendingBranch
-from hyperloom_multibranch.scheduling.judge_prompt import JUDGE_SYSTEM_PROMPT, PLAYBOOK_JUDGE_PROMPT, REPLY_FORMAT
+from hyperloom_multibranch.scheduling.judge_prompt import (
+    AGENTX_JUDGE_SYSTEM_PROMPT,
+    AGENTX_PLAYBOOK_JUDGE_PROMPT,
+    JUDGE_SYSTEM_PROMPT,
+    PLAYBOOK_JUDGE_PROMPT,
+    REPLY_FORMAT,
+)
 from hyperloom_multibranch.contracts.llm import Completion, CompletionFailed
 from hyperloom_multibranch.scheduling.roster import (
     BranchEntry,
     BranchKind,
     BranchOrigin,
     RosterCaps,
-    specialist_open,
+    open_specialists,
 )
+from hyperloom_multibranch.scheduling.settings import Workload
 from hyperloom_multibranch.scheduling.similarity import SimilarBranch
 from hyperloom_multibranch.scheduling.widening import WideningSignals
 
 logger = logging.getLogger(__name__)
 
 _KEY_OPEN = "open"
-_KEY_OPEN_K = "open_k"
 _KEY_FOCUS = "focus"
 _KEY_BRANCHES = "branches"
 _KEY_STOP = "stop"
 _KEY_STOP_SESSION = "stop_session"
 _KEY_BRANCH = "branch"
-#: What the runtime knows of a specialist but the judge's prompt does not name: why an agent's run ended of itself is
-#: the scheduler's stop reason, since the scheduler stops that branch.
-_NOT_JUDGED = frozenset({"finished"})
+#: What the runtime knows of a specialist but the judge's prompt does not name: why an agent's run ended of itself,
+#: and whether one that gave up crashed out, are the scheduler's stop reason, since the scheduler stops that branch.
+_NOT_JUDGED = frozenset({"finished", "crashed_out"})
 _KEY_REASON = "reason"
 #: Decimals the GPU hours in the judge's view are rounded to.
 _GPU_HOURS_DIGITS = 3
@@ -111,10 +117,11 @@ _STOP_ONLY_HOLDS = ENVELOPE_HOLDS | {HoldReason.DEV_WAIT}
 
 @dataclass(frozen=True)
 class JudgeView:
-    """What the judge sees; ``opening`` is true only for the call that sizes the opening batch, which opens at least
-    one branch unless a specialist branch is open already.
+    """What the judge sees; ``opening`` is true only for the call that sizes the opening batch, which fills
+    ``free_slots`` while EXPLORE has time for a new branch (:func:`cap_decision`).
 
-    ``free_slots`` is the roster's own count of branches that may still be opened; ``pending`` are the shares, forks
+    ``free_slots`` is the roster's own count of branches that may still be opened, the slots a mapping branch holds
+    for its shares left out; ``pending`` are the shares, forks
     and repairs the fork desk queued for a slot: shares first, then forks and repairs oldest first; ``history`` is
     the blackboard's
     digest of similar archived sessions, empty when the archive holds none. ``widening`` says whether a branch
@@ -139,6 +146,7 @@ class JudgeView:
     ``open_areas`` says where a new branch could open and ``playbook`` is the scheduling playbook the session
     plays, as the RSI renders them; both are empty for a session that reads no archive. ``agent_map`` is the agent map
     as :func:`~hyperloom_multibranch.scheduling.agent_map.render_map` gives it, empty for a session with none.
+    ``workload`` is the session's workload, whose kind picks the system prompt (:func:`system_prompt`).
     """
 
     now: float
@@ -170,6 +178,7 @@ class JudgeView:
     queued: Mapping[str, tuple[QueuedIntent, ...]]
     building: Mapping[str, tuple[BuildStatus, ...]]
     focus: Mapping[str, str]
+    workload: Workload
     open_areas: str = ""
     playbook: str = ""
     agent_map: str = ""
@@ -329,13 +338,11 @@ class HeldOrder:
 class JudgeDecision:
     """A non-empty ``session_stop`` is the reason the judge asks for a soft stop of the session.
 
-    ``open_k`` is the K of the branches opened now; a K order cannot name them before they exist. ``focus`` is the op
-    the judge names for each branch opened now, in the order they open; ``""`` and a branch past its end leave the
+    ``focus`` is the op the judge names for each branch opened now, in the order they open; ``""`` and a branch past its end leave the
     branch to the default focus. ``held`` names the branches whose stop or lower K was refused, once each.
     """
 
     open_count: int = 0
-    open_k: int = 1
     focus: tuple[str, ...] = ()
     k: tuple[KOrder, ...] = ()
     stop: tuple[StopOrder, ...] = ()
@@ -394,6 +401,8 @@ def _branch_row(entry: BranchEntry, progress: BranchProgress | None, view: Judge
         "from_branch": entry.from_branch,
         "start_commit": entry.start_commit,
         "k": entry.k,
+        "tests_running": view.widening.running_by_branch.get(entry.branch, 0),
+        "tests_queued": view.widening.queued_by_branch.get(entry.branch, 0),
         "similar_to": [asdict(item) for item in view.similar_to.get(entry.branch, ())],
         "queued_intents": [_queued_row(item, view.now) for item in view.queued.get(entry.branch, ())],
         "waiting_builds": [_build_row(build) for build in view.building.get(entry.branch, ())],
@@ -447,8 +456,10 @@ def _cold_start(widening: WideningSignals) -> int | str:
 
 def system_prompt(view: JudgeView) -> str:
     """The system prompt for ``view``: :data:`PLAYBOOK_JUDGE_PROMPT` when its session plays a playbook, which the view
-    then shows, and :data:`JUDGE_SYSTEM_PROMPT` otherwise."""
+    then shows, and :data:`JUDGE_SYSTEM_PROMPT` otherwise; their AgentX versions in an AgentX session."""
 
+    if view.workload.kind is WorkloadKind.AGENTX:
+        return AGENTX_PLAYBOOK_JUDGE_PROMPT if view.playbook else AGENTX_JUDGE_SYSTEM_PROMPT
     return PLAYBOOK_JUDGE_PROMPT if view.playbook else JUDGE_SYSTEM_PROMPT
 
 
@@ -464,7 +475,8 @@ def render_prompt(view: JudgeView) -> str:
         "explore_remaining_seconds": round(view.explore_remaining_seconds),
         "min_useful_seconds": round(view.widening.min_useful_seconds),
         "cold_start": _cold_start(view.widening),
-        "toolbox_headroom": view.widening.toolbox_headroom,
+        "idle_test_slots": view.widening.idle_test_slots,
+        "queued_tests": view.widening.queued_tests,
         "pending": [_pending_row(pending, view.now) for pending in view.pending],
         "session_remaining_seconds": round(view.session_remaining_seconds),
         "integration": {
@@ -548,7 +560,6 @@ def parse_decision(reply: str) -> JudgeDecision | None:
     try:
         return JudgeDecision(
             open_count=_int_field(payload, _KEY_OPEN),
-            open_k=_int_field(payload, _KEY_OPEN_K) if _KEY_OPEN_K in payload else 1,
             focus=_focus(payload),
             k=tuple(
                 KOrder(_str_field(item, _KEY_BRANCH), _int_field(item, "k"))
@@ -569,10 +580,12 @@ def cap_decision(decision: JudgeDecision, view: JudgeView) -> JudgeDecision:
 
     Orders naming an unknown or stopped branch are dropped, the integration branch cannot be stopped, a branch being
     stopped gets no K order, and a later order for the same branch replaces an earlier one. The opening call opens
-    at least one branch unless a specialist branch is open already; no call opens more than ``max_branches``. The
-    free slots are not a cut here: they are read before the stops free theirs, and the branches that find no slot
-    are cut as they open. The held branches are not a cut here either: :func:`hold_decision` cuts them as the
-    decision is applied.
+    at least the free slots (``view.free_slots``), so the session starts on every slot it can open a branch in; with
+    less of EXPLORE left than a new branch needs, at least as many as tests can run at once (``max_parallel_tests``,
+    within ``max_branches``), less the specialist branches open already, so no card waits for the one branch's next
+    test. A later call opens what the judge asks, and no call opens more than ``max_branches``. The free slots are
+    never a cut here, as a stop in the same answer frees one more: the branches that find no slot are cut as they
+    open. The held branches are not a cut here either: :func:`hold_decision` cuts them as the decision is applied.
     """
 
     live = {entry.branch: entry for entry in view.roster if entry.stop is None}
@@ -586,11 +599,16 @@ def cap_decision(decision: JudgeDecision, view: JudgeView) -> JudgeDecision:
         for order in decision.k
         if order.branch in live and order.branch not in asked
     }
-    floor = 1 if view.opening and not specialist_open(view.roster) else 0
+    if not view.opening:
+        floor = 0
+    elif view.explore_remaining_seconds >= view.widening.min_useful_seconds:
+        floor = view.free_slots
+    else:
+        wide = min(view.caps.max_branches, view.caps.max_parallel_tests)
+        floor = max(wide - open_specialists(view.roster), 0)
     opened = min(max(decision.open_count, floor), view.caps.max_branches)
     return JudgeDecision(
         open_count=opened,
-        open_k=view.caps.clamp_k(decision.open_k, BranchKind.SPECIALIST),
         focus=decision.focus[:opened],
         k=tuple(ks.values()),
         stop=tuple(asked.values()),

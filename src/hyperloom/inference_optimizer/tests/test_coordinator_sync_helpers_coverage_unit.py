@@ -11,6 +11,7 @@ from hyperloom.orchestrator.loop.coordinator import Coordinator
 from hyperloom.orchestrator.knowledge.recipe_journal import (
     workload_kb_tags,
 )
+from hyperloom.orchestrator.bus.gpu_pool import SpecialistGpuPool
 from hyperloom.orchestrator.loop.dispatcher import HeldLeases
 
 from .conftest import make_coordinator
@@ -170,8 +171,6 @@ def test_run_dispatched_releases_gpu_lease_on_exception(coord: Coordinator) -> N
 def test_run_dispatched_no_gpu_lease_is_noop(coord: Coordinator) -> None:
     import asyncio
 
-    called: list[object] = []
-
     class _Task:
         task_id = "tc-cpu"
         kind = "report"
@@ -181,16 +180,19 @@ def test_run_dispatched_no_gpu_lease_is_noop(coord: Coordinator) -> None:
         await release_resources()
         return "CPU"
 
-    async def _fake_release(lease):
-        called.append(lease)
+    async def _run() -> object:
+        coord.gpu_specialist_pool = SpecialistGpuPool(coord.db, gpu_ids=[0])
+        held = await coord.gpu_specialist_pool.try_acquire(count=1, holder_id="other", task_id="other")
+        assert held is not None
+        out = await coord.dispatcher.run_task_registered(
+            _Task(), HeldLeases(prebound_lease=None, gpu_lease=None), extra_context={}
+        )
+        # No GPU lease -> another holder's capacity is left alone.
+        assert await coord.db.fetchone("SELECT 1 FROM gpu_leases WHERE holder_id='other'") is not None
+        return out
 
     coord.sub.run_task = _fake_run_task
-    coord.gpu_specialist_pool.release = _fake_release
-    out = asyncio.run(
-        coord.dispatcher.run_task_registered(_Task(), HeldLeases(prebound_lease=None, gpu_lease=None), extra_context={})
-    )
-    assert out == "CPU"
-    assert called == []  # no GPU lease → release never called
+    assert asyncio.run(_run()) == "CPU"
 
 
 # -- static / pure helpers -------------------------------------------------
@@ -226,48 +228,6 @@ def test_current_tput_from_validated_gain(coord: Coordinator) -> None:
     coord.shared_state.baseline_tput = 100.0
     coord.shared_state.cumulative_gain_validated = 10.0
     assert coord.phase_kernel.current_tput_from_validated_gain() == pytest.approx(110.0)
-
-
-# -- gap extraction --------------------------------------------------------
-def test_extract_gaps_from_attempts(coord: Coordinator) -> None:
-    ss = coord.shared_state
-    ss.baseline_tput = 100.0
-    ss.last_action_failures = [
-        {"action": "kernel_opt", "error_class": "oom", "variant_name": "v1"},
-        {"action": "kernel_opt", "error_class": "oom", "variant_name": "v2"},
-    ]
-    ss.params_no_promote_streak = 6
-    ss.explore_search = {"winners_history": []}
-    gaps = coord.gap_refresh._extract_gaps_from_attempts(coord.recipe_journal.workload_canonical_id())
-    cids = {g["canonical_id"] for g in gaps}
-    # distinct variant_names produce separate gaps; each has one attempt
-    fail_gaps = [g for g in gaps if "fail:kernel_opt:oom" in g["canonical_id"]]
-    assert len(fail_gaps) == 2
-    assert all(len(g["attempts"]) == 1 for g in fail_gaps)
-    # explore plateau gap fires at streak >= 3; >= 6 escalates it to high
-    plateau = [g for g in gaps if g["canonical_id"].endswith("explore_plateau")][0]
-    assert plateau["severity"] == "high"
-    assert cids
-
-
-def test_extract_gaps_symptom_uses_excerpt(coord: Coordinator) -> None:
-    """Symptom is built from the first non-empty excerpt line when available."""
-    ss = coord.shared_state
-    ss.baseline_tput = 100.0
-    ss.last_action_failures = [
-        {
-            "action": "explore",
-            "error_class": "server_init_dead",
-            "variant_name": "fp8_kv",
-            "error_excerpt": "mla_gluon[bh16bn128] requires batch_size=1, got 512",
-        },
-    ]
-    ss.params_no_promote_streak = 0
-    ss.explore_search = {}
-    gaps = coord.gap_refresh._extract_gaps_from_attempts(coord.recipe_journal.workload_canonical_id())
-    fail_gaps = [g for g in gaps if "fail:explore:server_init_dead" in g["canonical_id"]]
-    assert fail_gaps
-    assert "mla_gluon" in fail_gaps[0]["symptom"]
 
 
 # -- advisory blocks (empty-guard paths) ----------------------------------
@@ -324,7 +284,7 @@ def test_specialist_findings_are_ordered_newest_first(coord: Coordinator) -> Non
 
 def test_specialist_findings_render_a_harvested_finding_once(coord: Coordinator) -> None:
     """Harvesting copies a round's sourced findings into research hints; the block still shows each once."""
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints
+    from hyperloom.inference_optimizer.session import research_hints
 
     finding = {"what": "ngram spec decode stacks with expert parallel", "source": "measured r41"}
     coord.shared_state.specialist_rounds = [_round("serving_specialist", finding, 0.8)]
@@ -361,7 +321,7 @@ def test_specialist_findings_skip_rows_carrying_neither_findings_nor_questions(c
 def test_priors_match_advisory_reads_the_proposals_of_both_recent_rounds(coord: Coordinator) -> None:
     import asyncio
 
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints
+    from hyperloom.inference_optimizer.session import research_hints
 
     research_hints.append_hints(coord.session_dir, [{"what": "cudagraph decode capture", "source": "measured r7"}])
     coord.shared_state.specialist_rounds = [
@@ -369,7 +329,7 @@ def test_priors_match_advisory_reads_the_proposals_of_both_recent_rounds(coord: 
         {"proposal_set": [{"name": "graph_b", "description": "cudagraph decode"}, "not-a-dict"]},
     ]
 
-    prompt = asyncio.run(coord.conversation.compose_prompt("orchestration")).text
+    prompt = asyncio.run(coord.conversation.compose_prompt()).text
 
     assert "- graph_a: hint:cudagraph decode capture" in prompt
     assert "- graph_b: hint:cudagraph decode capture" in prompt
@@ -394,9 +354,8 @@ def test_warm_recipe_proven_items(coord: Coordinator) -> None:
     assert out == [{"name": "fp8", "source": "kb"}]
 
 
-def test_collect_workload_tags(coord: Coordinator, monkeypatch) -> None:
+def test_collect_workload_tags(coord: Coordinator) -> None:
     """The whole tag dict, because these keys are the warm-start reader's filter."""
-    monkeypatch.delenv("EP", raising=False)
     ss = coord.shared_state
     ss.framework = "sglang"
     ss.model_class = "moe"
@@ -448,29 +407,8 @@ def test_collect_workload_tags(coord: Coordinator, monkeypatch) -> None:
     }
 
 
-def test_workload_tags_read_ep_from_the_env_only_without_a_shared_state_value(coord: Coordinator, monkeypatch) -> None:
-    """``$EP`` is the legacy-SDK fallback."""
-    monkeypatch.setenv("EP", "2")
-    ss = coord.shared_state
-    ss.ep = 8
-
-    tags = workload_kb_tags(coord.shared_state)
-    assert tags["ep"] == 8
-
-    ss.ep = 0
-    assert workload_kb_tags(coord.shared_state)["ep"] == 2
-
-
-def test_an_unparseable_or_non_positive_parallelism_env_is_not_tagged(coord: Coordinator, monkeypatch) -> None:
-    monkeypatch.setenv("EP", "two")
-
-    tags = workload_kb_tags(coord.shared_state)
-    assert "ep" not in tags
-
-
-def test_workload_tags_survive_a_resumed_null_fingerprint_meta(coord: Coordinator, monkeypatch) -> None:
+def test_workload_tags_survive_a_resumed_null_fingerprint_meta(coord: Coordinator) -> None:
     """``state.json`` is a system boundary: a null where a dict is declared must not raise here."""
-    monkeypatch.delenv("EP", raising=False)
     ss = coord.shared_state
     ss.framework = "vllm"
     ss.model_class = ""
@@ -480,8 +418,7 @@ def test_workload_tags_survive_a_resumed_null_fingerprint_meta(coord: Coordinato
     assert workload_kb_tags(coord.shared_state) == {"framework": "vllm"}
 
 
-def test_unknown_and_empty_fingerprint_entries_are_not_tagged(coord: Coordinator, monkeypatch) -> None:
-    monkeypatch.delenv("EP", raising=False)
+def test_unknown_and_empty_fingerprint_entries_are_not_tagged(coord: Coordinator) -> None:
     ss = coord.shared_state
     ss.framework = "vllm"
     ss.model_class = ""
@@ -511,10 +448,6 @@ def test_admission_denial_for_request(coord: Coordinator) -> None:
     ss.baseline_tput = 0.0
     # non-kernel target -> not gated
     assert coord.dispatcher.admission_denial_for_request("orchestration", "anything") is None
-    # trace_analyze always allowed
-    assert coord.dispatcher.admission_denial_for_request("kernel_agent", "trace_analyze") is None
-    # unknown handler kind -> not gated
-    assert coord.dispatcher.admission_denial_for_request("kernel_agent", "no_such_kind") is None
 
 
 def test_a_kernel_request_the_phase_cannot_fit_is_refused(coord: Coordinator, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -548,15 +481,14 @@ def test_gemm_tuning_required_before_kernel_opt(coord: Coordinator, monkeypatch)
 
 
 # -- framework candidate selection -------------------------------------
-def test_discovery_drops_prs_already_batched_or_mined_by_the_scout(coord: Coordinator) -> None:
+def test_discovery_drops_prs_already_batched(coord: Coordinator) -> None:
     from types import SimpleNamespace
 
     ss = coord.shared_state
     ss.framework_agent_batches = [{"candidates": [{"candidate_id": "https://x/pr/1"}, {"pr_url": "https://x/pr/2"}]}]
-    ss.research_scout_seen_pr_ids = ["https://x/pr/3"]
     discovery = SimpleNamespace(task_id="disc-1", params={"candidate_discovery": True})
-    proposals = [{"pr_url": f"https://x/pr/{n}", "verdict": "worth_a_bench"} for n in (1, 2, 3, 4)]
+    proposals = [{"pr_url": f"https://x/pr/{n}", "verdict": "worth_a_bench"} for n in (1, 2, 3)]
 
     coord.phase_framework.on_specialist_settled(discovery, {"proposal_set": proposals}, run_error="")
 
-    assert [c["pr_url"] for c in ss.framework_agent_batches[-1]["candidates"]] == ["https://x/pr/4"]
+    assert [c["pr_url"] for c in ss.framework_agent_batches[-1]["candidates"]] == ["https://x/pr/3"]

@@ -5,22 +5,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any
 
-from hyperloom.common.visible_devices import COUNTING_VISIBLE_DEVICE_VARS, parse_device_list
+from hyperloom_common.visible_devices import detect_gpu_count, effective_devices, parse_device_list
 
 from .storage.connection import SqliteConnection
 
 
 log = logging.getLogger(__name__)
 
-
-# Reserved synthetic gpu_id base for single-node Ray pending-observation slots.
-_RAY_OBS_ID_BASE = 100000
 
 # Lease TTL grace over how long the holder is expected to run: a GPU agent's wall budget, or an action's expected cost.
 GPU_LEASE_TTL_GRACE = 0.1
@@ -37,14 +32,10 @@ def _explicit_pool() -> list[int] | None:
     return ids
 
 
-def _visible_device_mask() -> tuple[list[int], bool]:
-    """Return absolute ids and whether a visible-GPU mask was explicitly set."""
-    for env_name in COUNTING_VISIBLE_DEVICE_VARS:
-        raw = os.environ.get(env_name)
-        if raw is None:
-            continue
-        return parse_device_list(raw), True
-    return [], False
+def _visible_device_ids() -> list[int] | None:
+    """The absolute ids of the cards this process's masks leave it, or ``None`` when no mask narrows them."""
+    devices = effective_devices(os.environ)
+    return None if devices is None else parse_device_list(devices)
 
 
 def resolve_gpu_specialist_devices(
@@ -60,8 +51,8 @@ def resolve_gpu_specialist_devices(
     if explicit is not None:
         return explicit[:cap]
     serving = max(0, int(serving_tp or 0))
-    mask_ids, mask_present = _visible_device_mask()
-    if mask_present:
+    mask_ids = _visible_device_ids()
+    if mask_ids is not None:
         return mask_ids[serving:][:cap]
     return list(range(cap))[serving:]
 
@@ -71,12 +62,9 @@ def resolve_whole_machine_devices() -> list[int]:
     explicit = _explicit_pool()
     if explicit is not None:
         return explicit
-    mask_ids, mask_present = _visible_device_mask()
-    if mask_present:
+    mask_ids = _visible_device_ids()
+    if mask_ids is not None:
         return mask_ids
-    # No mask: fall back to the detected machine GPU count.
-    from hyperloom.common.visible_devices import detect_gpu_count
-
     return list(range(max(0, int(detect_gpu_count() or 0))))
 
 
@@ -113,6 +101,10 @@ class SpecialistGpuPool:
         """Return the number of GPUs the pool manages."""
         return len(self.gpu_ids)
 
+    def can_fund(self, count: int) -> bool:
+        """Whether the pool could lease ``count`` cards at once; waiting never satisfies a request it cannot."""
+        return 0 < count <= self.capacity
+
     async def try_acquire(
         self,
         *,
@@ -122,7 +114,7 @@ class SpecialistGpuPool:
     ) -> GpuLease | None:
         """Acquire ``count`` GPU ids or return ``None`` if the pool is full."""
         n = int(count or 0)
-        if n <= 0 or n > self.capacity:
+        if not self.can_fund(n):
             return None
         async with self.db.transaction() as cur:
             # Same-holder/task acquire is idempotent when the existing lease already satisfies the request: same count
@@ -159,35 +151,6 @@ class SpecialistGpuPool:
                 )
         return GpuLease(holder_id=holder_id, task_id=task_id, gpu_ids=tuple(selected))
 
-    async def try_acquire_ray_observation(
-        self,
-        *,
-        holder_id: str,
-        task_id: str,
-        pending_limit: int,
-    ) -> GpuLease | None:
-        """Admit a GPU specialist under single-node Ray by COUNT, not physical id."""
-        limit = max(1, int(pending_limit or 1))
-        async with self.db.transaction() as cur:
-            cur.execute(
-                "SELECT gpu_id FROM gpu_leases WHERE gpu_id >= ?",
-                (_RAY_OBS_ID_BASE,),
-            )
-            used = {int(r["gpu_id"]) for r in cur.fetchall()}
-            slot: int | None = None
-            for i in range(limit):
-                cand = _RAY_OBS_ID_BASE + i
-                if cand not in used:
-                    slot = cand
-                    break
-            if slot is None:
-                return None
-            cur.execute(
-                "INSERT INTO gpu_leases(gpu_id, holder_id, task_id) VALUES (?, ?, ?)",
-                (slot, holder_id, task_id),
-            )
-        return GpuLease(holder_id=holder_id, task_id=task_id, gpu_ids=(slot,))
-
     async def release(self, lease: GpuLease | None) -> None:
         """Release the GPUs held by a lease."""
         if lease is None or not lease.gpu_ids:
@@ -199,35 +162,6 @@ class SpecialistGpuPool:
                 f"DELETE FROM gpu_leases WHERE gpu_id IN ({placeholders}) AND holder_id=?",  # nosec B608 - generated placeholders only.
                 params,
             )
-
-    async def release_execution(self, lease: GpuLease | None, specialist_lease: Any, task_id: str) -> bool:
-        """Return an execution's slot, and report whether its worker confirmed cleanup.
-
-        The answer is evidence for the execution's terminal row, not an admission
-        decision: the task it belongs to is over either way, so the slot goes back
-        even when the specialist's close cannot confirm it -- or raises, which is
-        why the pool release sits in a ``finally``.
-
-        Args:
-            lease: The pool lease the execution was admitted on.
-            specialist_lease: The Ray specialist lease to close, if the execution had one.
-            task_id: The task the slot was held for, for the log line.
-
-        Returns:
-            Whether the worker confirmed that its physical cleanup finished.
-        """
-        confirmed = True
-        try:
-            if specialist_lease is not None:
-                closed = await asyncio.to_thread(specialist_lease.close)
-                if closed is not True:
-                    log.warning(
-                        "gpu pool: task=%s GPU cleanup unconfirmed; returning the slot and recording it", task_id
-                    )
-                    confirmed = False
-        finally:
-            await self.release(lease)
-        return confirmed
 
 
 __all__ = [

@@ -60,8 +60,8 @@ skip the user-approval step (#1314).
 Suggested Docker images:
 
 - `vllm`: `docker.io/vllm/vllm-openai-rocm:v0.34.0-rocm100`
-- `sglang` MI300X: `docker.io/lmsysorg/sglang-rocm:v0.5.23-rocm10-mi30x-20261118`
-- `sglang` MI355X: `docker.io/lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261118`
+- `sglang` MI300X: `docker.io/lmsysorg/sglang-rocm:v1.0.0-rocm10-mi30x-20261206`
+- `sglang` MI355X: `docker.io/lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261206`
 - `atom`: see [ATOM Docker container](#atom-docker-container)
 
 In Docker mode, start a long-running container on `HYPERLOOM_DOCKER_TARGET_HOST`
@@ -165,7 +165,7 @@ PY
 
 Before the first `optimize` launch, run the full runtime installer in the same
 environment that will launch the optimizer. Preflight loads `kernel-agent.env.sh`
-before it can reach the later Ray and benchmark-client auto-install checks, so this
+before it can reach the later benchmark-client auto-install checks, so this
 step must happen before launching.
 
 For Docker mode, run this inside the container. For bare-metal mode, run it on
@@ -178,7 +178,6 @@ load_dotenv_no_clobber
 : "${USER_DATA_PATH:?USER_DATA_PATH missing}"
 export USER_DATA_PATH
 export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
-ulimit -Sn 65536 || true
 bash "$INSTALL_SH"
 ```
 
@@ -228,7 +227,7 @@ and the stop reason. Never print API keys, tokens, or custom header values.
 1. Run the pre-launch runtime install above; startup preflight loads the generated
    runtime environment in process.
 2. Keep `PYTHONPATH="$REPO_ROOT:${PYTHONPATH:-}"` in the launch shell so
-   critic subprocesses can import `hyperloom.agents` after changing cwd.
+   the optimizer's subprocesses can import `hyperloom` after changing cwd.
 3. Run it detached the way the harness understands: if `$CLAW_SESSION_ID` is set and your bash tool takes a `run_in_background` parameter, hand the optimizer command to it with `run_in_background=true`, without shell-level detachment (`setsid`, `nohup`, or a trailing `&`); otherwise use `setsid nohup ... &`. See the Launch section of the packaged `hyperloom/inference_optimizer/SKILL.md` for why — a hand-detached run is invisible to Claw and its sandbox is reclaimed about fifteen minutes after the turn ends. In Docker mode that launch still runs inside one attached `docker exec … bash -lc`; never `docker exec -d`.
 4. Pass all required optimize CLI flags in the `python -m hyperloom optimize` command. Do not rely on `.env` alone for `TP`, `CONC`, `ISL`, `OSL`, or `PRECISION`: the flag is the top of the ladder, while a value reaching the environment from `.env` is indistinguishable from one a previous run left there, and on `--resume-from` the session's recorded workload outranks it.
 5. Include `--phase-budget-framework-pct 0.43` and `--phase-budget-kernel-pct 0.42`
@@ -244,8 +243,8 @@ and the stop reason. Never print API keys, tokens, or custom header values.
 ATOM is an AMD out-of-tree serving engine that Hyperloom launches as
 `python3 -m atom.entrypoints.openai_server`. The subsections below replace the
 generic execution shell, run mode, setup, runtime install and launch command for
-`FRAMEWORK=atom`; everything else above applies unchanged. ATOM is single-node
-(IR-8 in the optimizer skill). The KERNEL_AGENT phase runs GEAK, the same backend
+`FRAMEWORK=atom`; everything else above applies unchanged. See IR-8 in the
+optimizer skill. The KERNEL_AGENT phase runs GEAK, the same backend
 every other framework gets when the operator names none; preserve an explicit
 `KERNEL_OPT_BACKEND_ORDER` from the caller or `.env` rather than clearing it. For
 the per-kernel KernelForge backend use the
@@ -439,7 +438,6 @@ Use the ATOM execution-shell preamble and selected Python above, then run:
 ```bash
 : "${USER_DATA_PATH:?USER_DATA_PATH missing}" "${PYTHON:?Select the existing ATOM Python first}"
 export USER_DATA_PATH
-ulimit -Sn 65536 || true
 bash "$INSTALL_SH"
 ```
 

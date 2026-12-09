@@ -11,22 +11,28 @@ which implementation is underneath.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
 __all__ = [
+    "ASYNC_KEY",
     "AVOID_NODES_KEY",
     "IDEMPOTENCY_KEY",
     "NODE_NAME_KEY",
     "PENDING_TIMEOUT_KEY",
     "PLATFORM_METADATA_KEYS",
     "PRIORITY_KEY",
+    "RESERVED_METADATA_KEYS",
+    "RESERVED_METADATA_PREFIX",
     "SAME_NODE_KEY",
     "SIGNING_PUBLIC_KEY",
-    "WORKSPACE_KEY",
     "CommandResult",
+    "DirEntry",
+    "EntryKind",
     "Role",
     "Sandbox",
     "SandboxCreateFailed",
@@ -37,18 +43,17 @@ __all__ = [
     "SandboxProvider",
     "SandboxQuotaExceeded",
     "SandboxUnavailable",
+    "checked_extra_metadata",
+    "parse_extra_metadata",
 ]
 
-#: Which key a caller uses: a measurement runner, a sub-run, or a dev sandbox.
-Role = Literal["measurement", "subrun", "dev"]
+#: Which key a caller uses: a measurement runner or a dev sandbox.
+Role = Literal["measurement", "dev"]
 
 #: Metadata the caller writes.
 IDEMPOTENCY_KEY = "agent-sandbox.io/idempotency-key"
 AVOID_NODES_KEY = "agent-sandbox.io/avoid-nodes"  # comma-separated node names
 PRIORITY_KEY = "agent-sandbox.io/priority"
-#: The workspace a sandbox is created in, which a key whose user may create in several must name (a SaFE key used
-#: directly); a Claw grant's key names its own.
-WORKSPACE_KEY = "agent-sandbox.io/workspace"
 #: How long, in whole seconds (1 to 86400), the service may keep the sandbox queued before it runs; a sandbox still not
 #: running then is deleted and its create answered ``pending_timeout``. Unset, the template's own limit applies.
 PENDING_TIMEOUT_KEY = "agent-sandbox.io/pending-timeout"
@@ -58,6 +63,93 @@ NODE_NAME_KEY = "agent-sandbox.io/node-name"
 SIGNING_PUBLIC_KEY = "agent-sandbox.io/signing-public-key"
 SAME_NODE_KEY = "agent-sandbox.io/same-node"
 PLATFORM_METADATA_KEYS = frozenset({NODE_NAME_KEY, SIGNING_PUBLIC_KEY, SAME_NODE_KEY})
+
+#: ``"true"`` makes the service answer a create before its sandbox runs; a provider's create returns when it runs.
+ASYNC_KEY = "agent-sandbox.io/async"
+#: Written by the platform alone; the service drops them from a caller's metadata without a word.
+_PLATFORM_DROPPED_KEYS = frozenset(
+    "agent-sandbox.io/" + name
+    for name in ("preferred-node", "nodes", "owner-user-id", "cluster-kind", "ssh-key-sealed")
+)
+#: Metadata keys Hyperloom writes, or that change what a create does: a host may not add one to every create.
+RESERVED_METADATA_KEYS = frozenset(
+    {IDEMPOTENCY_KEY, PENDING_TIMEOUT_KEY, PRIORITY_KEY, AVOID_NODES_KEY, ASYNC_KEY}
+    | PLATFORM_METADATA_KEYS
+    | _PLATFORM_DROPPED_KEYS
+)
+#: Hyperloom's own run-scoping keys (``hyperloom.run-id`` and the like) start with it; a host may not add one either.
+RESERVED_METADATA_PREFIX = "hyperloom."
+
+# Hyperloom's own limits on the metadata a host adds to every create (the service sets none).
+_MAX_EXTRA_ENTRIES = 16
+_MAX_EXTRA_KEY_CHARS = 256
+_MAX_EXTRA_VALUE_CHARS = 1024
+_MAX_EXTRA_TEXT_BYTES = 4096
+_KEY_FORBIDDEN_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_VALUE_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _checked_key(key: object) -> str:
+    if not isinstance(key, str) or not key:
+        raise ValueError("every key must be a non-empty string")
+    if len(key) > _MAX_EXTRA_KEY_CHARS:
+        raise ValueError(f"a key is longer than {_MAX_EXTRA_KEY_CHARS} characters")
+    if _KEY_FORBIDDEN_RE.search(key):
+        raise ValueError("a key contains whitespace or a control character")
+    if key in RESERVED_METADATA_KEYS:
+        raise ValueError(f"key {key!r} is reserved by Hyperloom and cannot be supplied")
+    if key.startswith(RESERVED_METADATA_PREFIX):
+        raise ValueError(f"keys starting with {RESERVED_METADATA_PREFIX!r} are set by Hyperloom: {key!r}")
+    return key
+
+
+def _checked_value(key: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"the value of key {key!r} must be a string")
+    if not value or len(value) > _MAX_EXTRA_VALUE_CHARS:
+        raise ValueError(f"the value of key {key!r} must be 1 to {_MAX_EXTRA_VALUE_CHARS} characters")
+    if _VALUE_FORBIDDEN_RE.search(value):
+        raise ValueError(f"the value of key {key!r} contains a control character")
+    return value
+
+
+def checked_extra_metadata(raw: Mapping[object, object]) -> dict[str, str]:
+    """The metadata a host adds to every sandbox create, as a new dict, or ``ValueError`` naming the rule and the key
+    that breaks it (never a value).
+
+    At most 16 entries; a key of 1 to 256 characters without whitespace or control characters, and neither one of
+    :data:`RESERVED_METADATA_KEYS` nor starting with :data:`RESERVED_METADATA_PREFIX`; a string value of 1 to 1024
+    characters without control characters. Everything else is the service's to judge.
+    """
+    if len(raw) > _MAX_EXTRA_ENTRIES:
+        raise ValueError(f"must have at most {_MAX_EXTRA_ENTRIES} entries")
+    checked: dict[str, str] = {}
+    for key, value in raw.items():
+        name = _checked_key(key)
+        checked[name] = _checked_value(name, value)
+    return checked
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    parsed: dict[str, object] = {}
+    for key, value in pairs:
+        if key in parsed:
+            raise ValueError(f"key {key!r} appears more than once")
+        parsed[key] = value
+    return parsed
+
+
+def parse_extra_metadata(text: str) -> dict[str, str]:
+    """:func:`checked_extra_metadata` of ``text``, a JSON object of at most 4096 bytes of UTF-8 with no repeated key."""
+    if len(text.encode("utf-8", "surrogatepass")) > _MAX_EXTRA_TEXT_BYTES:
+        raise ValueError(f"is longer than {_MAX_EXTRA_TEXT_BYTES} bytes")
+    try:
+        parsed = json.loads(text, object_pairs_hook=_unique_pairs)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"is not valid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("must be a JSON object")
+    return checked_extra_metadata(parsed)
 
 
 class SandboxError(Exception):
@@ -147,6 +239,25 @@ class CreateOptions:
     wait_sec: float = 60
 
 
+#: What a directory entry is, read without following it: a link is a link, whatever it points at.
+EntryKind = Literal["file", "dir", "link", "other"]
+
+
+@dataclass(frozen=True)
+class DirEntry:
+    """One entry of a directory as :meth:`Sandbox.list_entries` reads it: never through a link.
+
+    Attributes:
+        name: The entry's name in its directory.
+        kind: ``file`` (a regular file), ``dir``, ``link`` (a symbolic link, never followed) or ``other``.
+        size: The size in bytes the listing reports; 0 where it reports none.
+    """
+
+    name: str
+    kind: EntryKind
+    size: int = 0
+
+
 class Sandbox(Protocol):
     """One isolated execution environment, bound to the role that created it."""
 
@@ -164,8 +275,8 @@ class Sandbox(Protocol):
     def copy_out(self, path: str, dest: Path) -> int:
         """Stream a (possibly large) file to ``dest``; return the byte count."""
 
-    def list_dir(self, path: str) -> list[str]:
-        """Return the entry names of the directory ``path``, sorted."""
+    def list_entries(self, path: str) -> list[DirEntry]:
+        """The entries of the directory ``path``, sorted by name, each read without following a link."""
 
     def run(
         self,

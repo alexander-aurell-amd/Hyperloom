@@ -11,7 +11,6 @@ the executor, the result in the blackboard, and the verification again.
 
 from __future__ import annotations
 
-import asyncio
 import stat
 import sys
 from dataclasses import replace
@@ -19,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from hyperloom.contracts.measurement import TestResult, Validity
+from hyperloom.contracts.measurement import Validity
 from hyperloom.measure.tests.hosted_fixtures import spec_context
 from hyperloom.measure.tests.test_hosted_real_runner import _git_repo, _point
 from hyperloom.measure.tests.warnings_runner_entry import WARNINGS
@@ -29,13 +28,15 @@ from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.blackboard import LocalBlackboard
 from hyperloom_multibranch.toolbox.local_hosted import LocalOptions, LocalSession, build_local_toolbox
 from hyperloom_multibranch.toolbox.queue import QueuePolicy
-from hyperloom_multibranch.toolbox.tests.helpers import IMAGE, FakeRepo, freeze_base_at, req
+from hyperloom_multibranch.toolbox.tests.helpers import IMAGE, FakeRepo, freeze_base_at, req, settled_result
 from hyperloom_multibranch.toolbox.tests.test_hosted_executor import PointPlanner
 from hyperloom_multibranch.toolbox.tests.test_local_hosted import _require_tool_checkout
 from hyperloom_multibranch.toolbox.toolbox import AcceptanceSetup
 
 
-#: A note the shipped runner makes here: the local sandbox gives it no image digest to compare with the sheet's.
+#: A note the shipped runner makes here: the local sandbox gives it no card to read.
+NO_CARD = "the GPUs' card could not be read; it was not compared"
+#: The note it would make if it were not told the image the session runs on.
 NO_DIGEST = "HYPERLOOM_ACTIVE_IMAGE_DIGEST is not set; the image digest was not compared with the sheet's"
 
 
@@ -71,17 +72,15 @@ async def test_the_warnings_run_grid_wrote_are_on_the_stored_result_and_an_edite
     try:
         await toolbox.start()
         request_id = await toolbox.submit_test(req(accuracy=False))
-        await asyncio.wait_for(toolbox.drain(), 120)
-        entry = toolbox._log.get(request_id)
-        assert entry is not None and entry.outcome is not None and "result" in entry.outcome, entry
-        result = TestResult.from_document(entry.outcome["result"])
+        result = await settled_result(toolbox, request_id, 120)
         assert result.validity is Validity.SUCCEEDED, result.failure_reason
         # The test holds its server: its warmup round says what run_grid says of a warmup it discarded, then each round
         # carries the warnings run_grid wrote for it.
         written = ("run_grid_warmup_discarded_first", *WARNINGS, *WARNINGS)
         rounds, notes = result.nonfatal_warnings[: len(written)], result.nonfatal_warnings[len(written) :]
         assert rounds == written, "run_grid's warnings first, round by round, in order"
-        assert NO_DIGEST in notes, "then the shipped runner's own notes, from its signed manifest"
+        assert NO_CARD in notes, "then the shipped runner's own notes, from its signed manifest"
+        assert NO_DIGEST not in notes, "the runner is told the image the session runs on"
         stored = (await blackboard.record(request_id)).result
         assert stored is not None and stored.nonfatal_warnings == result.nonfatal_warnings
         executor = toolbox._executor

@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Consolidated tests for ``orchestrator.actions.executors._grid_runner``."""
+"""Consolidated tests for ``orchestrator.actions.executors.grid._grid_runner``."""
 
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,19 +13,18 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from hyperloom.orchestrator.actions.executors import _grid_runner
-from hyperloom.orchestrator.actions.executors import _grid_runner as gr
+from hyperloom.orchestrator.actions.executors.grid import _grid_runner
+from hyperloom.orchestrator.actions.executors.grid import _grid_inputs, _variant_rows
 from hyperloom.inference_optimizer.grid_server_args import (
     compose_server_args,
     dedup_vllm_server_args,
 )
-from hyperloom.orchestrator.actions.executors._benchmark_runtime import apply_runtime_benchmark_overrides
-from hyperloom.orchestrator.actions.executors._grid_variant_filter import (
+from hyperloom.orchestrator.actions.executors.workload._benchmark_runtime import apply_runtime_benchmark_overrides
+from hyperloom.orchestrator.actions.executors.grid._grid_variant_filter import (
     apply_user_skip_list,
-    reorder_grid_for_multi_node,
     resolve_skip_spec,
 )
-from hyperloom.orchestrator.actions.executors._grid_runner import (
+from hyperloom.orchestrator.actions.executors.grid._grid_runner import (
     GridVariant,
     VariantResult,
     _build_variant_yaml,
@@ -34,7 +32,7 @@ from hyperloom.orchestrator.actions.executors._grid_runner import (
     run_grid,
 )
 
-from hyperloom.orchestrator.actions.executors._workload_envs import BenchmarkTarget, LaunchLayer
+from hyperloom.orchestrator.actions.executors.workload._workload_envs import BenchmarkTarget, LaunchLayer
 
 from .conftest import write_benchmark_yaml
 
@@ -51,10 +49,10 @@ def _read_marker(slot):
 
 def test_write_variant_abort_marker_creates_file_with_expected_fields(tmp_path):
     slot = tmp_path / "variant_00_max_num_seqs_128"
-    _grid_runner._write_variant_abort_marker(
+    _variant_rows._write_variant_abort_marker(
         slot,
         variant_name="max_num_seqs_128",
-        error_class="mn_server_restart_failed",
+        error_class="disk_full",
         error_summary=(
             "server /health did not return 200 within 1800s (url=http://192.0.2.67:8888/health, last_err=...)"
         ),
@@ -62,7 +60,7 @@ def test_write_variant_abort_marker_creates_file_with_expected_fields(tmp_path):
     )
     marker = _read_marker(slot)
     assert marker["variant"] == "max_num_seqs_128"
-    assert marker["error_class"] == "mn_server_restart_failed"
+    assert marker["error_class"] == "disk_full"
     assert "server /health did not return 200" in marker["error"]
     assert marker["extra_args"] == "--max-num-seqs 128"
     assert marker["aborted_at_utc"].endswith("Z")
@@ -72,7 +70,7 @@ def test_write_variant_abort_marker_creates_file_with_expected_fields(tmp_path):
 def test_write_variant_abort_marker_truncates_huge_error_summary(tmp_path):
     slot = tmp_path / "variant"
     huge = "x" * 5000
-    _grid_runner._write_variant_abort_marker(
+    _variant_rows._write_variant_abort_marker(
         slot,
         variant_name="big",
         error_class="round_timeout",
@@ -84,7 +82,7 @@ def test_write_variant_abort_marker_truncates_huge_error_summary(tmp_path):
 
 def test_write_variant_abort_marker_creates_parent_dirs(tmp_path):
     slot = tmp_path / "deeper" / "than" / "expected" / "variant"
-    _grid_runner._write_variant_abort_marker(
+    _variant_rows._write_variant_abort_marker(
         slot,
         variant_name="x",
         error_class="yaml_build_error",
@@ -100,12 +98,12 @@ def test_write_variant_abort_marker_swallows_oserror(monkeypatch, tmp_path, capl
     def boom(*_args, **_kwargs):
         raise OSError("read-only fs")
 
-    monkeypatch.setattr(_grid_runner.Path, "write_text", boom)
+    monkeypatch.setattr(_variant_rows.Path, "write_text", boom)
     with caplog.at_level("WARNING"):
-        _grid_runner._write_variant_abort_marker(
+        _variant_rows._write_variant_abort_marker(
             slot,
             variant_name="x",
-            error_class="mn_server_restart_failed",
+            error_class="disk_full",
             error_summary="oops",
         )
     assert any("failed to write abort_reason.json" in r.message for r in caplog.records)
@@ -171,10 +169,10 @@ def test_variant_result_carries_error_class_field():
         extra_envs={},
         status="failed",
         error="boom",
-        error_class="mn_server_restart_failed",
+        error_class="disk_full",
     )
     d = vr.to_dict()
-    assert d["error_class"] == "mn_server_restart_failed"
+    assert d["error_class"] == "disk_full"
     assert d["status"] == "failed"
 
     vr_ok = _grid_runner.VariantResult(
@@ -188,16 +186,13 @@ def test_variant_result_carries_error_class_field():
 
 @pytest.mark.asyncio
 async def test_a_variant_whose_config_cannot_be_built_fails_as_yaml_build_error(tmp_path, monkeypatch):
-    from hyperloom.orchestrator.actions.executors import _multi_node_env as mne
-
-    monkeypatch.setattr(mne, "is_multi_node", lambda: False)
     base = tmp_path / "base.yaml"
     write_benchmark_yaml(base)
 
     def _boom(*_a, **_k):
         raise ValueError("bad yaml render")
 
-    monkeypatch.setattr(gr, "_build_variant_yaml", _boom)
+    monkeypatch.setattr(_grid_runner, "_build_variant_yaml", _boom)
     results = await run_grid(
         grid=[GridVariant("vA")],
         output_root=tmp_path / "out",
@@ -226,46 +221,6 @@ class TestResolveSkipSpec:
     def test_params_win_over_the_env(self, monkeypatch, env, params, expected):
         monkeypatch.setenv("SKIP_VARIANTS", env)
         assert resolve_skip_spec(params) == expected
-
-
-class TestReorderGridForMultiNode:
-    """reorder is wired into explore/sweep; single-node MUST be a no-op."""
-
-    def _grid(self):
-        # Ordered so a real reorder would change it: low-priority backend first, high-priority param last, untagged in
-        # the middle.
-        return [
-            GridVariant(name="tier5_comm_custom_ar", note="tier5_comm"),
-            GridVariant(name="untagged_misc"),
-            GridVariant(name="cuda_graph_max_bs_64", note="cuda_graph_max_bs"),
-        ]
-
-    def test_single_node_preserves_order_bit_for_bit(self, monkeypatch):
-        # Single-node grid order is never altered.
-        from hyperloom.orchestrator.actions.executors import (
-            _multi_node_env as mne,
-        )
-
-        monkeypatch.setattr(mne, "is_multi_node", lambda: False)
-        grid = self._grid()
-        out = reorder_grid_for_multi_node(grid)
-        assert [v.name for v in out] == [v.name for v in grid]
-
-    def test_multi_node_surfaces_likely_winners_first(self, monkeypatch):
-        from hyperloom.orchestrator.actions.executors import (
-            _multi_node_env as mne,
-        )
-
-        monkeypatch.setattr(mne, "is_multi_node", lambda: True)
-        grid = self._grid()
-        out = reorder_grid_for_multi_node(grid)
-        # cuda_graph_max_bs (params tier-1) sorts ahead of tier5_comm; the untagged variant sinks to the end (stable
-        # sort).
-        assert [v.name for v in out] == [
-            "cuda_graph_max_bs_64",
-            "tier5_comm_custom_ar",
-            "untagged_misc",
-        ]
 
 
 class TestApplyUserSkipList:
@@ -368,7 +323,7 @@ class TestSanitizeScriptName:
         ],
     )
     def test_accepts_safe_names(self, raw, expected):
-        assert gr.sanitize_script_name(raw) == expected
+        assert _grid_inputs.sanitize_script_name(raw) == expected
 
     @pytest.mark.parametrize(
         "raw",
@@ -376,26 +331,7 @@ class TestSanitizeScriptName:
     )
     def test_rejects_unsafe(self, raw):
         with pytest.raises(ValueError):
-            gr.sanitize_script_name(raw)
-
-
-class TestSanitizeResultDir:
-    def test_accepts_relative_and_absolute(self):
-        assert gr.sanitize_result_dir("runs/x") == "runs/x"
-        assert gr.sanitize_result_dir("/workspace/out") == "/workspace/out"
-
-    def test_blank_returns_none(self):
-        assert gr.sanitize_result_dir(None) is None
-        assert gr.sanitize_result_dir("") is None
-        assert gr.sanitize_result_dir("   ") is None
-
-    @pytest.mark.parametrize(
-        "raw",
-        ["/tmp/with space", "/tmp/leak`whoami`", "/tmp/leak;rm"],
-    )
-    def test_rejects_unsafe(self, raw):
-        with pytest.raises(ValueError):
-            gr.sanitize_result_dir(raw)
+            _grid_inputs.sanitize_script_name(raw)
 
 
 class TestGridVariantEnvSafety:
@@ -424,14 +360,7 @@ class TestGridVariantEnvSafety:
         }
 
 
-# Section 3: per-variant mtime gating + param overrides
-
-
-@pytest.fixture(autouse=True)
-def _isolate_leak_root(request, tmp_path_factory, monkeypatch):
-    """Pin ``INFERENCE_OPTIMIZER_LEAK_ROOTS`` to an empty sandbox for the grid-runner subprocess tests."""
-    sandbox = tmp_path_factory.mktemp("isolated_leak_root")
-    monkeypatch.setenv("INFERENCE_OPTIMIZER_LEAK_ROOTS", str(sandbox))
+# Section 3: param overrides
 
 
 def _write_baseline_yaml_overrides(path: Path) -> None:
@@ -447,39 +376,12 @@ def _write_baseline_yaml_overrides(path: Path) -> None:
             "profiler": {
                 "torch_profiler": {"enabled": False},
                 "system_profiler": {"enabled": False},
-                "tracelens": {"enabled": False},
             },
             "gpu_selection": {"auto": False},
         },
     }
     with path.open("w") as f:
         yaml.safe_dump(cfg, f)
-
-
-def _fake_workspace(slot: Path, *, tput: float = 800.0) -> Path:
-    workspace = slot / "benchmark_sglang_20260513_001122"
-    workspace.mkdir(parents=True)
-    (workspace / "benchmark_report.json").write_text(
-        json.dumps(
-            {
-                "success": True,
-                "framework": "sglang",
-                "model": "/path/models/Qwen-Qwen3-8B",
-                "throughput": {
-                    "request_throughput": tput / 256,
-                    "output_throughput": tput,
-                    "total_token_throughput": tput * 2,
-                    "completed_requests": 80,
-                    "duration_seconds": 25.0,
-                },
-                "latency": {
-                    "ttft": {"mean_ms": 140.0, "p99_ms": 160.0},
-                    "e2el": {"mean_ms": 2500.0, "p99_ms": 2800.0},
-                },
-            }
-        )
-    )
-    return workspace
 
 
 def test_apply_runtime_overrides_pins_the_explicit_benchmark_script():
@@ -505,28 +407,24 @@ def test_apply_runtime_overrides_derives_nothing_from_the_board(script):
     assert bench.get("benchmark_script") == script
 
 
-def test_apply_runtime_overrides_yaml_tp_wins_over_env_on_resume(monkeypatch):
-    """A stale ``state.tp`` re-exported as ``os.environ['TP']`` on resume must not downgrade a YAML-pinned TP."""
-    monkeypatch.setenv("TP", "1")
+def test_apply_runtime_overrides_keep_the_rendered_shape_over_any_export(monkeypatch):
+    """A variant runs at the shape its rendered point carries; a shell export of the same names does not reach it."""
+    for name, value in (("TP", "1"), ("CONC", "128"), ("ISL", "7"), ("MAX_MODEL_LEN", "9"), ("PRECISION", "fp4")):
+        monkeypatch.setenv(name, value)
     bench = {
         "framework": "sglang",
+        "precision": "bf16",
         "envs": {"TP": 2, "CONC": 64, "ISL": 1024, "OSL": 1024},
     }
     apply_runtime_benchmark_overrides(bench, gpu_type="mi355x")
-    assert bench["envs"]["TP"] == 2, f"yaml-pinned TP=2 must win over os.environ['TP']=1; got TP={bench['envs']['TP']}"
-    # Other env keys still flow through normally (no yaml-wins for them).
-    monkeypatch.setenv("CONC", "128")
-    apply_runtime_benchmark_overrides(bench, gpu_type="mi355x")
-    assert bench["envs"]["CONC"] == 128
-    assert bench["envs"]["TP"] == 2
-
-
-def test_apply_runtime_overrides_env_tp_used_when_yaml_silent(monkeypatch):
-    """Companion: when yaml has no TP, env TP is still applied (guards against an over-broad fix)."""
-    monkeypatch.setenv("TP", "4")
-    bench = {"framework": "sglang", "envs": {}}
-    apply_runtime_benchmark_overrides(bench, gpu_type="mi355x")
-    assert bench["envs"]["TP"] == 4
+    assert {key: bench["envs"][key] for key in ("TP", "CONC", "ISL", "OSL")} == {
+        "TP": 2,
+        "CONC": 64,
+        "ISL": 1024,
+        "OSL": 1024,
+    }
+    assert "MAX_MODEL_LEN" not in bench["envs"]
+    assert bench["precision"] == "bf16"
 
 
 def test_build_variant_yaml_propagates_benchmark_script(tmp_path):
@@ -619,18 +517,20 @@ def test_agentx_removals_reach_the_launch_as_bare_names_without_losing_the_re_ad
 
 
 def test_build_variant_yaml_refuses_to_unset_pinned_envs(tmp_path):
-    """A variant that unsets TP would silently shrink the Ray lease to one GPU."""
+    """A variant that unsets TP would silently shrink the server to one GPU."""
     base = tmp_path / "base.yaml"
     _write_baseline_yaml_overrides(base)
     cfg = yaml.safe_load(base.read_text())
-    cfg["benchmark"]["envs"].update({"TP": 8, "CONC": 64, "SGLANG_ENABLE_FOO": "1"})
+    cfg["benchmark"]["envs"].update(
+        {"TP": 8, "CONC": 64, "DATASET_PATH": "/data/prompts.jsonl", "SGLANG_ENABLE_FOO": "1"}
+    )
     base.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
     out = _build_variant_yaml(
         GridRecipe(base_yaml_path=base),
         GridVariant(
             "unset_the_world",
-            unset_envs=["TP", "CONC", "ROCR_VISIBLE_DEVICES", "SGLANG_ENABLE_FOO"],
+            unset_envs=["TP", "CONC", "DATASET_PATH", "ROCR_VISIBLE_DEVICES", "SGLANG_ENABLE_FOO"],
         ),
         output_subdir=tmp_path / "unset_the_world",
     )
@@ -638,6 +538,7 @@ def test_build_variant_yaml_refuses_to_unset_pinned_envs(tmp_path):
     envs = yaml.safe_load(out.read_text())["benchmark"]["envs"]
     assert envs["TP"] == 8
     assert envs["CONC"] == 64
+    assert envs["DATASET_PATH"] == "/data/prompts.jsonl", "a variant on random prompts is not the baseline's workload"
     # A plain tuning knob is still removable; only the pins are protected.
     assert "SGLANG_ENABLE_FOO" not in envs
 
@@ -788,38 +689,34 @@ class TestDedupVllmServerArgs:
         assert out == '--attention-backend B --override-generation-config {"temperature":0.7}'
 
 
-# Every output slot one variant launches a benchmark process into, in launch order: the discarded warmup, the
-# multi-node client warmup, and the measured round.
-
-
 class TestSessionGridBounds:
     """One definition of the two numbers every benching arm needs."""
 
     def test_no_session_means_no_bounds(self):
-        assert _grid_runner.session_grid_bounds(None) == (None, None)
+        assert _grid_inputs.session_grid_bounds(None) == (None, None)
 
     def test_reads_the_deadline_and_the_measured_baseline(self):
         state = MagicMock()
         state.grid_session_deadline_sec.return_value = 4242.0
         state.baseline_runtime_sec = 600.0
-        assert _grid_runner.session_grid_bounds(state) == (4242.0, 600.0)
+        assert _grid_inputs.session_grid_bounds(state) == (4242.0, 600.0)
 
     def test_unmeasured_baseline_yields_no_estimate(self):
         """Zero is "not measured yet", which must not read as "needs 0 seconds"."""
         state = MagicMock()
         state.grid_session_deadline_sec.return_value = 4242.0
         state.baseline_runtime_sec = 0.0
-        assert _grid_runner.session_grid_bounds(state) == (4242.0, None)
+        assert _grid_inputs.session_grid_bounds(state) == (4242.0, None)
 
     def test_unparseable_baseline_yields_no_estimate(self):
         state = MagicMock()
         state.grid_session_deadline_sec.return_value = None
         state.baseline_runtime_sec = "not-a-number"
-        assert _grid_runner.session_grid_bounds(state) == (None, None)
+        assert _grid_inputs.session_grid_bounds(state) == (None, None)
 
     def test_state_without_the_deadline_accessor_is_tolerated(self):
         state = SimpleNamespace(baseline_runtime_sec=600.0)
-        assert _grid_runner.session_grid_bounds(state) == (None, 600.0)
+        assert _grid_inputs.session_grid_bounds(state) == (None, 600.0)
 
     def test_a_variant_is_priced_as_a_boot_and_a_benchmark(self):
         """What a variant actually spends, rather than what the baseline spent."""
@@ -830,7 +727,7 @@ class TestSessionGridBounds:
             baseline_warm_runtime_sec=400.0,
         )
 
-        deadline, variant_sec = _grid_runner.session_grid_bounds(state)
+        deadline, variant_sec = _grid_inputs.session_grid_bounds(state)
 
         assert deadline == 4242.0
         assert variant_sec == pytest.approx(750.0)
@@ -843,7 +740,7 @@ class TestSessionGridBounds:
             baseline_post_ready_runtime_sec=550.0,
         )
 
-        assert _grid_runner.session_grid_bounds(state)[1] == pytest.approx(900.0)
+        assert _grid_inputs.session_grid_bounds(state)[1] == pytest.approx(900.0)
 
     def test_a_baseline_that_never_reported_its_boot_falls_back_to_the_whole_round(self):
         """A scriptable workload runs no server, so there is no split to read."""
@@ -853,7 +750,7 @@ class TestSessionGridBounds:
             baseline_warm_runtime_sec=400.0,
         )
 
-        assert _grid_runner.session_grid_bounds(state)[1] == pytest.approx(900.0)
+        assert _grid_inputs.session_grid_bounds(state)[1] == pytest.approx(900.0)
 
 
 def test_compose_preserves_json_for_every_args_mode():
@@ -884,87 +781,6 @@ def test_compose_preserves_json_for_every_args_mode():
     assert out.count("--compilation-config") == 1
     assert _blob(out, "--compilation-config") == json.loads(repl)
     assert _blob(out, "--speculative-config") == json.loads(sc)
-
-
-# benchmark_report settling (real-run race)
-
-
-@pytest.mark.asyncio
-async def test_report_read_waits_for_a_report_still_being_written(tmp_path):
-    """A report that lands a moment after the process exits must not abort the variant."""
-    workspace = tmp_path / "benchmark_ws"
-    workspace.mkdir()
-    report_path = workspace / "benchmark_report.json"
-    # First read sees a truncated file, exactly as a partial flush leaves it.
-    report_path.write_text('{"throughput": {"output_th', encoding="utf-8")
-
-    reads = {"n": 0}
-    real_parse = _grid_runner._parse_report
-
-    def _parse_then_complete(ws):
-        reads["n"] += 1
-        result = real_parse(ws)
-        if reads["n"] == 1:
-            report_path.write_text(
-                json.dumps({"throughput": {"output_throughput": 0.351, "completed_requests": 3}}),
-                encoding="utf-8",
-            )
-        return result
-
-    with patch.object(_grid_runner, "_parse_report", _parse_then_complete):
-        report, measurement = await _grid_runner._settled_measurement(
-            workspace,
-            subprocess_started_unix=None,
-            settle_seconds=5.0,
-            poll_seconds=0.01,
-        )
-
-    assert reads["n"] >= 2, "a truncated report must be re-read, not accepted as final"
-    assert measurement.get("valid_measurement") is True
-    assert report is not None
-
-
-@pytest.mark.asyncio
-async def test_report_read_gives_up_on_a_genuinely_invalid_report(tmp_path):
-    """Settling must be bounded: a report that never becomes valid still aborts."""
-    workspace = tmp_path / "benchmark_ws"
-    workspace.mkdir()
-    (workspace / "benchmark_report.json").write_text(
-        json.dumps({"throughput": {"output_throughput": 0.0, "completed_requests": 0}}),
-        encoding="utf-8",
-    )
-    started = time.monotonic()
-    _report, measurement = await _grid_runner._settled_measurement(
-        workspace,
-        subprocess_started_unix=None,
-        settle_seconds=0.05,
-        poll_seconds=0.01,
-    )
-    assert not measurement.get("valid_measurement")
-    assert time.monotonic() - started < 3.0, "a dead report must not stall the grid"
-
-
-@pytest.mark.asyncio
-async def test_report_read_does_not_wait_when_the_process_already_failed(tmp_path):
-    """With settling disabled the reader takes one look, so a crashed run fails fast."""
-    workspace = tmp_path / "benchmark_ws"
-    workspace.mkdir()
-    reads = {"n": 0}
-    real_parse = _grid_runner._parse_report
-
-    def _counting_parse(ws):
-        reads["n"] += 1
-        return real_parse(ws)
-
-    with patch.object(_grid_runner, "_parse_report", _counting_parse):
-        _report, measurement = await _grid_runner._settled_measurement(
-            workspace,
-            subprocess_started_unix=None,
-            settle_seconds=0.0,
-            poll_seconds=0.01,
-        )
-    assert reads["n"] == 1
-    assert not measurement.get("valid_measurement")
 
 
 # --- the JSON-preserving tokenizer is on the DEFAULT path, not just AgentX -----

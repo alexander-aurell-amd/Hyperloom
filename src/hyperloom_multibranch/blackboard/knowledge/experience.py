@@ -51,6 +51,8 @@ from hyperloom_multibranch.contracts.blackboard.records import (
 )
 from hyperloom_multibranch.contracts.blackboard.vocab import COMMITTING, Conclusion
 from hyperloom_multibranch.blackboard.knowledge.lessons import direction, later_retractions
+from hyperloom_multibranch.blackboard.knowledge.workload import session_workload
+from hyperloom_multibranch.contracts.toolbox import WorkloadKind
 from hyperloom_multibranch.rulegate.agentx import partial_window
 
 MAPPING_PATH = Path(__file__).with_name("mappings") / "multibranch-notebook-v1.yaml"
@@ -60,13 +62,15 @@ THROUGHPUT_OBJECTIVE = "output_throughput"
 AGENTX_INTERACTIVITY_OBJECTIVE = "agentx_interactivity"
 AGENTX_TOTAL_OBJECTIVE = "agentx_total_throughput"
 SUMMARY_CHARS = 160
+DATASET_KEY = "dataset"
 _PENDING = frozenset({Conclusion.SPLIT_REQUESTED, Conclusion.SPLIT_PENDING, Conclusion.DIAGNOSIS_PENDING})
 _REASONS = frozenset({BranchLogType.HYPOTHESIS, BranchLogType.ATTEMPT})
 _SETTLED = frozenset({HypothesisStatus.CONFIRMED, HypothesisStatus.FALSIFIED})
 
 
 def experience_identity(profile: SessionProfile) -> dict[str, object]:
-    """The session's conditions, keyed as the ``inference-recipe-v1`` declaration names them."""
+    """The session's conditions, keyed as the ``inference-recipe-v1`` declaration names them, and the prompt dataset
+    its fixed rounds send under :data:`DATASET_KEY`, which no declaration names and an identity keeps."""
 
     identity: dict[str, object | None] = {
         "model": profile.model,
@@ -80,6 +84,7 @@ def experience_identity(profile: SessionProfile) -> dict[str, object]:
         "conc": profile.conc,
         "isl": profile.isl,
         "osl": profile.osl,
+        DATASET_KEY: profile.dataset,
     }
     return {key: value for key, value in identity.items() if value not in (None, "")}
 
@@ -273,7 +278,7 @@ def export_document(snapshot: BlackboardSnapshot, metric: str) -> dict[str, obje
         "format": EXPORT_FORMAT,
         "metadata": {
             "session_id": profile.session_id,
-            "objective": THROUGHPUT_OBJECTIVE if profile.isl is not None else agentx,
+            "objective": agentx if session_workload(profile) is WorkloadKind.AGENTX else THROUGHPUT_OBJECTIVE,
             "metric": metric,
         },
         "candidates": [row for row in rows if row is not None],
@@ -317,6 +322,7 @@ __all__ = [
     "candidate_row",
     "change_document",
     "cited_learning",
+    "DATASET_KEY",
     "experience_identity",
     "export_document",
     "intent_conditions",

@@ -17,7 +17,6 @@ from hyperloom.measure.tests.bundle_factory import (
     DEFAULT_FILES,
     REQUEST_ID,
     SANDBOX_ID,
-    SPEC_FINGERPRINT,
     flip_one_byte,
     make_bundle,
     verify_args,
@@ -139,7 +138,7 @@ def _sign_raw(bundle, raw: bytes) -> None:
 )
 def test_a_signed_manifest_with_a_number_or_nesting_no_reader_holds_is_invalid_not_a_crash(bundle, value) -> None:
     raw = encode_manifest(bundle.document)
-    tampered = raw.replace(b'"finished_unix":4.0', b'"finished_unix":' + value.encode())
+    tampered = raw.replace(b'"power_cap_w":1400', b'"power_cap_w":' + value.encode())
     assert tampered != raw
     _sign_raw(bundle, tampered)
     assert _reason(bundle.staging, bundle) is RejectReason.MANIFEST_INVALID
@@ -227,12 +226,19 @@ def test_one_flipped_byte_in_a_listed_file_is_a_hash_mismatch(bundle) -> None:
     assert _reason(bundle.staging, bundle) is RejectReason.FILE_HASH_MISMATCH
 
 
-def test_a_truncated_or_extended_file_is_a_size_mismatch(bundle) -> None:
+def test_a_truncated_or_extended_file_is_a_size_mismatch_that_names_both_sizes(bundle) -> None:
     path = bundle.staging / "server.log"
+    listed = len(path.read_bytes())
     path.write_bytes(path.read_bytes()[:-1])
-    assert _reason(bundle.staging, bundle) is RejectReason.FILE_SIZE_MISMATCH
+    with pytest.raises(ResultRejected) as raised:
+        verify_bundle(bundle.staging, verify_args(bundle))
+    assert raised.value.reason is RejectReason.FILE_SIZE_MISMATCH
+    assert raised.value.detail == f"server.log: {listed - 1} bytes read, the manifest lists {listed}"
     path.write_bytes(path.read_bytes() + b"xx")
-    assert _reason(bundle.staging, bundle) is RejectReason.FILE_SIZE_MISMATCH
+    with pytest.raises(ResultRejected) as raised:
+        verify_bundle(bundle.staging, verify_args(bundle))
+    assert raised.value.reason is RejectReason.FILE_SIZE_MISMATCH
+    assert raised.value.detail == f"server.log: more than {listed} bytes read, the manifest lists {listed}"
 
 
 def test_a_listed_file_that_was_not_read_is_missing(bundle) -> None:
@@ -739,10 +745,6 @@ def test_a_record_for_a_bundle_whose_file_changed_fails_the_recheck(bundle) -> N
     assert raised.value.reason is RejectReason.FILE_HASH_MISMATCH
 
 
-def test_the_spec_fingerprint_constant_is_the_one_the_fixture_uses() -> None:
-    assert len(SPEC_FINGERPRINT) == 16
-
-
 def test_placed_files_and_directories_have_fixed_modes_whatever_the_umask(bundle, tmp_path: Path) -> None:
     out = tmp_path / "out"
     old = os.umask(0)
@@ -775,13 +777,6 @@ def test_a_result_whose_runner_read_another_rule_pack_is_rejected_naming_both(bu
     assert raised.value.reason is RejectReason.RULE_PACK_MISMATCH
     assert PACK["version"] in raised.value.detail and PACK["digest"] in raised.value.detail
     assert session in raised.value.detail
-
-
-def test_a_result_whose_runner_states_no_rule_pack_is_rejected_when_the_session_names_one(bundle) -> None:
-    with pytest.raises(ResultRejected) as raised:
-        verify_bundle(bundle.staging, replace(verify_args(bundle), rule_pack_digest=PACK["digest"]))
-    assert raised.value.reason is RejectReason.RULE_PACK_MISMATCH
-    assert "states no rule pack" in raised.value.detail
 
 
 @pytest.mark.parametrize("umask", [0, 0o022, 0o077])

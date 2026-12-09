@@ -11,6 +11,7 @@ paths read.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 ARCHITECTURE_FIELDS = (
@@ -101,22 +102,25 @@ def grading_block(state: Any) -> dict[str, Any]:
     recorded axis is absence, not the exporting process's environment. A live
     object without a recorded axis still uses :func:`resolved_grading`.
     """
-    from hyperloom.common.perf_metric import GRADED_INTVTY, GRADED_OUTPUT
+    from hyperloom.common.perf_metric import GRADED_INTVTY, GRADED_OUTPUT, prompt_dataset_session
     from hyperloom.inference_optimizer.grading import recorded_grading, resolved_grading
 
     grading = recorded_grading(state.get("grading")) if isinstance(state, Mapping) else resolved_grading(state)
     if grading is None:
         return {}
     on_intvty, noise = grading
-    return {
+    block = {
         "benchmark_mode": str(_field(state, "benchmark_mode", "") or "").strip() or "synthetic",
         "objective": GRADED_INTVTY if on_intvty else GRADED_OUTPUT,
         "tput_guard": {"enabled": on_intvty, "noise_pct": noise},
     }
+    if prompt_dataset_session(state):
+        block["prompt_dataset"] = True
+    return block
 
 
-def workload_signature(config: Mapping[str, Any]) -> str:
-    """The workload contract digest for ``config``, empty when it is unknown."""
+def workload_signature(config: Mapping[str, Any], benchmark_mode: str) -> str:
+    """The workload contract digest for ``config`` of a ``benchmark_mode`` session, empty when it is unknown."""
     fields = {name: config.get(name) for name in ("conc", "isl", "osl", "precision", "tp")}
     if not any(str(value or "").strip() for value in fields.values()):
         return ""
@@ -124,4 +128,5 @@ def workload_signature(config: Mapping[str, Any]) -> str:
         workload_signature as digest,
     )
 
-    return digest(**{name: value for name, value in fields.items() if value is not None})
+    known = {name: "" if value is None else value for name, value in fields.items()}
+    return digest(SimpleNamespace(**known, benchmark_mode=benchmark_mode))

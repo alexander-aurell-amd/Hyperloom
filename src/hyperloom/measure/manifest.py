@@ -47,19 +47,6 @@ MAX_NOTES, MAX_NOTE_CHARS = 64, 2000
 
 
 @dataclass(frozen=True)
-class EccDelta:
-    correctable: int
-    uncorrectable: int
-
-    @classmethod
-    def parse(cls, value: Any, path: str) -> "EccDelta":
-        r = Reader(value, path)
-        delta = cls(r.integer("correctable", minimum=0) or 0, r.integer("uncorrectable", minimum=0) or 0)
-        r.done()
-        return delta
-
-
-@dataclass(frozen=True)
 class RulePackFacts:
     """The rule pack the runner read (``hyperloom.common.outside_facts.rule_pack.rule_pack_identity``): its own version
     and the digest of its bytes."""
@@ -77,9 +64,9 @@ class RulePackFacts:
 
 @dataclass(frozen=True)
 class CardOccupancyFacts:
-    """What the runner says of who else used its cards: ``clean``, ``foreign`` with the process it saw (the guard only
-    observed it) or ``unknown`` with the reason it could not look, how many looks read the list, and ``method``, how a
-    look told a holder from the test's own (absent from a manifest an older runner signed)."""
+    """What the runner says of who else used its cards: ``clean``, ``foreign`` with the process it saw (the guard observed
+    it, or, enforcing, first saw it after a test that completed) or ``unknown`` with the reason it could not look, how many looks read the list, and ``method``, how a
+    look told a holder from the test's own (``None`` when the runner states none)."""
 
     state: str
     reason: str | None
@@ -100,8 +87,8 @@ class CardOccupancyFacts:
 
 @dataclass(frozen=True)
 class RunnerFacts:
-    """What the runner states about itself. ``rule_pack`` and ``card_occupancy`` are absent from a manifest an older runner
-    signed, and ``card_occupancy`` from one a runner without a card signed."""
+    """What the runner states about itself. ``card_occupancy`` is absent from a manifest a runner without a card
+    signed."""
 
     sandbox_id: str
     signing_key_fingerprint: str
@@ -114,15 +101,12 @@ class RunnerFacts:
     inference_suite_staging: str
     inferencex_commit: str
     gpu_ids: tuple[int, ...]
-    ecc_delta: EccDelta | None
-    rule_pack: RulePackFacts | None = None
+    rule_pack: RulePackFacts
     card_occupancy: CardOccupancyFacts | None = None
 
     @classmethod
     def parse(cls, value: Any, path: str) -> "RunnerFacts":
         r = Reader(value, path)
-        ecc = r.optional("ecc_delta")
-        pack = r.optional("rule_pack")
         occupancy = r.optional("card_occupancy")
         facts = cls(
             sandbox_id=r.text("sandbox_id") or "",
@@ -136,8 +120,7 @@ class RunnerFacts:
             inference_suite_staging=r.text("inference_suite_staging", pattern=SHA256_RE) or "",
             inferencex_commit=r.text("inferencex_commit") or "",
             gpu_ids=r.sequence("gpu_ids", _gpu_id),
-            ecc_delta=None if ecc is None else EccDelta.parse(ecc, r.at("ecc_delta")),
-            rule_pack=None if pack is None else RulePackFacts.parse(pack, r.at("rule_pack")),
+            rule_pack=r.section("rule_pack", RulePackFacts.parse),
             card_occupancy=None if occupancy is None else CardOccupancyFacts.parse(occupancy, r.at("card_occupancy")),
         )
         r.done()
@@ -199,9 +182,7 @@ def _phase(value: Any, path: str) -> PhaseTiming:
 
 
 def _phases(value: Any, path: str) -> tuple[PhaseTiming, ...]:
-    """The runner's phases, lengths on its own clock; a manifest an older runner signed has none."""
-    if value is None:
-        return ()
+    """The runner's phases, lengths on its own clock."""
     if not isinstance(value, list):
         raise DocumentError(f"{path}: expected an array")
     if len(value) > MAX_PHASES:
@@ -214,26 +195,14 @@ def _phases(value: Any, path: str) -> tuple[PhaseTiming, ...]:
 
 @dataclass(frozen=True)
 class Timing:
-    runner_started_unix: float
-    spec_received_unix: float
-    server_ready_unix: float | None
-    finished_unix: float
-    jit_compile_sec: float | None = None
-    model_load_sec: float | None = None
-    phases: tuple[PhaseTiming, ...] = ()
+    """The phases of the test, each on the runner's own clock."""
+
+    phases: tuple[PhaseTiming, ...]
 
     @classmethod
     def parse(cls, value: Any, path: str) -> "Timing":
         r = Reader(value, path)
-        timing = cls(
-            runner_started_unix=r.number("runner_started_unix", minimum=0) or 0.0,
-            spec_received_unix=r.number("spec_received_unix", minimum=0) or 0.0,
-            server_ready_unix=r.number("server_ready_unix", minimum=0, optional=True),
-            finished_unix=r.number("finished_unix", minimum=0) or 0.0,
-            jit_compile_sec=r.number("jit_compile_sec", minimum=0, optional=True),
-            model_load_sec=r.number("model_load_sec", minimum=0, optional=True),
-            phases=_phases(r.optional("phases"), r.at("phases")),
-        )
+        timing = cls(phases=_phases(r.raw("phases"), r.at("phases")))
         r.done()
         return timing
 
@@ -257,6 +226,9 @@ class JitContribution:
         r.done()
         return gave
 
+    def to_document(self) -> dict[str, Any]:
+        return {"sha256": self.sha256, "files": self.files, "bytes": self.bytes}
+
 
 @dataclass(frozen=True)
 class JitKindFacts:
@@ -265,10 +237,10 @@ class JitKindFacts:
     kind: str
     key: str | None
     state: str
-    seed_files: int
-    seed_bytes: int
-    seed_snapshot: str | None
-    contribution: JitContribution | None
+    seed_files: int = 0
+    seed_bytes: int = 0
+    seed_snapshot: str | None = None
+    contribution: JitContribution | None = None
 
     @classmethod
     def parse(cls, value: Any, path: str) -> "JitKindFacts":
@@ -286,11 +258,24 @@ class JitKindFacts:
         r.done()
         return facts
 
+    def to_document(self) -> dict[str, Any]:
+        gave = self.contribution
+        return {
+            "kind": self.kind,
+            "key": self.key,
+            "state": self.state,
+            "seed_files": self.seed_files,
+            "seed_bytes": self.seed_bytes,
+            "seed_snapshot": self.seed_snapshot,
+            "contribution": None if gave is None else gave.to_document(),
+        }
+
 
 @dataclass(frozen=True)
 class JitCacheFacts:
-    """What the runner signs of the shared compiled-code cache: each kind, and how much aiter built while the server ran
-    (``builds_seen`` is zero when everything it needed was found built)."""
+    """What the runner signs of the shared compiled-code cache: each kind, how many modules aiter built while the server
+    ran (``builds_seen`` is zero when everything it needed was found built), and the seconds spent compiling
+    (``jit_compile_sec``: aiter's builds and the monokernel plugin's FlyDSL build)."""
 
     kinds: tuple[JitKindFacts, ...]
     builds_seen: int
@@ -347,7 +332,7 @@ class ResultManifest:
     files: tuple[ManifestFile, ...]
     jit_cache: JitCacheFacts | None = None
     #: What the runner noted of the test that the rest of the result does not say (a check it could not make, a CPU build
-    #: of aiter's modules it used or why not), in its order; none in a manifest an older runner signed.
+    #: of aiter's modules it used or why not), in its order; absent from a manifest when there is none.
     notes: tuple[str, ...] = ()
 
     @classmethod

@@ -4,7 +4,7 @@
 """Optional gate-comparable rebench helper for GPU specialists."""
 
 from __future__ import annotations
-from hyperloom.orchestrator.actions.executors._workload_envs import prepare_grid_benchmark_config
+from hyperloom.orchestrator.actions.executors.workload._workload_envs import prepare_grid_benchmark_config
 
 
 import argparse
@@ -19,8 +19,9 @@ from typing import Any
 
 from hyperloom.common.perf_metric import constraint_fields
 from hyperloom.common.ports import pick_server_port
-from ..actions.executors._grid_runner import GridLaunch, GridRecipe, GridStop, GridVariant, VariantResult, run_grid
-from ..actions.executors._workload_envs import (
+from hyperloom_common.visible_devices import GPU_MASK_ENV_NAMES
+from ..actions.executors.grid._grid_runner import GridLaunch, GridRecipe, GridStop, GridVariant, VariantResult, run_grid
+from ..actions.executors.workload._workload_envs import (
     BenchmarkTarget,
     LaunchLayer,
     MaterializeOptions,
@@ -39,7 +40,7 @@ def _resolve_port(port: int | None) -> int:
 
 def _current_leased_cards() -> str:
     """Return the cards the subprocess is pinned to (for result reporting)."""
-    for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+    for var in GPU_MASK_ENV_NAMES:
         val = os.environ.get(var, "").strip()
         if val:
             return val

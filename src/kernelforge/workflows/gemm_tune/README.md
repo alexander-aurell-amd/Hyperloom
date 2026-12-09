@@ -79,6 +79,12 @@ A single model may need **multiple tuners** simultaneously:
 
 All tuners output to **different env vars** — they don't conflict. At serving time, set all of them.
 
+A `vllm_dense_tunableop` candidate is loaded by PyTorch itself, in every process of the server:
+its env is `PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=0` and
+`PYTORCH_TUNABLEOP_FILENAME=<work_dir>/tunableop_results.csv`. Named through the variable, the
+file is read with the process's device ordinal inserted (`tunableop_results0.csv` on device 0),
+so the tuner writes the copies `tunableop_results0.csv` … `tunableop_results7.csv` beside it.
+
 ## Time Budget Management
 
 Use `--global-timeout` to control total wall time:
@@ -126,7 +132,7 @@ Example: 30min budget, 2 tuners at 15+20 min = 35 min → second tuner may be sk
 
 | Parameter | Default | Description |
 |---|---|---|
-| `--gpu-type` | `mi300x` | `mi300x` or `mi355x` |
+| `--gpu-type` | `auto` | `auto` (detect via `rocminfo`), a gfx id such as `gfx942`, or one of the labels `mi300x`, `mi355x`, `w7900`, `radeon8060s` |
 | `--tp` | 1 | Tensor parallel degree |
 | `--conc` | 64 | Target serving concurrency (affects token coverage) |
 | `--tokens` | (empty) | Explicit comma-separated token sizes (overrides auto) |
@@ -147,7 +153,7 @@ Example: 30min budget, 2 tuners at 15+20 min = 35 min → second tuner may be sk
 | Parameter | Description |
 |---|---|
 | `--untuned-csv` | Dense aiter tuner input CSV (M,N,K shapes) |
-| `--shapes-json` | GEMM shapes JSON from TraceLens/Hyperloom |
+| `--shapes-json` | GEMM shapes JSON from Hyperloom |
 | `--tunableop-input` | PyTorch TunableOp recorded shapes file |
 
 #### Environment

@@ -10,11 +10,15 @@ from typing import Any
 import pytest
 
 from hyperloom.inference_optimizer.protocol.intent import Intent, IntentType
-from hyperloom.orchestrator.actions.executors.explore import runnable_grid_variants
+from hyperloom.orchestrator.actions.executors.explore_prefilter.grid_payload import runnable_grid_variants
 from hyperloom.orchestrator.loop.coordinator import Coordinator
-from hyperloom.orchestrator.loop._explore_grid import EXPLORE_GRID_MISSING, explore_grid_denial
-from hyperloom.orchestrator.state.pending_proposal import PendingProposal
-from hyperloom.orchestrator.roles import Backend, MockBackend, ScriptedPlan
+from hyperloom.orchestrator.loop._explore_grid import (
+    EXPLORE_GRID_MISSING,
+    EXPLORE_NAMES_SESSION_FILE,
+    explore_grid_denial,
+)
+from hyperloom.orchestrator.roles import Backend
+from hyperloom.orchestrator.tests.mock_backend import MockBackend, ScriptedPlan
 
 # A framework the default grid has no branch for, so an explore here measures what it is sent and nothing else.
 _SEEDLESS_FRAMEWORK = "sglang"
@@ -29,7 +33,7 @@ def _heartbeat() -> Intent:
 
 def _backends() -> dict[str, Backend]:
     silent = ScriptedPlan(turns=[], default_intent=_heartbeat())
-    return {name: MockBackend(silent, name=name) for name in ("orchestration", "critic")}
+    return {"orchestration": MockBackend(silent, name="orchestration")}
 
 
 @pytest.fixture
@@ -51,16 +55,6 @@ def _admission(c: Coordinator, params: dict[str, Any] | None):
 async def _denials(c: Coordinator) -> list[str]:
     observed = await c.bus.tail(topic="observation")
     return [m.payload.get("rule") for m in observed if m.payload.get("kind") == "policy_denied"]
-
-
-async def _skipped(c: Coordinator) -> list[str]:
-    observed = await c.bus.tail(topic="observation")
-    return [m.payload["reason"] for m in observed if m.payload.get("kind") == "proposal_materialize_skipped"]
-
-
-def _approved_explore(msg_id: str, **params: Any) -> PendingProposal:
-    payload = {"action_name": "explore", "params": dict(params)}
-    return PendingProposal(msg_id, "orchestration", "explore", predicted_gain_pct=5.0, payload=payload)
 
 
 class TestWhatAdmissionAsksOfAnExplore:
@@ -152,8 +146,8 @@ class TestTheSeedSourcesThatStandInForAGrid:
         assert _admission(coord, {}) is not None
 
 
-class TestBothWaysAnExploreReachesTheRegistry:
-    """Delegate and propose are admitted by the same gate, so neither queues a round that cannot start."""
+class TestAnExploreReachingTheRegistry:
+    """A delegated explore is admitted on what it will measure, so none queues a round that cannot start."""
 
     async def test_a_delegated_explore_with_no_grid_never_queues(self, coord: Coordinator):
         intent = Intent(type=IntentType.DELEGATE, payload={"action_name": "explore", "params": {}})
@@ -161,17 +155,6 @@ class TestBothWaysAnExploreReachesTheRegistry:
         await coord.router.handle_delegate("orchestration", intent)
 
         assert [t for t in await coord.tasks.queued() if t.kind == "explore"] == []
-        assert await _denials(coord) == [EXPLORE_GRID_MISSING]
-
-    async def test_a_proposed_explore_with_no_grid_never_reaches_the_critic(self, coord: Coordinator):
-        intent = Intent(
-            type=IntentType.PROPOSE_ACTION,
-            payload={"action_name": "explore", "params": {}, "predicted_gain_pct": 5.0},
-        )
-
-        await coord.router._handle_propose_action("orchestration", intent)
-
-        assert not coord.state.pending_proposals
         assert await _denials(coord) == [EXPLORE_GRID_MISSING]
 
     async def test_a_delegated_explore_carrying_a_grid_still_queues(self, coord: Coordinator, monkeypatch):
@@ -182,22 +165,14 @@ class TestBothWaysAnExploreReachesTheRegistry:
 
         assert [t for t in await coord.tasks.queued() if t.kind == "explore"]
 
-
-class TestTheApprovedProposalIsJudgedAgain:
-    """Admission judged the grid the proposal carried; the Critic filter and the seed sources move under it."""
-
-    async def test_an_approved_explore_that_names_no_grid_is_not_materialized(self, coord: Coordinator):
-        await coord.proposals.materialize_approved_proposal(_approved_explore("p1"))
-
-        assert [t for t in await coord.tasks.queued() if t.kind == "explore"] == []
-        assert await _skipped(coord) == [EXPLORE_GRID_MISSING]
-
-    async def test_an_approved_explore_a_seed_source_still_covers_is_materialized(self, coord: Coordinator):
+    async def test_a_delegated_explore_a_seed_source_covers_queues_without_a_grid(self, coord: Coordinator):
         coord.shared_state.framework = "atom"
+        intent = Intent(type=IntentType.DELEGATE, payload={"action_name": "explore", "params": {}})
 
-        await coord.proposals.materialize_approved_proposal(_approved_explore("p2"))
+        await coord.router.handle_delegate("orchestration", intent)
 
-        assert await _skipped(coord) == []
+        assert [t for t in await coord.tasks.queued() if t.kind == "explore"]
+        assert await _denials(coord) == []
 
 
 def test_the_gate_answers_only_for_explore():
@@ -205,3 +180,64 @@ def test_the_gate_answers_only_for_explore():
     assert explore_grid_denial("profile", {}, None) is None
     assert explore_grid_denial("explore", {"grid": list(_GRID)}, None) is None
     assert explore_grid_denial("explore", {}, None) is not None
+
+
+class TestAVariantNamingASessionFile:
+    """``--no-source-changes``: a grid is the other way a setting reaches a kept step, so the file rule holds there."""
+
+    @staticmethod
+    def _grid(session_dir) -> list[dict[str, Any]]:
+        table = session_dir / "runs" / "specialist" / "spec-1" / "worktree" / "scratch" / "tuned.csv"
+        return [
+            {"name": "plain", "extra_server_args": "--level 2", "extra_envs": {}},
+            {"name": "tuned", "extra_server_args": "", "extra_envs": {"AITER_CONFIG_GEMM_BF16": str(table)}},
+            {"name": "templated", "extra_server_args": f"--chat-template {table}", "extra_envs": {}},
+        ]
+
+    async def test_the_flag_refuses_the_explore_and_names_the_variants(self, coord: Coordinator, session_dir):
+        coord.shared_state.no_source_changes = True
+
+        denied = _admission(coord, {"grid": self._grid(session_dir)})
+
+        assert denied is not None and denied.rule == EXPLORE_NAMES_SESSION_FILE
+        assert "tuned: AITER_CONFIG_GEMM_BF16" in str(denied)
+        assert "templated: server arguments" in str(denied)
+        assert "plain" not in str(denied)
+
+    async def test_the_flag_admits_a_grid_that_names_no_session_file(self, coord: Coordinator, session_dir):
+        coord.shared_state.no_source_changes = True
+
+        assert _admission(coord, {"grid": self._grid(session_dir)[:1]}) is None
+
+    async def test_without_the_flag_the_grid_is_admitted(self, coord: Coordinator, session_dir):
+        assert _admission(coord, {"grid": self._grid(session_dir)}) is None
+
+    @pytest.mark.parametrize("field", ["base_extra_args", "base_extra_envs"])
+    async def test_the_flag_refuses_a_base_layer_the_explore_sends(self, coord: Coordinator, session_dir, field):
+        """The round runs every variant on the base layer the explore sends, and a KEEP carries it."""
+        coord.shared_state.no_source_changes = True
+        table = session_dir / "runs" / "specialist" / "spec-1" / "scratch" / "tuned.csv"
+        base = f"--chat-template {table}" if field == "base_extra_args" else {"AITER_CONFIG_GEMM_BF16": str(table)}
+
+        denied = _admission(coord, {"grid": self._grid(session_dir)[:1], field: base})
+
+        assert denied is not None and denied.rule == EXPLORE_NAMES_SESSION_FILE
+        assert "the base layer: " in str(denied)
+        assert "base_extra_args" in (denied.hint or "")
+
+    async def test_the_flag_still_queues_an_explore_on_a_stack_kept_before_it(
+        self, coord: Coordinator, session_dir, monkeypatch
+    ):
+        """Turned on at a resume, the flag removes nothing kept: the base the coordinator seeds is not judged."""
+        monkeypatch.setattr(coord.shared_state, "is_pruned", lambda a: False)
+        coord.shared_state.no_source_changes = True
+        kept = f"--chat-template {session_dir / 'runs' / 'specialist' / 'spec-0' / 'template.jinja'}"
+        coord.shared_state.current_best = {"output_throughput": 900.0, "extra_server_args": kept}
+        params = {"grid": self._grid(session_dir)[:1]}
+        intent = Intent(type=IntentType.DELEGATE, payload={"action_name": "explore", "params": params})
+
+        await coord.router.handle_delegate("orchestration", intent)
+
+        (task,) = [t for t in await coord.tasks.queued() if t.kind == "explore"]
+        assert task.params["base_extra_args"] == kept
+        assert await _denials(coord) == []

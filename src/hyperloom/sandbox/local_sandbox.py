@@ -33,6 +33,8 @@ from hyperloom.sandbox.reaper import Leftovers, kill_launchers, reap_sandbox_pro
 from hyperloom.sandbox.rooted import open_rooted
 from hyperloom.sandbox.socket import (
     CommandResult,
+    DirEntry,
+    EntryKind,
     OutputSinks,
     RunSettings,
     Role,
@@ -45,7 +47,15 @@ from hyperloom.sandbox.templates import RESERVED_ENV_NAMES, LocalTemplate
 
 log = logging.getLogger(__name__)
 
-__all__ = ["WORK_DIR", "LocalSandbox", "SandboxPlan", "SandboxRuntime"]
+__all__ = [
+    "BASE_ENV_NAMES",
+    "SGLANG_JIT_CACHE_ENV",
+    "SGLANG_JIT_CACHE_PREFIX",
+    "WORK_DIR",
+    "LocalSandbox",
+    "SandboxPlan",
+    "SandboxRuntime",
+]
 
 #: The working directory every sandbox starts in, under the root the file API shows (``/work``).
 WORK_DIR = "work"
@@ -53,6 +63,15 @@ WORK_DIR = "work"
 #: Parent environment names a sandbox process inherits; everything else (keys,
 #: tokens, job topology) is dropped.
 _INHERITED_ENV = ("PATH", "LANG", "LC_ALL", "PYTHONPATH", "VIRTUAL_ENV")
+#: Where SGLang's JIT kernel cache goes instead of below ``HOME`` (``fs/work``), which lies in the session directory:
+#: SGLang publishes a build by renaming its staging directory, and an NFS server refuses to rename a directory that
+#: holds an open file. ``/tmp`` is a confined sandbox's private scratch, deleted with it, and the host's otherwise,
+#: where :meth:`LocalSandbox.kill` deletes it.
+SGLANG_JIT_CACHE_ENV = "SGLANG_JIT_CACHE_DIR"
+SGLANG_JIT_CACHE_PREFIX = "/tmp/hl-sglang-jit-"
+#: What a sandbox's own environment sets before its template's variables, which win over it: a template that names one
+#: replaces the sandbox's search paths, home or JIT cache.
+BASE_ENV_NAMES = frozenset({*_INHERITED_ENV, "HOME", SGLANG_JIT_CACHE_ENV})
 _READER_JOIN_SEC = 2.0
 _CHUNK = 1 << 20
 
@@ -75,12 +94,11 @@ class SandboxPlan:
 
 @dataclass(frozen=True)
 class SandboxRuntime:
-    """How a sandbox's processes run: the end callback, the launcher's python, the account they run as, and what
-    confines them where no account is named (:class:`~hyperloom.sandbox.confined.SandboxConfiner`)."""
+    """How a sandbox's processes run: the end callback, the launcher's python, and what confines them, if anything
+    (:class:`~hyperloom.sandbox.confined.SandboxConfiner`)."""
 
     on_end: Callable[[LocalSandbox, bool], None]
     launcher_python: str
-    user: tuple[int, int] | None = None
     confiner: SandboxConfiner | None = None
 
 
@@ -106,7 +124,6 @@ class LocalSandbox:
         self._base_env = self._build_base_env(plan.create_envs, plan.platform_envs)
         self._on_end = runtime.on_end
         self._launcher_python = runtime.launcher_python
-        self._user = runtime.user
         self._confined: SandboxConfinement | None = None
         if runtime.confiner is not None:
             shape = SandboxShape(
@@ -128,6 +145,7 @@ class LocalSandbox:
     def _build_base_env(self, create_envs: Mapping[str, str], platform_envs: Mapping[str, str]) -> dict[str, str]:
         env = {k: os.environ[k] for k in _INHERITED_ENV if k in os.environ}
         env["HOME"] = str(self.fs / WORK_DIR)
+        env[SGLANG_JIT_CACHE_ENV] = f"{SGLANG_JIT_CACHE_PREFIX}{self.sandbox_id}"
         env.update(self.template.envs)
         env.update(create_envs)
         env.update(platform_envs)
@@ -207,6 +225,8 @@ class LocalSandbox:
             self._leftovers = wait_exited(self._leftovers) | reaped_now
             reaped = self._leftovers.clean
             shutil.rmtree(self.directory, ignore_errors=True)
+            if self._confined is None:
+                shutil.rmtree(f"{SGLANG_JIT_CACHE_PREFIX}{self.sandbox_id}", ignore_errors=True)
             self._on_end(self, reaped)
         if not reaped:
             raise SandboxUnavailable(
@@ -246,21 +266,12 @@ class LocalSandbox:
 
     def _write_target(self, virt: str) -> int:
         """``virt`` open to write from its start, made with its parents if missing. A file made here is the app's alone
-        (:func:`~hyperloom.sandbox.rooted.open_rooted`), and is given to the account the sandbox's processes run as, if
-        any, as the provider gives it the rest of their tree: never a file that was there, which a process of theirs
-        may have linked to one of the app's, nor one made through a link left at its name."""
+        (:func:`~hyperloom.sandbox.rooted.open_rooted`)."""
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK
         try:
-            fd = self._open(virt, flags | os.O_EXCL, make_parents=True)
+            return self._open(virt, flags | os.O_EXCL, make_parents=True)
         except FileExistsError:
             return self._open(virt, flags)
-        if self._user is not None:
-            try:
-                os.fchown(fd, *self._user)
-            except BaseException:
-                os.close(fd)
-                raise
-        return fd
 
     def _file(self, path: str, *, write: bool) -> IO[bytes]:
         """The regular file ``path`` names, open to read, or to write from its start (made if missing, with its
@@ -320,8 +331,8 @@ class LocalSandbox:
                 total += len(chunk)
         return total
 
-    def list_dir(self, path: str) -> list[str]:
-        """List entry names of a directory, sorted.
+    def list_entries(self, path: str) -> list[DirEntry]:
+        """The entries of a directory, sorted by name, each read without following a link.
 
         Raises:
             SandboxDenied: By the sealed policy, or for a path that escapes the root.
@@ -330,7 +341,14 @@ class LocalSandbox:
         """
         fd = self._open(self._gate(path, write=False), os.O_RDONLY | os.O_DIRECTORY)
         try:
-            return sorted(os.listdir(fd))
+            entries = []
+            for name in sorted(os.listdir(fd)):
+                try:
+                    facts = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # removed since the listing
+                entries.append(DirEntry(name, _kind(facts.st_mode), facts.st_size))
+            return entries
         finally:
             os.close(fd)
 
@@ -358,9 +376,6 @@ class LocalSandbox:
         try:
             with self._lock:
                 self._require_alive()
-                extra: dict[str, object] = {}
-                if self._user is not None:
-                    extra = {"user": self._user[0], "group": self._user[1], "extra_groups": []}
                 launcher = launcher_argv(self._launcher_python, write_fd, argv)
                 with self._launched(launcher, {**self._base_env, **env}, cwd) as (command, command_env, fds):
                     proc = subprocess.Popen(
@@ -372,7 +387,6 @@ class LocalSandbox:
                         stderr=stderr,
                         start_new_session=True,
                         pass_fds=(write_fd, *fds),
-                        **extra,
                     )
                 self._procs.append(proc)
         except BaseException:
@@ -538,3 +552,11 @@ def _drain(stream: IO[bytes] | None, sink: list[str], callback: Callable[[str], 
         sink.append(line)
         if callback is not None:
             callback(line)
+
+
+def _kind(mode: int) -> EntryKind:
+    if stat.S_ISLNK(mode):
+        return "link"
+    if stat.S_ISDIR(mode):
+        return "dir"
+    return "file" if stat.S_ISREG(mode) else "other"

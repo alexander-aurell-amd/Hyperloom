@@ -74,7 +74,6 @@ def report_document(
             "kb_write_back": encode(exports.kb_write_back),
             "knowledge": exports.knowledge_document(),
             "breakdown": str(exports.breakdown),
-            "dashboard": {"json": str(exports.dashboard.json), "html": str(exports.dashboard.html)},
             "agentx_checkpoint": None if exports.checkpoint is None else exports.checkpoint.to_document(),
         },
         "stop": {
@@ -86,9 +85,13 @@ def report_document(
     }
 
 
+class SessionBusy(ValueError):
+    """A process the session recorded still runs here, so nothing else may run over its directory until it ends."""
+
+
 def ended_before_final(layout: SessionLayout) -> SessionStopReason:
     """How the session in ``layout`` ended, for FINAL and CLOSE to carry forward; raises ValueError naming what keeps
-    FINAL from running over it.
+    FINAL from running over it, :class:`SessionBusy` when that is a process of it that still runs.
 
     Nothing the session recorded may still run, whatever its report says: a process of it that is alive would race
     the FINAL run, and a report says how CLOSE went, not that the kill it ordered reached everything.
@@ -100,7 +103,7 @@ def ended_before_final(layout: SessionLayout) -> SessionStopReason:
 
     alive = live_processes(layout.pids)
     if alive:
-        raise ValueError(
+        raise SessionBusy(
             f"the session in {layout.root} is still running as {[record.pid for record in alive]}; "
             "stop it before finishing it"
         )
@@ -126,15 +129,16 @@ def _final_lines(final: FinalChoice | None) -> list[str]:
     chosen = final.chosen
     head = f"Chosen: {chosen.label} `{chosen.commit}` on {chosen.branch}" if chosen else "Chosen: none"
     header = (
-        "| candidate | commit | eligible | gain over baseline % | reproduced | vs its record % | refused by "
-        "| waived for the root | regression cases | degraded concs | error |"
+        f"| candidate | commit | eligible | {final.metric} at conc {final.primary_conc} | gain over baseline % "
+        "| reproduced | vs its record % | refused by | waived for the root | regression cases | degraded concs | error |"
     )
-    lines = [head, f"Reason: {final.reason}", "", header, "|---|---|---|---|---|---|---|---|---|---|---|"]
+    lines = [head, f"Reason: {final.reason}", "", header, "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for check in final.checks:
         candidate = check.candidate
         degraded = ", ".join(str(conc) for conc in check.degraded_concs)
+        value = check.curve.get(final.primary_conc)
         lines.append(
-            f"| {candidate.label} | `{candidate.commit}` | {check.eligible} | {_pct(check.gain_pct)} "
+            f"| {candidate.label} | `{candidate.commit}` | {check.eligible} | {_value(value)} | {_pct(check.gain_pct)} "
             f"| {check.reproduced} | {_pct(check.reproduction_pct)} | {', '.join(check.refused_by)} "
             f"| {', '.join(check.waived)} | {check.regression_cases} | {degraded} | {check.error} |"
         )
@@ -143,6 +147,10 @@ def _final_lines(final: FinalChoice | None) -> list[str]:
 
 def _pct(value: float | None) -> str:
     return "" if value is None else f"{value:+.1f}"
+
+
+def _value(value: float | None) -> str:
+    return "" if value is None else f"{value:.2f}"
 
 
 def report_markdown(report: CloseReport, session_id: str, agent_isolation: LaunchIsolation | None) -> str:
@@ -183,7 +191,6 @@ def _export_lines(exports: CloseExports | None) -> list[str]:
         f"Recipe KB write-back: {kb.status} {kb.reason}".rstrip(),
         *step_lines(exports.knowledge_steps()),
         f"Breakdown: {exports.breakdown}",
-        f"Dashboard: {exports.dashboard.html}",
     ]
 
 
@@ -229,9 +236,7 @@ class Closer:
         stop = await self._stopper.stop_everything(stop_reason, hard_stop_at)
         exports = None
         try:
-            exports = await self._clock.wait_for(
-                self._exports.export(final, stop.queue), hard_stop_at - self._clock.now()
-            )
+            exports = await self._clock.wait_for(self._exports.export(final), hard_stop_at - self._clock.now())
         except EXPORT_FAILURES:
             logger.exception("the CLOSE exports did not finish")
         finally:
@@ -248,4 +253,12 @@ class Closer:
         atomic_write_text(self._layout.report_markdown, report_markdown(report, session_id, isolation), options=SHARED)
 
 
-__all__ = ["EXPORT_FAILURES", "CloseReport", "Closer", "ended_before_final", "report_document", "report_markdown"]
+__all__ = [
+    "EXPORT_FAILURES",
+    "CloseReport",
+    "Closer",
+    "SessionBusy",
+    "ended_before_final",
+    "report_document",
+    "report_markdown",
+]

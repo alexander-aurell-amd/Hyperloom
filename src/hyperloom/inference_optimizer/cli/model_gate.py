@@ -26,7 +26,7 @@ from ..model_config_utils import (
     load_model_config_dict,
     _load_model_max_position_embeddings,
 )
-from .model_compat import _detect_incompatible_model_config, _detect_unrecognized_architecture
+from .model_compat import _detect_incompatible_model_config
 
 log = logging.getLogger(__name__)
 
@@ -80,45 +80,6 @@ _SUPPORTED_MODEL_TYPES = frozenset(
         "granitemoeshared",
         "stablelm",
         "persimmon",
-    }
-)
-
-_UNSUPPORTED_MODEL_TYPES = frozenset(
-    {
-        # RWKV6/Qwen2 hybrid identifiable by model_type alone in some checkpoints.
-        "rwkv6qwen2",
-        "gemma3",
-        "mllama",
-        "llava",
-        "llava_next",
-        "qwen2_vl",
-        "qwen2_5_vl",
-        "idefics",
-        "idefics2",
-        "idefics3",
-        "paligemma",
-        "pixtral",
-        "internvl_chat",
-        "phi3_v",
-    }
-)
-
-_UNSUPPORTED_ARCHITECTURES = frozenset(
-    {
-        # RWKV6/Qwen2 hybrid linear-attention arch: fails ModelConfig validation at boot.
-        "RWKV6Qwen2ForCausalLM",
-        "Gemma3ForConditionalGeneration",
-        "InternVLChatModel",
-        "Phi3VForCausalLM",
-        "LlavaForConditionalGeneration",
-        "LlavaNextForConditionalGeneration",
-        "MllamaForConditionalGeneration",
-        "PaliGemmaForConditionalGeneration",
-        "Qwen2VLForConditionalGeneration",
-        "Qwen2_5_VLForConditionalGeneration",
-        "Idefics2ForConditionalGeneration",
-        "Idefics3ForConditionalGeneration",
-        "PixtralForConditionalGeneration",
     }
 )
 
@@ -300,30 +261,13 @@ def _detect_unsupported_model(model_path: str) -> dict | None:
         return None
     nested = config.get("text_config")
     nested = nested if isinstance(nested, dict) else {}
-    # Wrapper models may nest the real arch under text_config; merge so the unsupported-arch blocklist still matches.
+    # Wrapper models may nest the real arch under text_config.
     architectures = list(dict.fromkeys(_config_architectures(config) + _config_architectures(nested)))
     first_arch = architectures[0] if architectures else ""
     model_type = str(config.get("model_type") or "").strip()
     model_type_l = model_type.lower()
-    nested_model_type = str(nested.get("model_type") or "").strip()
 
-    # Registry/config incompatibilities are handled by the model-config gate so they get the precise
-    # model_config_incompatible stop reason.
-    if _detect_unrecognized_architecture(config) is not None:
-        return None
-
-    # Hard denylist wins first: explicit VLM arch / model_type is vision_only even if it also carries a ForCausalLM
-    # marker.
-    for arch in architectures:
-        if arch in _UNSUPPORTED_ARCHITECTURES:
-            return _unsupported_hit(arch, model_type, f"unsupported architecture '{arch}'")
-    if model_type_l in _UNSUPPORTED_MODEL_TYPES:
-        return _unsupported_hit(first_arch, model_type, f"unsupported model_type '{model_type}'")
-    if nested_model_type.lower() in _UNSUPPORTED_MODEL_TYPES:
-        return _unsupported_hit(first_arch, model_type, f"unsupported text_config.model_type '{nested_model_type}'")
-
-    # A multimodal config key is only a degrade signal, not a hard block: if a text decoder exists we coerce to the
-    # text path with a warning.
+    # A multimodal config key is a degrade signal: with a text decoder the model runs on the text path with a warning.
     _has_text_decoder = _config_declares_text_decoder(config, architectures, model_type_l)
     for key in _UNSUPPORTED_CONFIG_KEYS:
         if key in config:
@@ -371,7 +315,7 @@ def _model_gate_workload(args: argparse.Namespace) -> dict[str, Any]:
         "model_name": str(getattr(args, "model_display_name", "") or "")
         or (Path(model_path).name if model_path else ""),
         "framework": str(getattr(args, "framework", "") or os.environ.get("FRAMEWORK", "")),
-        "gpu_type": str(getattr(args, "gpu_type", "") or os.environ.get("TARGET_GPU_TYPE", "")),
+        "gpu_type": str(getattr(args, "gpu_type", "") or os.environ.get("GPU_TYPE", "")),
         "isl": int(getattr(args, "isl", 0) or 0),
         "osl": int(getattr(args, "osl", 0) or 0),
         "allow_mm_text_fallback": bool(getattr(args, "allow_mm_text_fallback", True)),
@@ -561,26 +505,6 @@ def _resolve_max_model_len(isl: int, osl: int, model_path: str) -> int:
     return desired
 
 
-def _emit_breakdown_to_langfuse(session_dir: Path) -> None:
-    """Best-effort: push the just-written ``session_breakdown.json`` to Langfuse."""
-    try:
-        from ..breakdown import patch_breakdown_langfuse
-        from hyperloom.inference_optimizer.trace.langfuse_emitter import (
-            flush_session,
-            record_session_breakdown,
-        )
-
-        flush_session(session_dir)
-        patch_breakdown_langfuse(session_dir)
-        record_session_breakdown(session_dir)
-    except (OSError, ValueError) as exc:
-        log.warning("session_breakdown Langfuse push failed on fail-fast", exc_info=True)
-        print(
-            f"WARNING: failed to emit session_breakdown to Langfuse on fail-fast: {exc!r}",
-            file=sys.stderr,
-        )
-
-
 def _persist_gate_stop_report(session_dir: Path, *, stop_reason: str, reason: str, warning_label: str) -> None:
     """Persist the gate stop reason to state.json and the final session report files."""
     try:
@@ -690,8 +614,6 @@ def _refuse_context_window(args: argparse.Namespace, session_dir: Path, demand: 
     # Delivery-artifact parity: emit session_breakdown.json here too since fail-fast exits before coordinator.run()'s
     # finally.
     _write_model_gate_breakdown(session_dir, failure_label="context")
-    # Langfuse parity: this gate exits before coordinator.run()'s finally, so push the breakdown to Langfuse here too.
-    _emit_breakdown_to_langfuse(session_dir)
     print(f"ERROR: {reason}", file=sys.stderr)
 
 
@@ -760,11 +682,7 @@ def _preflight_context_window(args: argparse.Namespace, session_dir: Path) -> bo
 def _refuse_model_config(args: argparse.Namespace, session_dir: Path, *, model: str, detail: str) -> None:
     """Record the model-config gate failure, persist its stop report and breakdown, and print the refusal."""
     name = Path(model).name or model
-    reason = (
-        f"Model '{name}' has an incompatible config: {detail} Refusing to run "
-        f"before the heavy server bring-up. Upgrade the framework/transformers "
-        f"to a version that supports this model, or skip it on this hardware."
-    )
+    reason = f"Model '{name}' has an incompatible config: {detail} Refusing to run before the heavy server bring-up."
     _persist_gate_stop_report(
         session_dir,
         stop_reason="model_config_incompatible",
@@ -799,8 +717,6 @@ def _refuse_model_config(args: argparse.Namespace, session_dir: Path, *, model: 
         },
     )
     _write_model_gate_breakdown(session_dir, failure_label="config")
-    # Langfuse parity: this gate exits before coordinator.run()'s finally, so push the breakdown to Langfuse here too.
-    _emit_breakdown_to_langfuse(session_dir)
     print(f"ERROR: {reason}", file=sys.stderr)
 
 
@@ -811,11 +727,7 @@ def _preflight_model_config_compat(
     """Fail fast when the model config is statically known to be incompatible."""
     model = str(getattr(args, "model", "") or "")
     framework = (str(getattr(args, "framework", "") or "") or os.environ.get("FRAMEWORK", "")).strip().lower() or None
-    detail = _detect_incompatible_model_config(
-        model,
-        str(getattr(args, "gpu_type", "") or "") or None,
-        framework=framework,
-    )
+    detail = _detect_incompatible_model_config(model, framework=framework)
     if detail is None:
         model_dir = resolve_local_model_dir(model) or Path(model)
         config_path = model_dir / "config.json"
@@ -904,7 +816,7 @@ def _reject_unsupported_arch(
     name: str,
     allow: bool,
 ) -> None:
-    """Fail-fast: stop report, failed gate check, breakdown, Langfuse."""
+    """Fail-fast: stop report, failed gate check, breakdown."""
     reason = _UNSUPPORTED_ARCH_REJECTED.format(name=name, **hit)
     _persist_gate_stop_report(
         session_dir, stop_reason="unsupported_model_arch", reason=reason, warning_label="unsupported-model"
@@ -923,7 +835,6 @@ def _reject_unsupported_arch(
         },
     )
     _write_model_gate_breakdown(session_dir, failure_label="unsupported-model")
-    _emit_breakdown_to_langfuse(session_dir)
     print(f"ERROR: {reason}", file=sys.stderr)
 
 

@@ -14,7 +14,7 @@ from kernelforge.knowledge.kb_store import writer as sink
 from kernelforge.evaluation.scoring import passes_keep_threshold
 from kernelforge.config import KnowledgeConfig
 from kernelforge.knowledge.kb_store.config import knowledge_config_from_runtime
-from kernelforge.knowledge.kb_store import record_store
+from kernelforge.knowledge.kb_store import record_store, warmstart_policy
 from kernelforge.knowledge.kb_store.recipe import KernelRecipeKB
 from kernelforge.knowledge.kb_store.record_store import (
     LocalRewriteRecords,
@@ -98,7 +98,7 @@ _KNOWLEDGE_ROOT: Path | None = None
 
 
 def _run_config() -> Config:
-    knowledge = KnowledgeConfig.from_env({}, mode="local", local_root=_KNOWLEDGE_ROOT)
+    knowledge = KnowledgeConfig.from_env({"KNOWLEDGE_LOCAL_ROOT": str(_KNOWLEDGE_ROOT)}, mode="local")
     return Config.from_env(
         workspace=str(_KNOWLEDGE_ROOT),
         gpu_target="gfx950",
@@ -267,21 +267,19 @@ def _index_status(workspace: Path, rank: int) -> str:
 
 
 class MergingKBStore(InMemoryKBStore):
-    """In-memory KB Store that honors the SDK's documented merge mode."""
+    """In-memory KB Store that records every knowledge write and the mode it used."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.knowledge_writes: list[tuple[str, str, dict, str]] = []
 
-    def put_knowledge(self, canonical_id, knowledge, *, session_id="", mode="merge"):
-        self.knowledge_writes.append((canonical_id, session_id, dict(knowledge), mode))
-        key = (canonical_id, session_id)
-        if mode == "merge" and key in self.knowledge:
-            merged = dict(self.knowledge[key])
-            merged.update(knowledge)
-            self.knowledge[key] = merged
-            return {"session_id": session_id, "mode": mode}
-        return super().put_knowledge(canonical_id, knowledge, session_id=session_id, mode=mode)
+    def replace_knowledge(self, canonical_id, session_id, knowledge, **kwargs):
+        self.knowledge_writes.append((canonical_id, session_id, dict(knowledge), "replace"))
+        return super().replace_knowledge(canonical_id, session_id, knowledge, **kwargs)
+
+    def merge_knowledge(self, canonical_id, session_id, knowledge):
+        self.knowledge_writes.append((canonical_id, session_id, dict(knowledge), "merge"))
+        return super().merge_knowledge(canonical_id, session_id, knowledge)
 
 
 @pytest.fixture(autouse=True)
@@ -368,11 +366,10 @@ def test_remote_measured_write_back_merges_into_the_candidate_session(
     store = MergingKBStore()
     monkeypatch.setattr(record_store, "KBStoreClient", lambda *a, **k: store)
     kb = KernelRecipeKB.open_canonical_id(CANONICAL_ID, _remote_config(tmp_path))
-    store.put_knowledge(
+    store.replace_knowledge(
         CANONICAL_ID,
+        "kda-attn-session",
         {"producer": "forge-loop", "speedup": 6.7608, "value": {"tag": "inflated"}},
-        session_id="kda-attn-session",
-        mode="replace",
     )
 
     outcome = kb.record_measured_speedup("kda-attn-session", 5.106)
@@ -407,7 +404,7 @@ def test_a_refused_measured_write_back_redacts_and_bounds_the_store_error(
             f"(sent Bearer {token}); the store said {token} expired" + " and returned an unbounded body" * 20
         )
 
-    monkeypatch.setattr(store, "put_knowledge", refuse)
+    monkeypatch.setattr(store, "merge_knowledge", refuse)
     writeback = warmstart._record_measured_speedup(
         _remote_config_with_token(tmp_path, token),
         {
@@ -434,7 +431,7 @@ def _refusing_write_back_store(monkeypatch, failure: Exception) -> None:
     def refuse(*_args, **_kwargs):
         raise failure
 
-    monkeypatch.setattr(store, "put_knowledge", refuse)
+    monkeypatch.setattr(store, "merge_knowledge", refuse)
 
 
 def test_a_refused_measured_write_back_raises_the_store_error_from_the_facade(tmp_path, monkeypatch):
@@ -446,10 +443,10 @@ def test_a_refused_measured_write_back_raises_the_store_error_from_the_facade(tm
 
 
 def test_an_unexpected_write_back_error_propagates(tmp_path, monkeypatch):
-    _refusing_write_back_store(monkeypatch, TypeError("put_knowledge signature drifted"))
+    _refusing_write_back_store(monkeypatch, TypeError("merge_knowledge signature drifted"))
     sol = {"solution_slug": f"{CANONICAL_ID}/s", "kernel_slug": CANONICAL_ID, "session_id": "s"}
 
-    with pytest.raises(TypeError, match="^put_knowledge signature drifted$"):
+    with pytest.raises(TypeError, match="^merge_knowledge signature drifted$"):
         warmstart._record_measured_speedup(_remote_config(tmp_path), sol, 5.106, rank=1)
 
 
@@ -701,17 +698,13 @@ def _publish_four_ranked_candidates(tmp_path: Path) -> None:
         )
 
 
-def test_warm_start_reads_the_candidate_count_the_environment_asks_for(
+def test_warm_start_reads_only_the_top_k_candidates(
     monkeypatch,
     tmp_path,
 ):
-    """The width of the field is resolved per call, not once per interpreter.
-
-    Binding it at import time silently ignored every override set afterwards -- including one a deployment exports
-    before invoking the CLI -- and left the three warm-start bounds resolving at different moments from each other.
-    """
+    """The width of the field bounds how many ranked candidates are read."""
     _publish_four_ranked_candidates(tmp_path)
-    monkeypatch.setenv("FORGE_KB_WARMSTART_TOP_K", "2")
+    monkeypatch.setattr(warmstart_policy, "TOP_K", 2)
     consumer, kernel, _base = _initialize_workspace(tmp_path, "consumer", CONSUMER_KERNEL_PATH)
     measured = _install_driver_doubles(monkeypatch, kernel)
 
@@ -738,7 +731,7 @@ def test_warm_start_closes_the_field_when_the_search_budget_is_spent(
     adopted: the search is cut short, not abandoned.
     """
     _publish_four_ranked_candidates(tmp_path)
-    monkeypatch.setenv("FORGE_KB_WARMSTART_BUDGET_SEC", "60")
+    monkeypatch.setattr(warmstart_policy, "BUDGET_SEC", 60)
     # Opens the search at t=0 and expires it on the third candidate. Letting real time decide would make the
     # assertions below depend on how fast the machine running them happens to be.
     monkeypatch.setattr(warmstart, "time", _StubClock([0.0, 0.0, 0.0, 61.0]))

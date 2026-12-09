@@ -17,6 +17,7 @@ is from the roofline bound of each metric PRELUDE recorded one for.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -24,9 +25,13 @@ from enum import Enum
 from hyperloom_multibranch.contracts.blackboard.peers import BranchLogType, HypothesisStatus, Validity, Verdict
 from hyperloom_multibranch.contracts.blackboard.records import BlackboardSnapshot, SessionProfile, TestRecord
 from hyperloom_multibranch.contracts.blackboard.vocab import COMMITTING, Conclusion
+from hyperloom_multibranch.contracts.toolbox import WorkloadKind
+from hyperloom_multibranch.blackboard.knowledge.workload import session_workload
 
 MAX_ITEMS = 20
 MAX_ITEM_CHARS = 300
+#: The id a line ends with, such as ``[exp-...]`` or ``[lsn-...]``: one bracketed word, which a cut must keep.
+_TRAILING_ID = re.compile(r" \[[^\s\[\]]+\]$")
 UNCHECKED_OUTPUTS = ", outputs not checked"
 _WORKED = COMMITTING | {Conclusion.MERGED}
 _SETTLED = frozenset({HypothesisStatus.CONFIRMED, HypothesisStatus.FALSIFIED})
@@ -130,7 +135,7 @@ def later_retractions(record: TestRecord, snapshot: BlackboardSnapshot) -> tuple
 def _unchecked(profile: SessionProfile | None) -> str:
     """What an AgentX session's worked lesson adds; an AgentX trace replay has no input length."""
 
-    return UNCHECKED_OUTPUTS if profile is not None and profile.isl is None else ""
+    return UNCHECKED_OUTPUTS if profile is not None and session_workload(profile) is WorkloadKind.AGENTX else ""
 
 
 def per_test_lessons(snapshot: BlackboardSnapshot) -> tuple[Lesson, ...]:
@@ -183,10 +188,21 @@ def session_lessons(snapshot: BlackboardSnapshot, final_commit: str | None = Non
     )
 
 
-def clipped(text: str) -> str:
-    """``text`` cut to :data:`MAX_ITEM_CHARS`, an ellipsis marking the cut."""
+def clip(text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` with an ellipsis; a line ending in an id keeps it, cut before it instead, since the
+    id is what a specialist revises, retires or cites the line by."""
 
-    return text if len(text) <= MAX_ITEM_CHARS else text[: MAX_ITEM_CHARS - 3] + "..."
+    if len(text) <= limit:
+        return text
+    found = _TRAILING_ID.search(text)
+    kept = found.group() if found and len(found.group()) <= limit // 2 else ""
+    return text[: limit - 3 - len(kept)] + "..." + kept
+
+
+def clipped(text: str) -> str:
+    """``text`` cut to :data:`MAX_ITEM_CHARS` as :func:`clip` cuts."""
+
+    return clip(text, MAX_ITEM_CHARS)
 
 
 def listed(texts: Iterable[str]) -> tuple[str, ...]:
@@ -202,6 +218,7 @@ __all__ = [
     "Lesson",
     "LessonKind",
     "SessionLessons",
+    "clip",
     "clipped",
     "direction",
     "hypotheses",

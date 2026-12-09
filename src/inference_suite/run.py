@@ -5,7 +5,8 @@
 
 Before anything starts the round checks what it runs on: the staged tools, the source files, the frozen base, the
 installed framework's version (D6) and its parser (D7) unless the server is external, and the eval's served context.
-It then acquires the server, runs the load and the eval on it, and releases it. The power recorder samples the node for
+It then acquires the server, runs the load and the eval on it, and releases it; an AgentX round that boots its server
+builds the replay's dataset while it boots. The power recorder samples the node for
 the whole round and bounds each phase by the instant its mark carries; once the round ends, ``power.json`` is written
 with the load's token counts and the report carries its summary. The KV sampler scrapes the ready server and tags each
 reading with its phase. An AgentX profile round opens the server's capture window on the replay's phase clock, a fixed
@@ -22,6 +23,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sys
 import threading
 import time
@@ -46,7 +48,7 @@ from inference_suite.compose import Refusal, RoundFacts, compose
 from inference_suite.contracts.base_launch import DIGEST_PREFIX, BaseLaunch, CredentialNotHeld, EnvValue, held_env
 from inference_suite.contracts.config import ConfigError, LifecycleMode, SuiteConfig, WorkloadKind
 from inference_suite.contracts.launch import ClientInvocation, Launch, VersionCheck
-from inference_suite.contracts.layout import POWER, RunLayout
+from inference_suite.contracts.layout import RunLayout
 from inference_suite.contracts.report import (
     AgentxResult,
     EvalResult,
@@ -67,13 +69,14 @@ from inference_suite.framework_probe import FrameworkProbeError, probe_install
 from inference_suite.framework_version import VersionRefusal
 from inference_suite.frameworks import Framework, FrameworkKind, framework_facts
 from inference_suite.load import agentx, inherited_env, mlperf
-from inference_suite.load.agentx import AgentxRound, AgentxTool, run_agentx
+from inference_suite.load.agentx import AgentxRound, AgentxTool, DatasetPrep, run_agentx
 from inference_suite.load.fixed import (
     ClientTool,
     FixedOutcome,
     FixedRound,
     MeasuredWindow,
     OutputActivity,
+    dataset_refusal,
     measured_invocation,
     run_fixed,
 )
@@ -81,7 +84,13 @@ from inference_suite.load.mlperf import MlperfRound, run_mlperf
 from inference_suite.load.scriptable import run_scriptable
 from inference_suite.profile.agentx_window import AgentxWindow
 from inference_suite.profile.fixed_window import FixedWindow
-from inference_suite.profile.inject import WindowCapture, make_trace_dirs, profiler_layer, settle_traces
+from inference_suite.profile.inject import (
+    WindowCapture,
+    admin_key,
+    make_trace_dirs,
+    profiler_layer,
+    settle_traces,
+)
 from inference_suite.pins import LM_EVAL_DISTRIBUTION
 from inference_suite.runtime.gpus import amd_smi_cards
 from inference_suite.runtime.phases import Phase, PhaseClock, PhaseListener
@@ -218,7 +227,7 @@ def _finish_power(recorder: PowerRecorder | None, round_: _Round) -> _PowerSecti
         return _PowerSections()
     recording, document = recorder.finish(_token_counts(round_.sections), aborted=round_.stop is not None)
     blocks = tuple(GpuMonitorBlock.from_document(block.as_dict()) for block in gpu_monitor(recording))
-    return _PowerSections(blocks, PowerSummary.of(POWER, document))
+    return _PowerSections(blocks, PowerSummary.of(document))
 
 
 def _load_base(config: SuiteConfig) -> BaseLaunch | Stop:
@@ -269,12 +278,14 @@ def _provisional_check(base: BaseLaunch) -> VersionCheck:
 
 @dataclass(frozen=True)
 class _Prepared:
-    """What the round runs once every check before the server has passed."""
+    """What the round runs once every check before the server has passed; ``admin_key`` is the key a profile round's
+    server holds in its environment, which its profile window sends."""
 
     launch: Launch
     server_env: Mapping[str, str]
     client: ClientTool | AgentxTool
     eval_plan: EvalPlan | None
+    admin_key: str | None
 
 
 class _KvSampler:
@@ -334,8 +345,6 @@ class _Round:
         self.gate = RoundGate(config.deadlines, cancel, time.monotonic())
         self.stop: Stop | None = None
         self.load_measured = False
-        self.base_digest: str | None = None
-        self.launch_digest: str | None = None
         self.server: ServerFacts | None = None
         self.codes = ExitCodes()
         self.sections: dict[str, object] = {}
@@ -364,14 +373,12 @@ class _Round:
         base = _load_base(self.config)
         if isinstance(base, Stop):
             return base
-        self.base_digest = base.digest()
         if self.config.workload is WorkloadKind.SCRIPTABLE:
             self._run_scriptable(base)
             return None
         prepared = self._prepare(base, RoundFacts(config_sha256, UNVERSIONED, _provisional_check(base), staged.pins))
         if isinstance(prepared, Stop):
             return prepared
-        self.launch_digest = prepared.launch.digest()
         atomic_write_json(self.layout.launch, prepared.launch.to_document())
         self._serve(prepared)
         return None
@@ -380,11 +387,9 @@ class _Round:
         profile = self.config.profile.enabled
         if profile:
             make_trace_dirs(self.layout)
-        opened = time.time()
         outcome = run_scriptable(self.config, base, self.gate, self.clock)
         if profile and outcome.invocation is not None:
-            capture = WindowCapture(None, opened, time.time(), None, None)
-            self.sections["profile"] = _profile_result(self.layout, capture)
+            self.sections["profile"] = _profile_result(self.layout)
         self.codes = replace(self.codes, client=outcome.returncode)
         if outcome.result is not None:
             self.sections[WorkloadKind.SCRIPTABLE.value] = outcome.result
@@ -419,9 +424,13 @@ class _Round:
             return eval_plan
         if eval_plan is not None:
             launch = replace(launch, eval=eval_plan.invocation(sys.executable, self._eval_request))
-        if facts.profiler is not None:
-            make_trace_dirs(self.layout)
-        return _Prepared(launch, server_env, client, eval_plan)
+        if facts.profiler is None:
+            return _Prepared(launch, server_env, client, eval_plan, None)
+        make_trace_dirs(self.layout)
+        key = admin_key(framework, launch.argv, server_env)
+        if key is not None:
+            server_env = {**server_env, framework_facts(framework).profiler.admin_key.env: key}
+        return _Prepared(launch, server_env, client, eval_plan, key)
 
     def _client(self) -> ClientTool | AgentxTool:
         root = staging.inferencex_root(self.tool_cache)
@@ -493,12 +502,14 @@ class _Round:
         server_launch = ServerLaunch(launch.argv, prepared.server_env, launch.framework.name, server_digest)
         lifecycle = ServerLifecycle(self.config, server_launch, self.clock, self.cancel)
         try:
-            acquired = lifecycle.acquire()
+            acquired = self._acquire(lifecycle, prepared.client)
             if isinstance(acquired, Stop):
                 self.fail(acquired)
             else:
                 self._sampled(acquired, prepared)
         finally:
+            # The AgentX dataset cache is gigabytes, and the run_dir is signed whole against a size cap.
+            shutil.rmtree(self.layout.aiperf_dataset_cache, ignore_errors=True)
             released = lifecycle.release()
             server = self.config.server
             reused = self.config.lifecycle.mode.finds_server
@@ -507,7 +518,17 @@ class _Round:
             if released.teardown is not None:
                 self.fail(released.teardown)
             if self.capture is not None:
-                self.sections["profile"] = _profile_result(self.layout, self.capture)
+                self.sections["profile"] = _profile_result(self.layout)
+
+    def _acquire(self, lifecycle: ServerLifecycle, client: ClientTool | AgentxTool) -> Server | Stop:
+        """The round's server; an AgentX round that boots one builds its replay's dataset while it does."""
+        if not (isinstance(client, AgentxTool) and agentx.preps_dataset(self.config)):
+            return lifecycle.acquire()
+        prep = DatasetPrep.start(self.config, client)
+        try:
+            return lifecycle.acquire()
+        finally:
+            prep.stop()
 
     def _sampled(self, server: Server, prepared: _Prepared) -> None:
         if self.config.telemetry.kv:
@@ -530,7 +551,8 @@ class _Round:
         """Run the round's load on ``server``, if it has one; whether the round goes on."""
         workload = self.config.workload
         if isinstance(prepared.client, AgentxTool):
-            return self._run_agentx(server, prepared.client, Framework(prepared.launch.framework.name))
+            framework = Framework(prepared.launch.framework.name)
+            return self._run_agentx(server, prepared.client, framework, prepared.admin_key)
         if workload is WorkloadKind.MLPERF:
             outcome = run_mlperf(MlperfRound(self.config, server, self.gate, self.clock))
             return self._loaded(outcome.returncode, outcome.result, outcome.stop)
@@ -558,17 +580,19 @@ class _Round:
         if not config.profile.enabled:
             return run_fixed(FixedRound(config, prepared.client, server, self.gate, self.clock))
         framework = Framework(prepared.launch.framework.name)
-        window = FixedWindow(config.profile, framework, server.base_url, self.clock)
+        window = FixedWindow(config.profile, framework, server.base_url, self.clock, prepared.admin_key)
         measured = MeasuredWindow(window.open, window.close)
         outcome = run_fixed(FixedRound(config, prepared.client, server, self.gate, self.clock, measured))
         self.capture = window.finish(self.layout)
         return outcome
 
-    def _run_agentx(self, server: Server, harness: AgentxTool, framework: Framework) -> bool:
+    def _run_agentx(self, server: Server, harness: AgentxTool, framework: Framework, key: str | None) -> bool:
         """Replay the traces, with the profile window following the replay's phases; whether the round goes on."""
         config = self.config
         window = (
-            AgentxWindow(config.profile, framework, server.base_url, self.clock) if config.profile.enabled else None
+            AgentxWindow(config.profile, framework, server.base_url, self.clock, key)
+            if config.profile.enabled
+            else None
         )
         listeners = () if window is None else (window.hear,)
         outcome = run_agentx(AgentxRound(config, harness, server, self.gate, self.clock, listeners))
@@ -613,8 +637,6 @@ class _Round:
             codes=self.codes,
             failed_step=None if stop is None else stop.step,
             failure_detail=None if stop is None else stop.detail,
-            base_digest=self.base_digest,
-            launch_digest=self.launch_digest,
             workload_digest=None if workload is None else _digest(workload.to_document()),
             concurrency=getattr(workload, "concurrency", None),
             server=self.server,
@@ -630,19 +652,14 @@ def _load_refusal(config: SuiteConfig) -> Stop | None:
         return agentx.refusal(config.agentx)
     if config.mlperf is not None:
         return mlperf.refusal(config.mlperf)
+    if config.fixed is not None:
+        return dataset_refusal(config.fixed)
     return None
 
 
-def _profile_result(layout: RunLayout, capture: WindowCapture) -> ProfileResult:
+def _profile_result(layout: RunLayout) -> ProfileResult:
     """The report's profile section once the server or the script has stopped writing its traces."""
-    trace_dirs = settle_traces(layout)
-    return ProfileResult(
-        trace_dirs=trace_dirs,
-        has_step_traces=layout.profile_torch_trace.relative_to(layout.root).as_posix() in trace_dirs,
-        window_open_unix=capture.window_open_unix,
-        window_close_unix=capture.window_close_unix,
-        running_requests_in_window=capture.running_requests_in_window,
-    )
+    return ProfileResult(settle_traces(layout))
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,7 @@ from hyperloom.common.perf_metric import (
     constraint_veto_reason,
     power_veto_reason,
 )
-from hyperloom.orchestrator.actions.executors._grid_base import VariantResult
+from hyperloom.orchestrator.actions.executors.grid._grid_base import VariantResult
 from hyperloom.orchestrator.state.shared_state import SharedState, resolve_graded_comparison
 
 
@@ -136,26 +136,6 @@ class TestVerdict:
 
 
 class TestMeasurementCarriesPower:
-    def test_the_rounds_gpu_monitor_power_lands_on_the_measurement(self):
-        from hyperloom.orchestrator.actions.executors.benchmark_result import extract_benchmark_measurement
-
-        report = {
-            "success": True,
-            "throughput": {"output_throughput": 1200.0},
-            "gpu_monitor": [
-                {"sample_count": 10, "power_watts": {"avg": 600.0, "max": 700.0}},
-                {"sample_count": 30, "power_watts": {"avg": 700.0, "max": 760.0}},
-            ],
-        }
-        measurement = extract_benchmark_measurement(report)
-        assert measurement["gpu_power_avg_w"] == pytest.approx(675.0)
-        assert measurement["gpu_power_by_gpu_w"] is None, "the report's mean does not say which card drew what"
-
-    def test_no_telemetry_is_absent_not_zero(self):
-        from hyperloom.orchestrator.actions.executors.benchmark_result import extract_benchmark_measurement
-
-        assert extract_benchmark_measurement({"success": True, "throughput": {}})["gpu_power_avg_w"] is None
-
     def test_variant_result_carries_it(self):
         v = VariantResult(
             name="v", extra_server_args="", extra_envs={}, status="succeeded", gpu_power_by_gpu_w={"4": 650.0}
@@ -292,10 +272,10 @@ class TestUnmeasurableBudget:
     """A budget that no round could measure is refused up front instead of costing a baseline."""
 
     @staticmethod
-    def _error(*, total_w=2800.0, per_gpu_w=None, nodes=1, framework="vllm"):
+    def _error(*, total_w=2800.0, per_gpu_w=None, framework="vllm"):
         from hyperloom.inference_optimizer.cli.bootstrap import power_budget_unmeasurable_error
 
-        return power_budget_unmeasurable_error(total_w=total_w, per_gpu_w=per_gpu_w, nodes=nodes, framework=framework)
+        return power_budget_unmeasurable_error(total_w=total_w, per_gpu_w=per_gpu_w, framework=framework)
 
     @pytest.fixture
     def sampler_available(self, monkeypatch):
@@ -307,10 +287,6 @@ class TestUnmeasurableBudget:
     def test_a_measurable_budget_passes(self, sampler_available):
         assert self._error() == ""
         assert self._error(total_w=None, per_gpu_w={"4": 700.0}) == ""
-
-    @pytest.mark.parametrize(("total_w", "per_gpu_w"), [(2800.0, None), (None, {"4": 700.0})])
-    def test_a_multi_node_session_refuses_either_budget(self, sampler_available, total_w, per_gpu_w):
-        assert "multi-node" in self._error(total_w=total_w, per_gpu_w=per_gpu_w, nodes=2)
 
     @pytest.mark.parametrize("framework", ["xdit", "custom"])
     @pytest.mark.parametrize(("total_w", "per_gpu_w"), [(2800.0, None), (None, {"4": 700.0})])
@@ -336,7 +312,7 @@ class TestUnmeasurableBudget:
     @pytest.mark.parametrize("off", [None, 0.0])
     def test_no_budget_needs_no_sampler(self, monkeypatch, off):
         monkeypatch.setenv("HYPERLOOM_GPU_POWER_SAMPLING", "0")
-        assert self._error(total_w=off, per_gpu_w={}, nodes=2) == ""
+        assert self._error(total_w=off, per_gpu_w={}) == ""
 
 
 def test_the_prompt_states_the_budget_and_the_cap():

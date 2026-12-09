@@ -17,8 +17,9 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from hyperloom.inference_optimizer.protocol.action_surfaces import AGENT_REQUESTABLE_KERNEL_REQUEST_KINDS
+
 from ..actions.executors._kernel_agent_tool import HandlerResult, _maybe_revert_kernel_patch
-from ..actions.executors.trace_analyze import trace_analyze_handler
 from ._forge_fusion_run import run_fusion_handler
 from ._forge_gemm_tuning import _run_forge_gemm_tuning
 from .integrate_accuracy import _integrate_accuracy_verdict
@@ -43,9 +44,7 @@ from ._integrate_payload import (
 from ._integrate_rebaseline import (
     _IntegrateRebaseline,
     _cpp_itfs_rebuild_check,
-    _forced_cpp_itfs_rebuild,
     _integrate_rebaseline,
-    _multi_node_restart_failure,
     _run_integrate_rebaseline_with_lock_retry,
 )
 from ._tuning_audit_trace import _trace_gemm_tuning_run
@@ -169,23 +168,19 @@ async def _measure_applied_integration(
         "keep_threshold_pct": float(payload.get("keep_threshold_pct", 1.0)),
         "stack_incremental_keep_threshold_pct": STACK_INCREMENTAL_KEEP_THRESHOLD_PCT,
     }
-    rebaseline = _integrate_rebaseline(payload, state, session_dir=session_dir, performance_policy=performance_policy)
-    with _forced_cpp_itfs_rebuild(apply_result):
-        restart_failure = await _multi_node_restart_failure(rebaseline, payload, apply_result)
-        if restart_failure is not None:
-            return restart_failure
-        try:
-            bench_result = await _run_integrate_rebaseline_with_lock_retry(
-                rebaseline.executor,
-                rebaseline.ctx,
-                workspace=rebaseline.workspace,
-                reason=f"integrate {payload.get('kernel_id') or 'anonymous'} rebaseline",
-            )
-        except Exception as exc:  # isolation boundary: one integrate rebaseline, recorded as a REVERT
-            log.warning("integrate_handler: rebaseline failed: %s", exc, exc_info=True)
-            return _integrate_failure(
-                payload, apply_result, _FailureVerdict("rebaseline_exception", repr(exc), "REVERT")
-            )
+    rebaseline = _integrate_rebaseline(
+        payload, state, session_dir=session_dir, performance_policy=performance_policy, apply_result=apply_result
+    )
+    try:
+        bench_result = await _run_integrate_rebaseline_with_lock_retry(
+            rebaseline.executor,
+            rebaseline.ctx,
+            workspace=rebaseline.workspace,
+            reason=f"integrate {payload.get('kernel_id') or 'anonymous'} rebaseline",
+        )
+    except Exception as exc:  # isolation boundary: one integrate rebaseline, recorded as a REVERT
+        log.warning("integrate_handler: rebaseline failed: %s", exc, exc_info=True)
+        return _integrate_failure(payload, apply_result, _FailureVerdict("rebaseline_exception", repr(exc), "REVERT"))
     if not is_valid_measurement(bench_result):
         return _unmeasured_integration_failure(payload, apply_result=apply_result, bench_result=bench_result)
 
@@ -308,11 +303,13 @@ async def _graded_integration(
 
 # Kernel-agent programmatic dispatch table.
 KERNEL_REQUEST_HANDLERS: dict[str, HandlerFn] = {
-    "trace_analyze": trace_analyze_handler,
     # No run_gemm_tuning / run_fusion entries: KernelPhase awaits those handlers directly.
     "integrate": integrate_handler,
     "apply_patch": integrate_handler,  # alias — same flow
 }
+
+# PolicyGate admits exactly the requestable kinds, so the router indexes this table without a miss.
+assert set(KERNEL_REQUEST_HANDLERS) == AGENT_REQUESTABLE_KERNEL_REQUEST_KINDS
 
 
 __all__ = [
